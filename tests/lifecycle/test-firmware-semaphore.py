@@ -22,6 +22,7 @@ def extract_fn(sig: str) -> str:
 
 load_fw_fn = extract_fn("int\nmwx_load_firmware(struct mwx_softc *sc)")
 sem_ctrl_fn = extract_fn("int\nmwx_mcu_patch_sem_ctrl(struct mwx_softc *sc, int semget)")
+restart_fn = extract_fn("static int\nmwx_bootstrap_restart_download(")
 
 assert "resetOnTimeout = false" in src or ", false);" in sem_ctrl_fn, \
     "mwx_mcu_patch_sem_ctrl must pass resetOnTimeout=false to avoid async mwx_reset mid-attach"
@@ -42,6 +43,11 @@ harness = r"""
 #define MWX_HW_MT7921 0
 #define MWX_HW_MT7922 1
 #define MT_CONN_ON_MISC 0x1
+#define MT_CONN_ON_LPCTL 0x2
+#define PCIE_LPCR_HOST_OWN_SYNC 4
+#define MT_TOP_MISC_FW_STATE 7
+#define MT_TOP_MISC2_FW_PWR_ON 1
+#define MCU_CMD_NIC_POWER_CTRL 4
 #define MT_TOP_MISC2_FW_N9_RDY 0x3
 #define MT7921_ROM_PATCH "mwx-mt7961_patch_mcu_1_2_hdr"
 #define MT7921_FIRMWARE_WM "mwx-mt7961_ram_code_1"
@@ -129,12 +135,16 @@ struct mwx_softc {
     int sc_hwtype = MWX_HW_MT7921;
     int sc_detaching = 0;
     bool sc_is_mt7920 = false;
+    bool sc_bootstrapping = false, sc_boot_restart_download = false, sc_dma_resetting = false;
+    unsigned sc_boot_attempts = 0;
 };
 
 struct State {
     std::vector<int> sem_wait_rvs;
     std::vector<uint32_t> sem_vals;
     size_t sem_idx = 0;
+    uint32_t lpctl = 0;
+    int restarts = 0, polls = 0, restart_error = 0, poll_error = 0;
     int sem_get_calls = 0;
     int sem_rel_calls = 0;
     int patch_dl_calls = 0;
@@ -149,7 +159,15 @@ struct State {
     std::string last_wm;
 } g;
 
-static uint32_t mwx_read(struct mwx_softc *, uint32_t) { return 0; }
+static uint32_t mwx_read(struct mwx_softc *, uint32_t reg) {
+    return reg == MT_CONN_ON_LPCTL ? g.lpctl : 0;
+}
+static int mwx_bootstrap_poll_reg(mwx_softc *, uint32_t reg, uint32_t mask,
+                                  uint32_t expected, unsigned timeout) {
+    assert(reg == MT_CONN_ON_MISC && mask == 7 && expected == 1 && timeout == 1000);
+    ++g.polls;
+    return g.poll_error;
+}
 static uint32_t mwx_get_data_mode(struct mwx_softc *, uint32_t) { return 0; }
 static uint32_t mwx_mcu_gen_dl_mode(uint8_t) { return 0; }
 static void delay(int) { g.delay_calls++; }
@@ -189,7 +207,12 @@ static void free(void *p, int, size_t) {
     std::free(p);
 }
 
-static int mwx_mcu_send_msg(struct mwx_softc *, uint32_t cmd, void *data, size_t, int *seq) {
+static int mwx_mcu_send_msg(struct mwx_softc *, uint32_t cmd, void *data, size_t len, int *seq) {
+    if (cmd == MCU_CMD_NIC_POWER_CTRL) {
+        assert(!seq && len == 4 && !memcmp(data, "\x01\0\0\0", 4));
+        ++g.restarts;
+        return g.restart_error;
+    }
     assert(cmd == MCU_CMD_PATCH_SEM_CONTROL);
     uint32_t op = *(uint32_t *)data;
     if (op == 1)
@@ -226,7 +249,7 @@ static int mwx_poll(struct mwx_softc *, uint32_t, uint32_t, uint32_t, int) { ret
 
 int mwx_mcu_patch_sem_ctrl(struct mwx_softc *sc, int semget);
 
-""" + load_fw_fn + "\n\n" + sem_ctrl_fn + r"""
+""" + load_fw_fn + "\n\n" + sem_ctrl_fn + "\n\n" + restart_fn + r"""
 
 int main() {
     mwx_softc sc;
@@ -298,7 +321,37 @@ int main() {
     assert(g.last_wm == MT7920_FIRMWARE_WM);
     assert(g.alloc_count == g.free_count);
 
-    std::puts("OK: firmware semaphore retry & PATCH_IS_DL tests passed");
+    // A missing acquire reply is distinct from a busy semaphore or a lost release.
+    for (int path = 0; path < 5; ++path) {
+        g = State{};
+        sc = mwx_softc{};
+        sc.sc_bootstrapping = path != 1;
+        sc.sc_hwtype = path == 2 ? MWX_HW_MT7921 : MWX_HW_MT7922;
+        sc.sc_boot_attempts = 1;
+        g.sem_wait_rvs = {path == 3 ? 0 : ETIMEDOUT};
+        g.sem_vals = {0};
+        assert(mwx_mcu_patch_sem_ctrl(&sc, path != 4) == (path == 3 ? EAGAIN : ETIMEDOUT));
+        assert(sc.sc_boot_restart_download == (path == 0));
+        if (path) {
+            assert(!mwx_bootstrap_restart_download(&sc) && !g.restarts);
+            continue;
+        }
+        assert(mwx_bootstrap_restart_download(&sc) == ENXIO);
+        ++sc.sc_boot_attempts;
+        g.lpctl = 4;
+        assert(mwx_bootstrap_restart_download(&sc) == ENXIO && !g.restarts);
+        g.lpctl = 0;
+        g.restart_error = EIO;
+        assert(mwx_bootstrap_restart_download(&sc) == EIO && !g.polls);
+        g.restart_error = 0;
+        g.poll_error = ETIMEDOUT;
+        assert(mwx_bootstrap_restart_download(&sc) == ETIMEDOUT && sc.sc_boot_restart_download);
+        g.poll_error = 0;
+        assert(!mwx_bootstrap_restart_download(&sc) && !sc.sc_boot_restart_download);
+        assert(!mwx_bootstrap_restart_download(&sc) && g.restarts == 3 && g.polls == 2);
+        assert(g.sem_get_calls == 1 && !g.sem_rel_calls && !g.patch_dl_calls);
+    }
+    std::puts("OK: firmware semaphore retry, ROM restart and PATCH_IS_DL tests passed");
     return 0;
 }
 """

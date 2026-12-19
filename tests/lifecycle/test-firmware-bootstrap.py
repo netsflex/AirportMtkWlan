@@ -13,7 +13,7 @@ def body(signature):
 
 
 attach = body("bool\nmwx_attach(")
-steps = ["mwx_ensure_drv_own(", "mwx_wfsys_reset(", "mwx_dma_disable(",
+steps = ["mwx_ensure_drv_own(", "mwx_bootstrap_wfsys_reset(", "mwx_dma_disable(",
          "mwx_dma_alloc(", "pci_intr_establish(", "mwx_dma_enable(", "mwx_preinit("]
 assert [attach.index(s) for s in steps] == sorted(attach.index(s) for s in steps)
 assert "mwx_dma_enable(" not in body("int\nmwx_dma_alloc(")
@@ -124,6 +124,7 @@ void delay(int) {}
 unsigned mwx_reg_addr(mwx_softc *,unsigned reg) {return reg;}
 unsigned bus_space_read_4(bool,bool,unsigned) {return busy;}
 int mwx_wfsys_reset(mwx_softc *s) { assert(s->sc_dma_resetting); events+='W'; return 0; }
+int mwx_bootstrap_wfsys_reset(mwx_softc *s) { assert(s->sc_bootstrapping); return mwx_wfsys_reset(s); }
 int mwx_dma_reset_rings_locked(mwx_softc *s) {
     assert(gated && s->sc_dma_resetting);
     ++s->sc_dma_reset_gen; s->sc_dma_resetting=false; events+='R'; return 0;
