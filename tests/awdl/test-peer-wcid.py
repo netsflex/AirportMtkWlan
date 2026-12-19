@@ -118,12 +118,13 @@ constexpr size_t ETHER_ADDR_LEN = 6;
 struct Packet { const uint8_t *bytes; size_t length; };
 using mbuf_t = const Packet *;
 struct ieee80211_node {};
-constexpr int IEEE80211_S_RUN = 4, IEEE80211_STATUS_REFUSED = 37, MBUF_DONTWAIT = 1;
+constexpr int IEEE80211_S_SCAN = 1, IEEE80211_S_RUN = 4, IEEE80211_STATUS_REFUSED = 37, MBUF_DONTWAIT = 1;
 enum class MwxAwdlTx { BaRequest, BaAction, LlwAction };
 enum { MWX_HW_MT7922=22, MWX_FLAG_SCANNING=1, MWX_FLAG_BGSCAN=2 };
 struct mwx_softc {
     int sc_hwtype=MWX_HW_MT7922, sc_flags=0;
-    uint8_t sc_awdl_assoc_channel=157;
+    uint8_t sc_awdl_assoc_channel=157, sc_awdl_standalone_chan=0;
+    bool sc_awdl_want_dev=true, standaloneIdle=false;
     bool sc_stopping=false, sc_detaching=false, sc_suspended=false, sc_awdl_peer_busy=false, sc_offchan_bgscan=false;
     bool sc_awdl_dev_active, sc_awdl_ba_enabled, sc_awdl_rx_ba_enabled, sc_awdl_offchan_rx_ba, sc_awdl_tx_amsdu, sc_resetting;
     struct { int ic_state; ieee80211_node *ic_bss; } sc_ic;
@@ -171,15 +172,17 @@ static std::function<void(RxBa &)> duringSetup;
 
 struct MwxAwdlPeerFirmware {
     uint32_t txError7=0;
+    std::function<void()> duringTxBa;
     uint32_t programBa(TxBa &tx, bool enable, uint8_t) {
         assert(enable && tx.firmwareMayExist && tx.accepted());
+        if (duringTxBa) duringTxBa();
         return txError7;
     }
     uint32_t clearBa(TxBa &tx) {
         if (!txError7) tx.firmwareMayExist=false;
         return txError7;
     }
-    bool canInstall(uint8_t channel) const { return channel == 157 || channel == 149; }
+    bool canInstall(uint8_t channel) const { return channel == 157 || channel == 149 || channel == 44; }
     uint32_t clearRxBa(RxBa &ba, const uint8_t *) const {
         rxBaCommands.push_back(2);
         ba.active = ba.firmwareMayExist = false;
@@ -203,9 +206,10 @@ void mbuf_freem(mbuf_t) {}
 void *mbuf_data(mbuf_t) { return txBytes; }
 void mbuf_setlen(mbuf_t, size_t n) { txPacket.length = n; }
 void mbuf_pkthdr_setlen(mbuf_t p, size_t n) { assert(p->length == n); }
-int mwx_tx(mwx_softc *, mbuf_t p, ieee80211_node *node, bool doorbell, MwxAwdlTx tag) {
+int mwx_tx(mwx_softc *sc, mbuf_t p, ieee80211_node *node, bool doorbell, MwxAwdlTx tag) {
     if (tag==MwxAwdlTx::LlwAction) {
         assert(node && doorbell && p->length>=30);
+        assert(node==(sc->sc_ic.ic_state==IEEE80211_S_RUN ? sc->sc_ic.ic_bss : &sc->sc_vif.vif_mn.ni));
         return txError;
     }
     assert(node && doorbell && tag == MwxAwdlTx::BaAction);
@@ -240,7 +244,87 @@ static void mwx_awdl_peer_error(struct mwx_softc *, Failure) { assert(false); }
 static bool mwx_awdl_peer_radio_ready(mwx_softc*) {return true;}
 static bool mwx_awdl_retry_pending(mwx_softc*) {return false;}
 static bool mwx_tx_has_room(mwx_softc*, unsigned) {return true;}
+static bool mwx_awdl_standalone_idle(const mwx_softc *sc) {return sc->standaloneIdle;}
 #include "MtkMwxLLWBa.inc"
+
+// Exercise the actual post-transmit sampling decision with a matching TXS.
+static void llwSample(mwx_softc *sc, uint8_t channel, uint16_t sequence) {
+    uint8_t bytes[24]{};
+    ItlAWDL::write16(bytes+22, sequence<<4);
+    auto &sample=sc->sc_awdl_completions.llwNegotiation;
+    rxBaNowUS+=750000;
+    sample.pending=true;
+    sample.expected=sequence;
+    sample.requestedUS=rxBaNowUS;
+    // LLW_SAMPLE
+    sample.report(0,uint32_t(sequence)<<20,uint32_t(wcid)<<16,
+                  uint32_t(MtkAwdl::llwTxStatusPid)<<24,wcid,++rxBaNowUS);
+    assert(!sample.pending && sample.last==sequence);
+    llw.confirmed(sample.last,rxBaNowUS);
+}
+
+static void testStandaloneLlwBa(uint8_t channel, bool interrupted) {
+    using namespace MtkAwdl;
+    mwx_softc sc{};
+    auto &peer=sc.sc_awdl_peer;
+    auto &llw=peer.llw;
+    auto &stats=sc.sc_awdl_completions.llwBa;
+    sc.sc_ic.ic_state=IEEE80211_S_SCAN;
+    sc.sc_awdl_dev_active=sc.sc_awdl_ba_enabled=peer.active=true;
+    sc.sc_awdl_assoc_channel=0;
+    sc.sc_awdl_tx_channel=sc.sc_awdl_standalone_chan=peer.channel=channel;
+    sc.sc_offchan.sessionMode=SessionMode::HomeOnly;
+    sc.standaloneIdle=true;
+    memcpy(peer.mac,nextMac,6);
+    memcpy(sc.sc_awdl_mac,firstMac,6);
+    txError=0;
+    // A cached channel during a scan, an away visit and a 2.4 GHz fallback
+    // must not contribute samples to a new TID 7 negotiation.
+    sc.standaloneIdle=false;
+    llwSample(&sc,channel,1);
+    assert(!llw.run);
+    sc.standaloneIdle=true;
+    sc.sc_offchan.phase=Phase::Away;
+    llwSample(&sc,channel,2);
+    assert(!llw.run);
+    sc.sc_offchan.phase=Phase::Home;
+    sc.sc_awdl_tx_channel=sc.sc_awdl_standalone_chan=peer.channel=6;
+    llwSample(&sc,6,3);
+    assert(!llw.run);
+    sc.sc_awdl_tx_channel=sc.sc_awdl_standalone_chan=peer.channel=channel;
+    for (unsigned i=0;i<4;i++) llwSample(&sc,channel,4+i);
+    assert(llw.ready(rxBaNowUS));
+    sc.sc_awdl_standalone_chan=0;
+    mwx_llw_ba_poll(&sc,rxBaNowUS,true);
+    assert(!stats.sent);
+    sc.sc_awdl_standalone_chan=channel;
+    peer.channel=channel==149 ? 44 : 149;
+    mwx_llw_ba_poll(&sc,rxBaNowUS,true);
+    assert(!stats.sent);
+    peer.channel=channel;
+    mwx_llw_ba_poll(&sc,rxBaNowUS,true);
+    BaRequest req{};
+    assert(stats.sent==1 && parseBaRequest(txBytes,33,req) && req.tid==7 && req.ssn==8);
+    uint8_t response[baRequestLength];
+    buildBaResponse(response,nextMac,firstMac,req,0);
+    const Packet packet{response,sizeof(response)};
+    assert(mwx_awdl_ba_rx(&sc,&packet,channel) && llw.tx.accepted());
+    MwxAwdlPeerFirmware fw{};
+    sc.standaloneIdle=false;
+    mwx_llw_ba_service(&sc,fw);
+    assert(!llw.tx.firmwareMayExist);
+    sc.standaloneIdle=true;
+    if (interrupted) fw.duringTxBa=[&]{sc.standaloneIdle=false;};
+    mwx_llw_ba_service(&sc,fw);
+    if (interrupted) {
+        assert(!stats.activated && stats.lastError==ECANCELED && llw.cleanup());
+        rxBaNowUS+=500000;
+        mwx_llw_ba_service(&sc,fw);
+        assert(!llw.tx.firmwareMayExist);
+    } else {
+        assert(stats.activated==1 && llw.tx.active());
+    }
+}
 
 static void testLlwBa() {
     using namespace MtkAwdl;
@@ -249,8 +333,9 @@ static void testLlwBa() {
     auto &peer=sc.sc_awdl_peer;
     auto &l=peer.llw;
     auto &stats=sc.sc_awdl_completions.llwBa;
+    ieee80211_node ap{};
     sc.sc_ic.ic_state=IEEE80211_S_RUN;
-    sc.sc_ic.ic_bss=&sc.sc_vif.vif_mn.ni;
+    sc.sc_ic.ic_bss=&ap;
     l.channel=sc.sc_awdl_tx_channel=peer.channel=157;
     memcpy(sc.sc_awdl_mac,firstMac,6);
     memcpy(peer.mac,nextMac,6);
@@ -259,10 +344,14 @@ static void testLlwBa() {
     peer.ba.nextSequence=900;
     peer.ba.window=32;
     txError=0;
+    // An associated Mac visiting a social channel still trains on home only.
+    rxBaNowUS=0;
+    sc.sc_offchan.phase=Phase::Away;
+    llwSample(&sc,149,4091);
+    assert(!l.run);
+    sc.sc_offchan.phase=Phase::Home;
     for (unsigned i=0;i<4;i++) {
-        rxBaNowUS=(i+1)*1000000;
-        l.submitted(4092+i,rxBaNowUS,true);
-        l.confirmed(4092+i,++rxBaNowUS);
+        llwSample(&sc,157,4092+i);
         mwx_llw_ba_poll(&sc,rxBaNowUS,true);
         assert(stats.sent==(i==3));
     }
@@ -1553,6 +1642,9 @@ int main()
     testFailureSteps();
     testRxBaRecoveryAndSticky();
     testLlwBa();
+    testStandaloneLlwBa(149,false);
+    testStandaloneLlwBa(44,false);
+    testStandaloneLlwBa(149,true);
     testLlwRxTiming();
     testLlwRxHandoff();
 }
@@ -1561,6 +1653,8 @@ with tempfile.TemporaryDirectory(prefix="mtk-awdl-wcid-test-") as path:
     source = Path(path, "test.cpp")
     exe = Path(path, "test")
     driver = (root / "SimpleMtkWlan/hal_mwx/MtkMwx.cpp").read_text()
+    start = driver.index("auto &llw = sc->sc_awdl_peer.llw;", driver.index("IOReturn MtkMwx::transmitAwdlAnnouncement("))
+    body = body.replace("// LLW_SAMPLE", driver[start:driver.index("\n\t}", start)])
     errors = driver.split("static void\nmwx_awdl_ba_error(", 1)[1].split("static void\nmwx_awdl_rx_ba_service", 1)[0]
     rx = driver.split("static bool\nmwx_awdl_ba_rx(", 1)[1].split("static int\nmwx_awdl_ba_send", 1)[0]
     responder = driver.split("static void\nmwx_awdl_rx_ba_service(", 1)[1].split("static void\nmwx_awdl_rx_deliver", 1)[0]

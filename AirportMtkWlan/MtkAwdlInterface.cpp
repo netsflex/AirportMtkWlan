@@ -1985,6 +1985,10 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     lastCompletions.offchan = counts.offchan;
     lastCompletions.offchan2g = counts.offchan2g;
     lastCompletions.visitsAvailable = counts.visitsAvailable;
+    if (counts.standaloneChannel != lastCompletions.standaloneChannel) {
+        lastCompletions.standaloneChannel = counts.standaloneChannel;
+        setProperty("MtkAwdlStandaloneChannel", counts.standaloneChannel, 32);
+    }
     const bool regChanged = lastCompletions.ch149Allowed != counts.ch149Allowed ||
         lastCompletions.ch44Allowed != counts.ch44Allowed ||
         lastCompletions.ch6Allowed != counts.ch6Allowed;
@@ -3725,6 +3729,7 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     setProperty("MtkAwdlTargetSchedules", UInt64(0), 32);
     setProperty("MtkAwdlMIServiceRecordStatus", "waiting for native template");
     setProperty("MtkAwdlInfraChannel", UInt64(0), 32);
+    setProperty("MtkAwdlStandaloneChannel", UInt64(0), 32);
     setProperty("MtkAwdlActiveChannel", UInt64(0), 32);
     setProperty("MtkAwdlRadioSyncActive", false);
     setProperty("MtkAwdlNativeKeepalives", UInt64(0), 32);

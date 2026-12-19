@@ -69,6 +69,7 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
         auto &v = sc->sc_offchan;
         bzero(v.slots, sizeof(v.slots));
         v.syncEnabled = false;
+        mwx_awdl_standalone_leave(sc);
         v.setOwner(nullptr);
         v.lastAwayData = v.urgentUntil = v.homeBusyUntil = 0;
         if (!v.inVisit()) return kIOReturnSuccess;
@@ -290,6 +291,125 @@ mwx_offchan_resolve_channel(struct mwx_softc *sc, uint8_t primary, uint8_t desir
     return narrow;
 }
 
+static bool
+mwx_awdl_standalone_hw(const struct mwx_softc *sc)
+{
+    return sc->sc_fw_loaded && sc->sc_memh && !sc->sc_detaching &&
+        !sc->sc_resetting && !sc->sc_dma_resetting && !sc->sc_hard_reset &&
+        !sc->sc_suspended && !sc->sc_sys_suspended;
+}
+
+// Without a BSS there is no AP to notify or return to. WCL parks a station
+// in SCAN between sweeps. ic_wcl_scan_active describes the probe type and
+// may still be set after the last sweep completed.
+static bool
+mwx_awdl_standalone_idle(const struct mwx_softc *sc)
+{
+    const auto &ic = sc->sc_ic;
+    return sc->sc_awdl_standalone_enabled && sc->sc_offchan.syncEnabled &&
+        sc->sc_offchan.phase == Phase::Home && ic.ic_opmode == IEEE80211_M_STA &&
+        sc->sc_ns_state == ic.ic_state &&
+        (ic.ic_state == IEEE80211_S_INIT ||
+         (ic.ic_state == IEEE80211_S_SCAN && ic.ic_wcl_scan_idle)) &&
+        (ic.ic_if.if_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING) &&
+        !ic.ic_wcl_scan_requested && !ic.ic_wcl_join_requested && !ic.ic_wcl_mac_reconfig &&
+        !(sc->sc_flags & (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN)) && !sc->sc_offchan_bgscan &&
+        !sc->sc_stopping && mwx_awdl_standalone_hw(sc);
+}
+
+static uint8_t
+mwx_awdl_standalone_target(struct mwx_softc *sc)
+{
+    if (!mwx_awdl_standalone_idle(sc)) return 0;
+    if (mwx_offchan_allowed(sc, 149)) return 149;
+    if (mwx_offchan_allowed(sc, 44)) return 44;
+    return mwx_offchan_allowed(sc, 6) ? 6 : 0;
+}
+
+static uint8_t
+mwx_awdl_standalone_channel(struct mwx_softc *sc)
+{
+    const auto ch = sc->sc_awdl_standalone_chan;
+    return ch && ch == mwx_awdl_standalone_target(sc) ? ch : 0;
+}
+
+static void
+mwx_awdl_standalone_leave(struct mwx_softc *sc)
+{
+    if (!sc->sc_awdl_standalone_chan) return;
+    sc->sc_awdl_standalone_chan = 0;
+    sc->sc_awdl_radio_primary = 0;
+    sc->sc_awdl_radio_width = {};
+    if (mwx_awdl_standalone_hw(sc))
+        mwx_offchan_release_filter(sc);
+}
+
+static bool
+mwx_awdl_standalone_ready(struct mwx_softc *sc)
+{
+    return !sc->sc_awdl_standalone_busy && !sc->sc_awdl_peer_busy &&
+        !mwx_awdl_retry_pending(sc) && mwx_now_us() >= sc->sc_awdl_standalone_retry_us;
+}
+
+static void
+mwx_awdl_standalone_sync(struct mwx_softc *sc, bool enabled)
+{
+    auto &v = sc->sc_offchan;
+    if (v.syncEnabled != enabled) ++sc->sc_awdl_standalone_gen;
+    v.syncEnabled = enabled;
+    if (sc->sc_ic.ic_state == IEEE80211_S_RUN) return;
+    const auto target = mwx_awdl_standalone_target(sc);
+    if (sc->sc_awdl_standalone_chan != target)
+        mwx_awdl_standalone_leave(sc);
+    if (target && !sc->sc_awdl_standalone_chan && mwx_awdl_standalone_ready(sc))
+        task_add(sc->sc_nswq, &sc->sc_offchan_task);
+}
+
+// Runs on sc_nswq alongside scan/join. Each MCU wait opens the workloop
+// gate, so an arriving WCL request can invalidate either half of the tune.
+static void
+mwx_awdl_standalone_tune(struct mwx_softc *sc)
+{
+    const auto target = mwx_awdl_standalone_target(sc);
+    if (!target || sc->sc_awdl_standalone_chan || !mwx_awdl_standalone_ready(sc)) return;
+    const auto ch = mwx_offchan_resolve_channel(sc, target, sc->sc_awdl_max_bw, false);
+    const auto scanGen = sc->sc_scan_gen;
+    const auto assocGen = sc->sc_assoc_gen;
+    const auto syncGen = sc->sc_awdl_standalone_gen;
+    auto current = [&] {
+        return scanGen == sc->sc_scan_gen && assocGen == sc->sc_assoc_gen &&
+            syncGen == sc->sc_awdl_standalone_gen && target == mwx_awdl_standalone_target(sc);
+    };
+    const uint32_t filter = mwx_read(sc, MT_WF_RFCR(0));
+    sc->sc_awdl_standalone_busy = true;
+    int err = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_SET_RX_PATH, true,
+        target, ch.width, ch.center);
+    const bool switchChannel = !err && current();
+    if (switchChannel)
+        err = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_CHANNEL_SWITCH, true,
+            target, ch.width, ch.center);
+    sc->sc_awdl_standalone_busy = false;
+    if (!switchChannel || err || !current()) {
+        // Either command can overwrite RFCR. Restore it only while our
+        // serial worker still owns the radio, before the next scan/join.
+        if (mwx_awdl_standalone_hw(sc) && !sc->sc_stopping &&
+            sc->sc_offchan.phase == Phase::Home && sc->sc_ic.ic_state != IEEE80211_S_RUN &&
+            !(sc->sc_flags & (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN)))
+            mwx_write(sc, MT_WF_RFCR(0), filter);
+        if (err) sc->sc_awdl_standalone_retry_us = mwx_now_us() + 500000;
+        return;
+    }
+    constexpr uint32_t bits = MT_WF_RFCR_DROP_OTHER_BSS | MT_WF_RFCR_DROP_A3_BSSID |
+        MT_WF_RFCR_DROP_A3_MAC | MT_WF_RFCR_DROP_A2_BSSID | MT_WF_RFCR_DROP_MCAST |
+        MT_WF_RFCR_DROP_BCAST | MT_WF_RFCR_DROP_MCAST_FILTERED;
+    sc->sc_offchan_filter_bits |= filter & bits;
+    mwx_write(sc, MT_WF_RFCR(0), filter & ~bits);
+    mt7921_mac_set_timing(sc, target);
+    sc->sc_awdl_radio_primary = target;
+    sc->sc_awdl_radio_width = {ch.width, ch.center};
+    sc->sc_awdl_standalone_chan = target;
+}
+
 static void
 mwx_offchan_finish_bgscan(struct mwx_softc *sc)
 {
@@ -345,6 +465,10 @@ mwx_offchan_task(void *arg)
             mwx_offchan_finish_bgscan(sc);
             return kIOReturnSuccess;
         }
+        if (sc->sc_ic.ic_state != IEEE80211_S_RUN) {
+            mwx_awdl_standalone_tune(sc);
+            return kIOReturnSuccess;
+        }
         if (!mwx_offchan_due(sc, visit)) return kIOReturnSuccess;
         auto &v = sc->sc_offchan;
         MwxOffchannel::Channel home{v.home, 0, v.home};
@@ -380,7 +504,7 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
         !getMainWorkLoop()->inGate()) return;
     auto &v = sc->sc_offchan;
     v.disallowCh149 = !mwx_offchan_allowed(sc, 149);
-    v.syncEnabled = slots != nullptr;
+    mwx_awdl_standalone_sync(sc, slots != nullptr);
     v.setOwner(slots && intent && intent->hasOwner ? intent->ownerMac : nullptr);
     if (!slots || !v.enabled) intent = nullptr;
     const auto now = mwx_now_us();

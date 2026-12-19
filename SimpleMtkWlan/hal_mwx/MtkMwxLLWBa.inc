@@ -1,3 +1,16 @@
+// A standalone peer owns one tuned 5 GHz channel. A same-band WCID usable
+// during an off-channel visit is not sufficient for a standalone agreement.
+static bool
+mwx_llw_ba_standalone(const struct mwx_softc *sc, uint8_t channel)
+{
+    return channel >= 36 && !sc->sc_awdl_assoc_channel &&
+        channel == sc->sc_awdl_standalone_chan &&
+        sc->sc_offchan.homeDataAllowed(channel, sc->sc_awdl_tx_channel) &&
+        sc->sc_awdl_dev_active && sc->sc_awdl_want_dev &&
+        sc->sc_awdl_peer.active && sc->sc_awdl_peer.channel == channel &&
+        mwx_awdl_standalone_idle(sc);
+}
+
 // Poll TID 7 negotiation on the home channel. Defer firmware commands
 // to the serialized BA worker because they may sleep.
 static void
@@ -29,8 +42,10 @@ mwx_llw_ba_poll(struct mwx_softc *sc, uint64_t now, bool onPeerChan)
         return;
     }
     if (!tx.sendDelba && !llw.ready(now)) return;
-    if (!mwx_tx_has_room(sc,8) || sc->sc_ic.ic_state!=IEEE80211_S_RUN || !sc->sc_ic.ic_bss) return;
-    auto *node = sc->sc_ic.ic_bss;
+    const bool standalone = mwx_llw_ba_standalone(sc, llw.channel);
+    if (!mwx_tx_has_room(sc,8) ||
+        (!standalone && (sc->sc_ic.ic_state!=IEEE80211_S_RUN || !sc->sc_ic.ic_bss))) return;
+    auto *node = standalone ? &sc->sc_vif.vif_mn.ni : sc->sc_ic.ic_bss;
     if (tx.sendDelba) {
         uint8_t frame[MtkAwdl::baDelbaLength];
         MtkAwdl::buildDelba(frame,sc->sc_awdl_mac,peer.mac,7);
@@ -41,7 +56,7 @@ mwx_llw_ba_poll(struct mwx_softc *sc, uint64_t now, bool onPeerChan)
         return;
     }
     if (!sc->sc_awdl_ba_enabled || llw.channel!=sc->sc_awdl_tx_channel || peer.ba.requested() || sc->sc_awdl_tx_channel<36 ||
-        sc->sc_awdl_tx_channel!=sc->sc_awdl_assoc_channel ||
+        (!standalone && sc->sc_awdl_tx_channel!=sc->sc_awdl_assoc_channel) ||
         sc->sc_awdl_completions.dataInFlight>8 || sc->sc_offchan_bgscan) return;
     // LLW cycles through 0x81..0xff. TID 0 can reuse these tokens, so
     // response matching also checks the TID.
@@ -71,13 +86,15 @@ mwx_llw_ba_service(struct mwx_softc *sc, MwxAwdlPeerFirmware &firmware)
     auto &stats = sc->sc_awdl_completions.llwBa;
     const auto channel = sc->sc_awdl_tx_channel;
     if (tx.holdData()) {
+        const bool standalone = mwx_llw_ba_standalone(sc, channel);
         if (tx.expired(mwx_now_us()) || !firmware.canInstall(channel) ||
-            channel!=llw.channel || channel!=sc->sc_awdl_assoc_channel) return;
+            channel!=llw.channel || (!standalone && channel!=sc->sc_awdl_assoc_channel)) return;
         tx.firmwareMayExist=true;
         const auto error = firmware.programBa(tx,true,channel);
         // Recheck the agreement after the MCU wait releases the gate. The peer may have sent DELBA.
         if (!error && peer.active && mwx_now_us()<tx.deadlineUS && sc->sc_offchan.phase==Phase::Home &&
-            channel==sc->sc_awdl_tx_channel && firmware.canInstall(channel) && tx.activate(0)) {
+            channel==sc->sc_awdl_tx_channel && firmware.canInstall(channel) &&
+            (!standalone || mwx_llw_ba_standalone(sc, channel)) && tx.activate(0)) {
             ++stats.activated;
             stats.window=tx.window;
             return;
