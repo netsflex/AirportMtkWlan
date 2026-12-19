@@ -27,6 +27,7 @@ body = r"""
 #include "MtkMwxOffchannel.hpp"
 using MwxOffchannel::Phase;
 #include <HAL/MtkAwdlAnnouncement.hpp>
+#include <HAL/MtkLLWRxTiming.hpp>
 
 using namespace MwxAwdlPeer;
 
@@ -132,6 +133,7 @@ struct mwx_softc {
     MwxOffchannel::State sc_offchan;
     MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<mbuf_t>> sc_awdl_reorder[rxBaTids];
     MtkAwdl::AnnouncementCompletions sc_awdl_completions;
+    MtkAwdl::LLWRxTiming sc_llw_timing{};
     struct {
         MtkAwdl::BaRequest request;
         uint8_t mac[6];
@@ -442,6 +444,42 @@ static void testBaRxDiagnostics()
     assert(mwx_awdl_ba_rx(&sc, &packet, 157));
     mwx_awdl_rx_ba_service(&sc, firmware, 0);
     assert(rxBaCommands.back() == 4 && counts.peerBaRxRespSent == 8);
+}
+
+static void testLlwRxTiming()
+{
+    using namespace MtkAwdl;
+    mwx_softc sc{};
+    sc.sc_awdl_dev_active = sc.sc_awdl_rx_ba_enabled = sc.sc_awdl_peer.active = true;
+    sc.sc_awdl_tx_channel = sc.sc_awdl_peer.channel = sc.sc_awdl_assoc_channel = 149;
+    memcpy(sc.sc_awdl_mac, firstMac, 6);
+    memcpy(sc.sc_awdl_peer.mac, nextMac, 6);
+    MwxAwdlPeerFirmware firmware{};
+    auto &log = sc.sc_llw_timing;
+    log.enabled = true;
+    uint8_t frame[baRequestLength];
+    const Packet packet{frame, sizeof(frame)};
+    for (unsigned tid : {0u, 6u, 7u}) {
+        buildBaRequest(frame, nextMac, firstMac, 41, 4095, false, tid);
+        assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+        mwx_awdl_rx_ba_service(&sc, firmware, tid);
+        assert(sc.sc_awdl_peer.rxBa[tid].active && sc.sc_awdl_reorder[tid].head == 4095);
+        assert(log.events == (tid == 7 ? 3u : 0u));
+    }
+    assert(log.first[0].kind == 'Q' && log.first[1].kind == 'I' && log.first[2].kind == 'A');
+    assert(log.first[2].sn == 4095 && log.first[2].head == 4095 && log.first[2].detail == 41);
+    uint8_t delba[baDelbaLength];
+    buildDelba(delba, nextMac, firstMac, 7);
+    const Packet stop{delba, sizeof(delba)};
+    assert(mwx_awdl_ba_rx(&sc, &stop, 149));
+    assert(log.first[3].kind == 'L' && sc.sc_awdl_peer.rxBa[7].stopping);
+    mwx_awdl_rx_ba_service(&sc, firmware, 7);
+    buildBaRequest(frame, nextMac, firstMac, 42, 500, false, 7);
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    rxBaMcuError = EIO;
+    mwx_awdl_rx_ba_service(&sc, firmware, 7);
+    rxBaMcuError = 0;
+    assert(log.events == 7 && log.first[6].kind == 'F' && !sc.sc_awdl_peer.rxBa[7].active);
 }
 
 static void testAwayBaDecline()
@@ -1328,6 +1366,7 @@ int main()
     testFailureSteps();
     testRxBaRecoveryAndSticky();
     testLlwBa();
+    testLlwRxTiming();
 }
 """
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-wcid-test-") as path:

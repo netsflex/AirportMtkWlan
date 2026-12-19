@@ -33,6 +33,7 @@
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkAwdlPeerIdentity.hpp>
+namespace MtkAwdl { struct LLWRxTiming; }
 #endif
 
 /* Intel's RSSI floor; the MediaTek HAL keeps ni_rssi the same way (dBm + 100). */
@@ -232,7 +233,7 @@ public:
     IO80211VirtualInterface *getAwdlInterface() const { return fAwdlIf; }
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     void observeAwdlAction(mbuf_t, uint32_t channel, int32_t rssi);
-    void observeAwdlData(mbuf_t, uint32_t channel, bool batch = false, uint64_t rxTimeUS = 0);
+    void observeAwdlData(mbuf_t, uint32_t channel, bool batch, uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *);
     void flushAwdlRx();
     void awdlTxCompleted();
     IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool doorbell = true);

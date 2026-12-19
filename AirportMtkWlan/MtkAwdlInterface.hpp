@@ -6,6 +6,7 @@
 #include "MtkAwdlNeighbors.hpp"
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkLLWTxAudit.hpp>
+#include <HAL/MtkLLWRxTiming.hpp>
 #include <HAL/MtkAwdlPeerCache.hpp>
 #include <HAL/MtkAwdlUnicastMI.hpp>
 #include <HAL/MtkLLWSetup.hpp>
@@ -25,7 +26,7 @@ public:
     IOReturn initializeNetwork(IO80211Controller *, IOWorkLoop *, const ether_addr &);
     void observeAction(IO80211Controller *, mbuf_t, uint32_t channel, int32_t rssi);
     IOReturn enableIPv6(AirportItlwm *);
-    void observeData(mbuf_t, uint32_t, bool batch = false, uint64_t rxTimeUS = 0);
+    void observeData(mbuf_t, uint32_t, bool batch, uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *);
     void flushRxBatch();
     void stopLLW();
     void onTxCompleted(AirportItlwm *);

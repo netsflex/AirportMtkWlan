@@ -128,7 +128,7 @@ UInt32 MtkLLWInterface::submit(OSObject *owner, IOSkywalkTxSubmissionQueue *,
     return n;
 }
 
-void MtkLLWInterface::receive(const ItlAWDL::DataFrameView &view)
+void MtkLLWInterface::receive(const ItlAWDL::DataFrameView &view, uint64_t *enqueueUS)
 {
     if (!parent || !loop || !loop->inGate() || !registered) return;
     auto *buffers = reinterpret_cast<ItlSkywalkPoolView *>(pool);
@@ -150,6 +150,7 @@ void MtkLLWInterface::receive(const ItlAWDL::DataFrameView &view)
                 &written) == ItlAWDL::BuildResult::Ready &&
             written == view.ip.length + 14) {
             if (itlRxEnqueue(queues[1], &p, 1, 0) == kIOReturnSuccess) {
+                if (enqueueUS) *enqueueUS = MtkAWDLInterface::clockUS();
                 count(rx, "MtkLLWRxDelivered");
                 return;
             }

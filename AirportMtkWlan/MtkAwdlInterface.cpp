@@ -3403,7 +3403,8 @@ void MtkAWDLInterface::flushRxBatch()
     }
 }
 
-void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, uint64_t rxTimeUS)
+void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch,
+                                   uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *timing)
 {
     if (!mbuf)
         return;
@@ -3474,7 +3475,11 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, ui
             if (snap) ++llwSnapRx;
             else ++llwAppleRx;
             if (frame[1] & 0x80) ++llwHT;
-            llw->receive(view);
+            // The HAL preserves the original arrival time across reorder releases.
+            auto *sample = timing ? timing->packet(rxTimeUS, view.source, view.wifiSequence,
+                frame[0] == 0x88 ? frame[24] & 15 : 16, (frame[1] & 8) != 0) : nullptr;
+            if (sample) sample->readyUS = clockUS();
+            llw->receive(view, sample ? &sample->enqueueUS : nullptr);
         }
         return;
     }
