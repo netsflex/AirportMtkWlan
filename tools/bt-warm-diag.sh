@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# bt-warm-diag.sh — one-shot dump of the MT7921 Bluetooth bring-up state.
+# bt-warm-diag.sh — one-shot dump of the MediaTek Bluetooth bring-up state.
 #
 # Run after a warm reboot to capture everything needed to diagnose why the
 # BT USB function did not come up. Reads the persistent IORegistry logs
@@ -19,7 +19,8 @@ kmutil showloaded 2>/dev/null | grep -iE 'AirportMtk|MtkWlan|BtFw|BtPatcher'
 
 hr "AirportItlwm BT properties"
 ioreg -w0 -r -c AirportItlwm -l 2>/dev/null \
-    | grep -oE '"MtkBt(SubsysReset|SubsysResetLate|PortResetStatus|PortResetAttempts|PortResetPortSCBefore|PortResetPortSCAfter|PortResetPowered|PortResetForce|FwStatus|FwResetAttempts|CoexProfileActive|RegDevIdEarly|RegMiscEarly|RegRguWfEarly|RegConnV3Early|RegDevIdLate|RegMiscLate|RegRguWfLate|RegConnV3Late)"[^;]*'
+    | grep -E '"MtkBt(Recovery|UsbLocation|SubsysReset|CoexProfileActive)" =' \
+    || echo "(no Wi-Fi recovery status)"
 
 hr "BT firmware kext log (MtkBtFwLog)"
 ioreg -w0 -r -c IOUSBHostDevice -l 2>/dev/null \
@@ -47,28 +48,26 @@ for line in m.group(1).replace("\\n","\n").split("\n"):
     if any(k in low for k in ["bt","reset","subsys","pinmux","btsys","mtkbt"]):
         print(line)'
 
-hr "MTK BT USB device present? (VID 0x0e8d / 0x13d3 / 0x0489)"
-ioreg -w0 -r -c IOUSBHostDevice -l 2>/dev/null \
-    | grep -iE '"idVendor" = (3725|5083|1161)|"USB Product Name"|"idProduct" = (31073|13672|57652)' | head -20 \
-    || echo "(no MTK BT USB device)"
-
-hr "XHCI port 10 (HS10) PORTSC / connect count"
-ioreg -w0 -r -c AppleUSBHostPort -l 2>/dev/null \
-    | python3 -c 'import sys,re
-t=sys.stdin.read()
-found=False
-for m in re.finditer(r"\"port\" = <([0-9a-f]+)>",t):
-    p=int(m.group(1)[:2],16)
-    if p!=10: continue
-    found=True
-    seg=t[m.end():m.end()+1400]
-    st=re.search(r"\"port-status\" = (\d+)",seg)
-    c=re.search(r"\"kPortStatConnectCount\"=(\d+)",seg)
-    on=re.search(r"\"kPowerStateOn\"=\"(\d+)ms",seg)
-    sus=re.search(r"\"kPowerStateSuspended\"=\"(\d+)ms",seg)
-    print("port-status=%s connect=%s On=%sms Sus=%sms"%(st.group(1) if st else "?", c.group(1) if c else "?", on.group(1) if on else "?", sus.group(1) if sus else "?"))
-if not found:
-    print("(port 10 not found)")'
+hr "USB ports with attached devices or enumeration failures"
+ioreg -a -r -c AppleUSBHostPort -l -d 2 2>/dev/null \
+    | python3 -c 'import sys, plistlib
+for port in plistlib.loads(sys.stdin.buffer.read()):
+    stats = port.get("port-statistics", {})
+    failures = stats.get("kPortStatAddressFailureCount", 0)
+    enum = stats.get("kPortStatEnumerationFailureCount", 0)
+    pending = any(key.startswith("MtkBtFwResetOwner-") for key in port)
+    children = port.get("IORegistryEntryChildren", [])
+    if not (children or failures or enum or pending):
+        continue
+    loc = port.get("locationID", 0) & 0xffffffff
+    print("port=%08x addressFailures=%d enumFailures=%d fwResetPending=%d" %
+          (loc, failures, enum, pending))
+    for dev in children:
+        if "idVendor" in dev and "idProduct" in dev:
+            print("  %04x:%04x" % (dev["idVendor"], dev["idProduct"]),
+                  *(key + "=" + str(dev[key]) for key in
+                    ("FirmwareLoaded", "MtkBtFwStatus", "MtkBtFwResetAttempts",
+                     "MtkBtFwSubsystemReset", "MtkBtFwResetResult") if key in dev))'
 
 hr "IOBluetooth controllers"
 ioreg -w0 -r -c IOBluetoothHostController 2>/dev/null | grep -iE 'Address|Vendor|Product|Transport|Power|Class' | head -15 \
