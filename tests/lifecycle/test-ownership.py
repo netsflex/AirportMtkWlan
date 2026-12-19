@@ -71,9 +71,10 @@ int mwx_pci_flr(mwx_softc *s, IOPCIDevice *dev) {
     s->events += "FLR ";
     return s->flrError;
 }
-void mwx_pci_d3_cycle(mwx_softc *s, IOPCIDevice *dev) {
+int mwx_pci_d3_cycle(mwx_softc *s, IOPCIDevice *dev) {
     assert(dev == &pci);
     s->events += "D3 ";
+    return 0;
 }
 """
 
@@ -156,6 +157,11 @@ int main() {
     noFlr.flrError = ENODEV;
     noFlr.failures = 2;
     check(noFlr, "CLR WFSYS CLR FLR D3 WFSYS CLR ");
+    mwx_softc isolation;
+    isolation.lpctl = PCIE_LPCR_HOST_OWN_SYNC;
+    isolation.flrError = ENXIO;
+    isolation.failures = 2;
+    check(isolation, "CLR WFSYS CLR FLR ", ENXIO);
 
     mwx_softc resetGone;
     resetGone.lpctl = PCIE_LPCR_HOST_OWN_SYNC;

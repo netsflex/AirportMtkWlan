@@ -42,13 +42,21 @@ bool thread_call_free(Call*c){{std::lock_guard<std::mutex> l(c->m);c->stop=true;
 struct task{TAILQ_ENTRY(task)t_entry;void(*t_func)(void*);void*t_arg;unsigned t_flags;char name[256];};
 TAILQ_HEAD(task_list,task);
 #define TASK_ONQUEUE 1
+bool taskq_on_thread(struct taskq *);
 '''
 tests=r'''
 struct Block{std::atomic<bool> entered{false},release{false},saw_on_thread{false},saw_running{false};struct taskq*q{nullptr};};
 void block(void*p){auto*b=(Block*)p;b->saw_on_thread=taskq_on_thread(b->q);b->saw_running=taskq_is_running(b->q);b->entered=true;while(!b->release)std::this_thread::yield();}
 void count(void*p){++*(std::atomic<int>*)p;}
 void wait(std::atomic<bool>&b){auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);while(!b){assert(std::chrono::steady_clock::now()<end);std::this_thread::yield();}}
+void stop_self(void*p){
+ auto*b=(Block*)p;
+ assert(taskq_on_thread(b->q)&&!taskq_stop(b->q));
+ taskq_quiesce(b->q);
+ block(b);
+}
 int main(){
+ assert(taskq_stop(nullptr)&&taskq_stop(systq));
  for(int iteration=0;iteration<30;iteration++){
   assert(taskq_init());assert(!taskq_init());
   auto*q=taskq_create("test",1,0,0);assert(q);Block b;b.q=q;task busy{},pending{};std::atomic<int> calls{0},idle_hooks{0};
@@ -59,16 +67,44 @@ int main(){
   assert(b.saw_on_thread&&b.saw_running&&!taskq_on_thread(q)&&taskq_is_running(q));
   assert(task_add(q,&pending));assert(!task_add(q,&pending));
   assert(!task_del(systq,&pending));assert(pending.t_flags&TASK_ONQUEUE);
+  if(iteration%2){
+   assert(!taskq_stop(q)&&!taskq_stop(q));
+   assert(!(pending.t_flags&TASK_ONQUEUE)&&!task_add(q,&pending));
+  }
   std::atomic<bool> done{false};std::thread closer([&]{taskq_quiesce(q);done=true;});
   bool stopping=false;while(!stopping){IORecursiveLockLock(q->lock);stopping=q->stopping;IORecursiveLockUnlock(q->lock);}
   assert(!done);assert(!task_add(q,&pending));assert(!(pending.t_flags&TASK_ONQUEUE));
-  b.release=true;closer.join();assert(done);assert(calls==0);assert(!taskq_is_running(q)&&idle_hooks>=1);taskq_destroy(q);
+  b.release=true;closer.join();assert(done);assert(calls==0);assert(!taskq_is_running(q)&&idle_hooks>=1);
+  assert(taskq_stop(q)&&taskq_stop(q));taskq_destroy(q);
+  q=taskq_create("idle",1,0,0);assert(q&&taskq_stop(q)&&taskq_stop(q));
+  assert(!task_add(q,&pending));taskq_destroy(q);
+  // Hold the worker at entry. The scheduled call still counts after removing its task.
+  q=taskq_create("scheduled",1,0,0);assert(q);
+  IORecursiveLockLock(q->lock);
+  assert(task_add(q,&pending)&&!taskq_stop(q));
+  assert(!(pending.t_flags&TASK_ONQUEUE)&&!taskq_stop(q));
+  IORecursiveLockUnlock(q->lock);
+  taskq_quiesce(q);assert(taskq_stop(q)&&calls==0);taskq_destroy(q);
+  // Neither the task nor its idle hook may wait on its own thread call.
+  for(bool hook : {false,true}){
+   Block self;self.q=taskq_create("self",1,0,0);assert(self.q);
+   if(hook)taskq_set_idle_hook(self.q,stop_self,&self);
+   task_set(&busy,hook?count:stop_self,hook?(void*)&calls:(void*)&self,"self");
+   assert(task_add(self.q,&busy));wait(self.entered);
+   assert(self.saw_on_thread&&self.saw_running==!hook);
+   assert(!taskq_stop(self.q)&&!task_add(self.q,&pending));
+   self.release=true;
+   auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+   while(!taskq_stop(self.q)){assert(std::chrono::steady_clock::now()<end);std::this_thread::yield();}
+   taskq_destroy(self.q);
+  }
+  assert(calls==1);calls=0;
   task many[100]{};for(auto&t:many){task_set(&t,count,&calls,"run");assert(task_add(systq,&t));}
   auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
   while(calls<100){assert(std::chrono::steady_clock::now()<end);std::this_thread::yield();}
   taskq_destroy(systq);assert(systq->lock==nullptr);
  }
- puts("PASS 30 lifecycles: active callback drain, pending cancellation, reject late submissions, deduplication, wrong-queue protection, 3000 callbacks and global reinitialization.");
+ puts("PASS 30 lifecycles: nonblocking stop, task and idle hook drain, pending cancellation, late rejection, deduplication, wrong-queue protection, 3000 callbacks and global reinitialization.");
 }
 '''
 p=out/'test-queue.cpp';p.write_text(stubs+s+tests);exe=p.with_suffix('')

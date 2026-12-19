@@ -15,7 +15,9 @@ pre=r'''
 struct IOPCIDevice {};
 struct ifnet { int if_flags=0; };
 struct IC { ifnet ic_if; };
-struct Soft { IC sc_ic; bool sc_detaching=false,sc_net_attached=false; void *sc_reset_to=nullptr,*sc_dma_to=nullptr,*sc_intr_to=nullptr,*sc_amsdu_to=nullptr,*sc_nswq=nullptr,*sc_ih=nullptr; int sc_fullreset_task=0,sc_syspm_task=0; int sc_memh=0,sc_st=0,sc_mems=0; };
+enum { MWX_HW_MT7922 = 1 };
+struct Soft { IC sc_ic; bool sc_detaching=false,sc_net_attached=false; void *sc_reset_to=nullptr,*sc_dma_to=nullptr,*sc_intr_to=nullptr,*sc_amsdu_to=nullptr,*sc_nswq=nullptr,*sc_ih=nullptr; int sc_fullreset_task=0,sc_syspm_task=0; int sc_memh=0,sc_st=0,sc_mems=0;
+ bool sc_tag=true,sc_dma_started=false; int sc_hwtype=0; };
 struct PCI { int pa_pc=0; };
 std::vector<int> events; void *systq=(void*)1;
 void task_del(void*, int*) {}
@@ -29,6 +31,8 @@ void mwx_amsdu_purge(Soft *sc) {assert(sc->sc_detaching && !sc->sc_ih);events.pu
 void pci_intr_disestablish(int,void*) {events.push_back(5);}
 void mwx_write(Soft*,int,int) {events.push_back(6);}
 void mwx_dma_disable(Soft*,int) {events.push_back(6);}
+bool isolated=true;
+void mwx_halt_wifi(Soft *s) {assert(!s->sc_ih && s->sc_detaching);events.push_back(14);if(isolated)s->sc_dma_started=false;}
 void ieee80211_ifdetach(ifnet*) {events.push_back(7);}
 void mwx_txwi_free(Soft*) {events.push_back(9);}
 void mwx_dma_free(Soft*) {events.push_back(10);}
@@ -41,23 +45,29 @@ void detach(IOPCIDevice*);
 post=r'''
 int index(int n){auto it=std::find(events.begin(),events.end(),n);return it==events.end()?-1:it-events.begin();}
 int main(){
- for(int mask=0;mask<16;mask++) {
+ for(int mask=0;mask<32;mask++) {
   events.clear();MtkMwx h;h.com=new Soft;h.pci=new PCI;h.taskQueueOwned=true;
   h.com->sc_memh=(mask&1)?1:0;h.com->sc_ih=(mask&2)?(void*)2:nullptr;
   h.com->sc_net_attached=mask&4;h.com->sc_nswq=(void*)3;
+  h.com->sc_dma_started=mask&2;h.com->sc_hwtype=(mask&16)?MWX_HW_MT7922:0;
   h.com->sc_ic.ic_if.if_flags=(mask&8)?IFF_RUNNING:0;
   h.detach(nullptr); assert(!h.com&&!h.pci&&!h.taskQueueOwned);
   assert(index(2)<index(9));assert(index(4)<index(9));assert(index(8)<index(9));assert(index(10)<index(12));
   assert(index(13)>=0 && index(13)<index(9));
   if(mask&2)assert(index(5)<index(13));
   assert(std::count(events.begin(),events.end(),4)==4);
-  if(mask&1){assert(index(6)<index(9));assert(index(10)<index(11));}else assert(index(11)==-1);
+  if(mask&1)assert(index(10)<index(11));else assert(index(11)==-1);
+  if(mask&16)assert(index(14)>index(13)&&index(14)<index(9)&&index(6)==-1);
+  else if((mask&3)==3)assert(index(6)>index(13)&&index(6)<index(9));
+  else assert(index(14)==-1&&index(6)==-1);
   if(mask&2)assert(index(5)<index(9));else assert(index(5)==-1);
   assert((index(7)>=0)==bool(mask&4));assert((index(3)>=0)==bool(mask&8));
   events.clear();h.detach(nullptr);assert(events.size()==1&&events[0]==12);
  }
  MtkMwx h;h.taskQueueOwned=true;events.clear();h.detach(nullptr);assert(!h.taskQueueOwned&&events[0]==8);
- puts("PASS actual HAL detach body: 16 partial/full resource combinations, repeated detach, IRQ/queue/timer-before-buffer ordering. Mocks do not prove kernel scheduling.");
+ events.clear();isolated=false;h.com=new Soft;h.com->sc_hwtype=MWX_HW_MT7922;h.com->sc_dma_started=true;
+ h.detach(nullptr);assert(index(14)>0&&index(9)==-1&&index(10)==-1&&index(12)>0);
+ puts("PASS actual HAL detach body: 32 partial/full resource combinations, repeated detach, IRQ/queue/timer-before-buffer ordering. Mocks do not prove kernel scheduling.");
 }
 '''
 f=out/'test-detach.cpp';f.write_text(pre+'void MtkMwx::detach(IOPCIDevice *device)\n{'+body+'\n}\n'+post)

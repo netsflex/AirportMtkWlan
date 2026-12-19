@@ -29,13 +29,33 @@ unknown. The driver never assumes a grant or starts a duplicate download
 while the original request is outstanding.
 
 If an MT7922 patch acquire times out, the next attempt sends
-`NIC_POWER_CTRL` in restart mode after the WFSYS and ring reset. It waits
-up to one second for the ROM download state before requesting the semaphore
-again. The command does not wait for an MCU reply. This follows the
+`NIC_POWER_CTRL` in restart mode after the WFSYS and ring reset. It checks
+that TX17 consumed the request and that the ROM reached the download state
+(up to one second each), then confirms ownership before requesting the
+semaphore again. The command has no MCU reply. This follows the
 [mt76 restart request](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c#L2797-L2808)
 and [firmware state check](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/mediatek/mt76/mt792x_core.c#L1031-L1040),
 restricted here to recovery. A busy reply, a release timeout or a runtime
 reset does not trigger this command.
+
+## MT7922 restart and teardown
+
+Both front ends leave PCI bus mastering disabled until fresh rings and
+the interrupt handler are ready. An early ownership failure therefore
+requires no WFDMA writes in detach. Once DMA has started, detach masks
+interrupts, stops DMA and resets WFSYS if the host still owns the chip.
+It also clears and reads back the PCI bus master bit. If neither DMA idle
+nor bus isolation can be confirmed, the driver retains the DMA allocations
+until reboot to avoid reusing pages the device may still access.
+
+On restart and power off, the driver attempts the same Wi-Fi stop under
+the command gate. It allows up to 100 ms to acquire the gate and drain
+workers, dropping the gate between attempts. If work cannot drain in time,
+it skips the hardware reset. A suspended device or a device still owned
+by firmware only gets PCI isolation. This is separate from system sleep.
+The [WTLWireless restart path](https://github.com/watchthelight-labs/WTLWireless/blob/734ca92/src/core/MtkFw.cpp#L544-L557)
+uses a similar Wi-Fi stop sequence. There is no parent bridge reset or
+shared power rail cycle.
 
 ## Reading the evidence
 

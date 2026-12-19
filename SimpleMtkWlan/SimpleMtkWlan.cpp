@@ -25,6 +25,7 @@
 #include <linux/kernel.h>
 
 #include <IOKit/IOInterruptController.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <net/ethernet.h>
@@ -313,6 +314,15 @@ void SimpleMtkWlan::associateSSID(const char *ssid, const char *pwd)
     }
 }
 
+void SimpleMtkWlan::systemWillShutdown(IOOptionBits specifier)
+{
+    if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
+        if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
+            hal->shutdownWiFi();
+    }
+    super::systemWillShutdown(specifier);
+}
+
 bool SimpleMtkWlan::start(IOService *provider)
 {
     mtk_dbg_set_nub(provider);
@@ -335,7 +345,8 @@ bool SimpleMtkWlan::startImpl(IOService *provider)
         XYLog("provider is not IOPCIDevice\n");
         return false;
     }
-    pciNub->setBusMasterEnable(true);
+    // Keep stale MT7922 rings isolated until the HAL installs fresh ones.
+    pciNub->setBusMasterEnable(!MtkMwx::isMT7922Product(pciNub->configRead16(kIOPCIConfigDeviceID)));
     pciNub->setIOEnable(true);
     pciNub->setMemoryEnable(true);
     pciNub->configWrite8(0x41, 0);
@@ -478,8 +489,7 @@ bool SimpleMtkWlan::initPCIPowerManagment(IOPCIDevice *provider)
 
     reg16 = provider->configRead16(kIOPCIConfigCommand);
 
-    reg16 |= ( kIOPCICommandBusMaster       |
-               kIOPCICommandMemorySpace     |
+    reg16 |= ( kIOPCICommandMemorySpace     |
                kIOPCICommandMemWrInvalidate );
 
     reg16 &= ~kIOPCICommandIOSpace;  // disable I/O space

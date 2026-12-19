@@ -940,7 +940,8 @@ bool AirportItlwm::start(IOService *provider)
 #endif
         return false;
     }
-    pciNub->setBusMasterEnable(true);
+    // Keep stale MT7922 rings isolated until the HAL installs fresh ones.
+    pciNub->setBusMasterEnable(!MtkMwx::isMT7922Product(pciNub->configRead16(kIOPCIConfigDeviceID)));
     pciNub->setIOEnable(true);
     pciNub->setMemoryEnable(true);
     pciNub->configWrite8(0x41, 0);
@@ -2315,8 +2316,7 @@ bool AirportItlwm::initPCIPowerManagment(IOPCIDevice *provider)
 
     reg16 = provider->configRead16(kIOPCIConfigCommand);
 
-    reg16 |= ( kIOPCICommandBusMaster       |
-               kIOPCICommandMemorySpace     |
+    reg16 |= ( kIOPCICommandMemorySpace     |
                kIOPCICommandMemWrInvalidate );
 
     reg16 &= ~kIOPCICommandIOSpace;  // disable I/O space
