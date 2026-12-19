@@ -3,16 +3,17 @@
 #include <vector>
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkLLWTxAudit.hpp>
+#include <HAL/MtkAwdlServicePeers.hpp>
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
 #include <HAL/Awdl/AWDLVisitPlan.hpp>
 
 using std::min;
 enum { kIOReturnSuccess, kIOReturnBusy, kIOReturnNotReady, kIOReturnBadArgument };
 static uint64_t nowUS = 20000000;
-static uint64_t clockUS() { return nowUS; }
 static const uint8_t dst[] = {2,2,3,4,5,6};
 
 struct AirportItlwm {
+    void serviceAwdlSlots(const uint8_t *, const MtkAwdl::VisitIntent * = nullptr) {}
     MtkAwdl::AnnouncementCompletions counts{};
     uint8_t physical = 157;
     unsigned submitUS = 0, flushes = 0;
@@ -36,16 +37,31 @@ struct AirportItlwm {
 };
 
 struct MtkAWDLInterface {
+    static uint64_t clockUS() { return nowUS; }
+    uint64_t nextPeerVisitUS{};
+    MtkAwdl::AnnouncementCompletions lastCompletions{};
+    MtkAwdl::SessionPolicy currentSessionPolicy{};
+    void updateSessionState(const MtkAwdl::MacRadioProfile &, const MtkAwdl::SessionPlan &, uint64_t) {}
+    void noteHomePreempt(int, const uint8_t *, uint64_t, int, uint64_t) {}
+    void publishAwayProbeState() {}
+    void submitVisitPlan(AirportItlwm *, const uint8_t *, bool, uint64_t);
     struct Observation {
         uint8_t address[6], channel;
         unsigned frames;
         uint64_t lastFrameUS, lastScheduleUS, lastDataRxUS;
         ItlAWDL::PeerSyncInfo sync;
+        #include "observation.inc"
     };
     Observation observedPeers[8]{};
-    struct Packet { bool lowLatency; uint16_t length; uint8_t bytes[120], heldForChannel; uint64_t queuedUS; };
-    enum { dataCapacity = 32, kDataResumeLateUS = 4000 };
-    Packet dataFrames[dataCapacity]{};
+    struct Packet {
+        bool lowLatency;
+        uint16_t length;
+        uint8_t bytes[120], heldForChannel;
+        uint64_t queuedUS;
+        uint32_t serviceGeneration;
+    };
+    enum { dataCapacity = 32, dataDoneCapacity = 4, kDataResumeLateUS = 4000 };
+    Packet storage[dataCapacity]{}, *dataFrames = storage;
     unsigned dataHead{}, dataQueued{}, dataDoneCount{}, dataAckQueued{}, offchanTxHeld{}, offchanTxFlushed{};
     unsigned dataTxQueued{}, dataEct1Cleared{}, dataRejected{}, visitRequests{}, sparseHomePauses{};
     uint8_t activeChannel = 157, infraChannel = 157, urgentChannel{}, timingPeer[6]{};
@@ -61,6 +77,11 @@ struct MtkAWDLInterface {
     bool llwMixed = false;
     MtkAwdl::LLWTxAudit llwAudit;
     MtkAwdl::LLWFlows llwFlows{};
+    MtkAwdl::ServicePeers servicePeers;
+    unsigned llwSharedTx{}, llwRetired{};
+    bool peerControlEnabled = true, hardwareMacActive = true;
+    uint64_t appliedHardwareMac = 4;
+    bool canShareHome(const uint8_t *, uint64_t, bool) const;
     uint8_t announcementFrame[2048]{};
     bool visiting{}, dataPumpPending{}, txQueueBackpressured{}, ipv6Enabled = true;
     ItlAWDL::PeerWindowEvidence windowEvidence{};
@@ -86,7 +107,7 @@ struct MtkAWDLInterface {
     void refreshChannel(AirportItlwm *c) { activeChannel = c->physical; visiting = activeChannel != infraChannel; }
     void serviceVisitPlan(AirportItlwm *) { ++visitRequests; }
     void serviceData(AirportItlwm *, uint64_t);
-    void scheduleDataPump(bool);
+    void scheduleDataPump(bool = false);
     void radioChanged(AirportItlwm *);
     void hear(unsigned i, uint8_t ch, uint64_t at) {
         observedPeers[i] = {{},ch,1,at,0,0,{}};
@@ -102,9 +123,121 @@ struct MtkAWDLInterface {
         ip[8] = ip[24] = 0xfe; ip[9] = ip[25] = 0x80; ip[40] = 128;
     }
 };
+using UInt32 = uint32_t;
+struct OSObject {};
+struct IOSkywalkTxSubmissionQueue {};
+struct IOSkywalkPacket {
+    uint8_t bytes[120]{};
+    unsigned getDataLength() const { return sizeof(bytes); }
+    unsigned getPacketBufferCount() const { return 1; }
+    void *getDataVirtualAddress() { return bytes; }
+};
+using ItlSkywalkPacketView = IOSkywalkPacket;
+static unsigned itlPacketGetDataOffset(IOSkywalkPacket *) { return 0; }
+struct ItlSkywalkPoolView {
+    unsigned returned = 0;
+    void deallocatePacket(IOSkywalkPacket *) { ++returned; }
+};
+struct MtkLLWInterface : OSObject {
+    MtkAWDLInterface *parent = nullptr;
+    ItlSkywalkPoolView buffers, *pool = &buffers;
+    MtkLLWInterface *loop = this;
+    bool inGate() const { return true; }
+    MtkAwdl::LLWRejects rejects{};
+    unsigned tx{}, txDrop{}, dropped{};
+    void count(unsigned &counter, const char *) { ++counter; }
+    static UInt32 submit(OSObject *, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *, UInt32, void *);
+};
 #include "pump.inc"
 
+static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid) {
+    const uint8_t other[6] = {6,6,6,6,6,6};
+    uint8_t slots[16];
+    memset(slots, channel, sizeof(slots));
+    AirportItlwm radio;
+    MtkAWDLInterface s;
+    MtkLLWInterface llw;
+    llw.parent = &s;
+    s.activeChannel = s.infraChannel = radio.physical = channel;
+    radio.allowAwayQos = cameraWcid;
+    auto &co = s.lastCompletions;
+    co.peerWcidActive = true;
+    co.peerChannel = channel;
+    co.peerLastDataAckUS = nowUS - 500;
+    co.peerBaRxActiveTidMask = 0x81;
+    memcpy(co.peerMac, dst, 6);
+    s.hear(0,channel,nowUS);
+    s.hear(1,channel,nowUS);
+    memcpy(s.observedPeers[1].address, other, 6);
+    for (auto &p : s.observedPeers) {
+        p.lastScheduleUS = nowUS;
+        memset(p.sync.channels, channel, 16);
+    }
+    for (unsigned i=0; i<8; ++i) s.observedPeers[0].noteDataRx(nowUS-80000+i*1000);
+    s.submitVisitPlan(&radio,slots,false,nowUS);
+    assert(s.currentSessionPlan.matchesOwner(dst));
+    s.servicePeers.bind(dst,true);
+    IOSkywalkPacket packet, *ptr = &packet;
+    auto *eth = packet.bytes;
+    memcpy(eth,dst,6);
+    eth[12]=0x86; eth[13]=0xdd; eth[14]=0x60; eth[19]=eth[59]=66;
+    eth[20]=17; eth[21]=64; eth[22]=eth[38]=0xfd; eth[54]=10; eth[56]=11;
+    auto submit = [&] { assert(llw.submit(&llw,nullptr,&ptr,1,nullptr)==1); };
+    // Include a packet already enqueued when the other peer becomes owner.
+    submit();
+    unsigned shared = 0;
+    for (unsigned i=0; i<600; ++i) {
+        if (!(i%50)) {
+            for (unsigned j=0; j<burst; ++j) s.observedPeers[1].noteDataRx(nowUS);
+        }
+        s.servicePeers.noteDelivery(dst,channel,nowUS);
+        s.submitVisitPlan(&radio,slots,false,nowUS);
+        if (s.currentSessionPlan.matchesOwner(other)) {
+            ++shared;
+            assert(!memcmp(s.timingPeer,other,6));
+            if (!cameraWcid) memcpy(co.peerMac,other,6);
+        }
+        if (i) submit();
+        co.peerLastDataAckUS = nowUS;
+        radio.counts = co;
+        s.serviceData(&radio,nowUS);
+        assert(!s.dataQueued && radio.sent.size()==i+1);
+        assert(!memcmp(radio.lastFrame.data()+4,dst,6));
+        if (cameraWcid || !shared) assert(radio.lastFrame[24]==7);
+        else assert(radio.lastFrame[0]==0x08);
+        nowUS+=20000;
+    }
+    assert(shared && s.llwSharedTx==shared && !s.llwSkipped && !llw.txDrop);
+    assert(llw.buffers.returned==600 && !s.visitRequests);
+    assert(s.currentSessionPlan.matchesOwner(other) && !memcmp(s.timingPeer,other,6));
+    // Sharing ends if the radio leaves home between submission and dispatch.
+    submit();
+    s.visiting=true;
+    s.serviceData(&radio,nowUS);
+    assert(!s.dataQueued && s.llwAudit.owner==1 && radio.sent.size()==600);
+    s.visiting=false;
+    // Retiring and re-enabling the same MAC must not revive a queued frame.
+    submit();
+    s.servicePeers.bind(dst,false);
+    s.servicePeers.bind(dst,true);
+    s.currentSessionPlan = {};
+    s.serviceData(&radio,nowUS);
+    assert(s.llwRetired==1 && !s.dataQueued && radio.sent.size()==600);
+    s.currentSessionPlan.hasOwner=true;
+    memcpy(s.currentSessionPlan.ownerMac,other,6);
+    s.currentSessionPlan.policy.mode=MtkAwdl::SessionMode::OffChannelSession;
+    s.servicePeers.noteDelivery(dst,channel,nowUS);
+    submit();
+    assert(llw.rejects.owner==1 && !s.dataQueued);
+}
+
 int main() {
+    for (auto ch : {149,157}) {
+        concurrentHomePeers(ch,1,true);
+        concurrentHomePeers(ch,9,true);
+        concurrentHomePeers(ch,9,false);
+    }
+    nowUS=20000000;
     for (bool mixed : {false,true}) {
         AirportItlwm camera;
         MtkAWDLInterface stream;

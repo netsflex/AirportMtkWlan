@@ -7,7 +7,7 @@
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkLLWTxAudit.hpp>
 #include <HAL/MtkLLWRxTiming.hpp>
-#include <HAL/MtkAwdlPeerCache.hpp>
+#include <HAL/MtkAwdlServicePeers.hpp>
 #include <HAL/MtkAwdlUnicastMI.hpp>
 #include <HAL/MtkLLWSetup.hpp>
 #include <HAL/MtkAwdlPeerIdentity.hpp>
@@ -193,7 +193,9 @@ private:
     bool peerControlEnabled = false;
     MtkAwdl::PeerCache peerCache;
     MtkAwdl::UnicastMI unicastMI;
-    uint8_t llwBinding[6]{};
+    MtkAwdl::ServicePeers servicePeers;
+    bool canShareHome(const uint8_t *mac, uint64_t now, bool media) const;
+    uint32_t llwSharedTx = 0, llwRetired = 0;
     void resetLLWRxHandoff();
     void resetPeerControl();
     void servicePeerControl(AirportItlwm *, const MtkAwdl::AnnouncementCompletions &);
@@ -218,6 +220,7 @@ private:
     bool llwReady = false;
     struct DataFrame {
         uint64_t queuedUS;
+        uint32_t serviceGeneration;
         uint16_t length;
         uint8_t heldForChannel;
         bool lowLatency;

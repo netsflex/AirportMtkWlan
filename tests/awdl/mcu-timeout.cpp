@@ -94,7 +94,7 @@ static int mwx_awdl_ba_send(mwx_softc *, mwx_softc::ieee80211_node *, const uint
     ++delbaSent;
     return 0;
 }
-static unsigned sent, failAt, rejectAt, resets;
+static unsigned sent, failAt, rejectAt, resets, changeOwnerAt;
 static std::vector<std::vector<uint8_t>> requests;
 static uint64_t now;
 static uint64_t mwx_now_us() { return now; }
@@ -119,6 +119,10 @@ static void mwx_awdl_peer_error(mwx_softc *, MwxAwdlPeer::Failure e) { assert(e.
 static uint8_t mwx_mcu_next_seq(mwx_softc *);
 static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t, void *payload, size_t len, int *seq) {
     ++sent;
+    if (changeOwnerAt == sent) {
+        const uint8_t other[6] = {6,5,4,3,2,1};
+        sc->sc_offchan.setOwner(other);
+    }
     *seq = mwx_mcu_next_seq(sc);
     const auto *p = static_cast<uint8_t *>(payload);
     requests.emplace_back(p, p+len);
@@ -328,7 +332,57 @@ static void testOffchannelPeerInstallAndPendingRxBa() {
     assert(dual.sc_awdl_peer.usableOnChannel(dual.sc_awdl_peer.mac, 157, true));
 }
 
+static void testStalePeerRequest() {
+    Loop loop; InterruptHandle ih{&loop}; Controller ctl;
+    mwx_softc sc{};
+    sc.sc_ih=&ih;
+    sc.sc_awdl_controller=&ctl;
+    sc.sc_offchan.guardServicePeers=sc.sc_offchan.syncEnabled=true;
+    const uint8_t other[6] = {6,5,4,3,2,1};
+    sent=failAt=rejectAt=0;
+    now=10000000;
+    auto &peer = sc.sc_awdl_peer;
+    peer.channel=157;
+    peer.active=peer.staMayExist=peer.bssMayExist=true;
+    memcpy(peer.mac,other,6);
+    peer.rxBa[7].active=true;
+    auto &pending=sc.sc_awdl_pending_rx_ba;
+    pending.valid=true;
+    pending.channel=157;
+    memcpy(pending.mac,sc.sc_awdl_peer_requested,6);
+    const auto delba=delbaSent;
+    // The original peer became owner after the replacement request.
+    sc.sc_offchan.setOwner(other);
+    mwx_awdl_peer_task(&sc);
+    assert(!pending.valid && !sent && delbaSent==delba && peer.matchesPeer(other));
+    // The original peer resumed receiving while the request was waiting.
+    sc.sc_offchan.setOwner(sc.sc_awdl_peer_requested);
+    sc.sc_awdl_peer_requested_channel=157;
+    peer.lastDataRxUS=now-1;
+    mwx_awdl_peer_task(&sc);
+    assert(!sent && delbaSent==delba && peer.rxBa[7].active && !sc.sc_awdl_completions.peerWcidEvicts);
+    now+=MwxAwdlPeer::Slot::stickyGraceUS;
+    sc.sc_awdl_peer_requested_channel=157;
+    mwx_awdl_peer_task(&sc);
+    assert(sent && peer.matchesPeer(sc.sc_awdl_peer_requested) && sc.sc_awdl_completions.peerWcidEvicts==1);
+
+    // Losing ownership during firmware setup cannot publish a stale WCID.
+    for (unsigned step : {1u,2u,3u,4u}) {
+        mwx_softc next{};
+        next.sc_ih=&ih;
+        next.sc_awdl_controller=&ctl;
+        next.sc_offchan.guardServicePeers=next.sc_offchan.syncEnabled=true;
+        sent=0;
+        changeOwnerAt=step;
+        mwx_awdl_peer_task(&next);
+        assert(sent>=step && !next.sc_awdl_peer.active && !next.sc_awdl_peer_busy);
+        assert(!next.sc_awdl_peer.bssMayExist && !next.sc_awdl_peer.staMayExist);
+    }
+    changeOwnerAt=0;
+}
+
 int main() {
+    testStalePeerRequest();
     testOffchannelPeerInstallAndPendingRxBa();
     testBssHeTimeout();
     testHeTransactions();

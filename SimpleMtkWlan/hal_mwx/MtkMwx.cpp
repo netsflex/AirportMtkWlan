@@ -13275,8 +13275,22 @@ mwx_patch_wtbl_lmac(struct mwx_softc *sc, uint16_t wcid, uint8_t dw,
 
 struct MwxAwdlPeerFirmware {
 	struct mwx_softc *sc;
+	const uint8_t *candidate = nullptr;
+
+	bool canReplace(uint8_t channel, uint64_t now) const {
+		const auto &slot = sc->sc_awdl_peer;
+		const auto &visit = sc->sc_offchan;
+		const bool live = visit.sessionMode == MtkAwdl::SessionMode::OffChannelSession
+		    ? (visit.enabled && visit.accepts(slot.channel))
+		    : (slot.channel == sc->sc_awdl_tx_channel);
+		return !slot.stickyForOtherPeer(channel, now) && !(live && slot.hasRecentTraffic(now));
+	}
 
 	bool canInstall(uint8_t channel) const {
+		// An MCU wait can release the gate between BSS and STA updates.
+		if (candidate && (!sc->sc_offchan.syncEnabled ||
+		    (sc->sc_offchan.hasOwner && !sc->sc_offchan.matchesOwner(candidate))))
+			return false;
 		if (!channel || !mwx_awdl_peer_radio_ready(sc) || !sc->sc_awdl_dev_active ||
 		    sc->sc_detaching || sc->sc_resetting || sc->sc_stopping || sc->sc_hard_reset ||
 		    sc->sc_awdl_peer_quarantined || !sc->sc_awdl_want_dev ||
@@ -13754,13 +13768,8 @@ mwx_awdl_request_peer(struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
 	if (sc->sc_offchan.hasOwner && !sc->sc_offchan.matchesOwner(mac))
 		return;
 	const bool samePeer = sc->sc_awdl_peer.matchesPeer(mac);
-	const bool existingChannelLive =
-	    sc->sc_offchan.sessionMode == MtkAwdl::SessionMode::OffChannelSession
-	        ? (sc->sc_offchan.enabled && sc->sc_offchan.accepts(sc->sc_awdl_peer.channel))
-	        : (sc->sc_awdl_peer.channel == sc->sc_awdl_tx_channel);
 	if (sc->sc_awdl_peer_busy || !firmware.canInstall(channel) ||
-	    (!samePeer && (sc->sc_awdl_peer.stickyForOtherPeer(channel, nowUS) ||
-	                   (existingChannelLive && sc->sc_awdl_peer.hasRecentTraffic(nowUS)))) ||
+	    (!samePeer && !firmware.canReplace(channel, nowUS)) ||
 	    nowUS < sc->sc_awdl_peer_retry_us)
 		return;
 
@@ -13807,6 +13816,20 @@ mwx_awdl_peer_task(void *arg)
 		if (!channel && slot.active)
 			return kIOReturnSuccess;
 		MwxAwdlPeerFirmware firmware{sc};
+		auto cancelPending = [&]() {
+			auto &pending = sc->sc_awdl_pending_rx_ba;
+			if (pending.valid && pending.channel == channel && !memcmp(pending.mac, mac, 6))
+				pending.valid = false;
+		};
+		// Recheck before DELBA. The old peer may have resumed while the
+		// request waited on sc_nswq, or the radio owner may have changed.
+		if (channel && sc->sc_offchan.guardServicePeers && !slot.matchesPeer(mac)) {
+			firmware.candidate = mac;
+			if (!firmware.canInstall(channel) || !firmware.canReplace(channel, mwx_now_us())) {
+				cancelPending();
+				return kIOReturnSuccess;
+			}
+		}
 		sc->sc_awdl_peer_busy = true;
 		auto flushPendingRxBa = [&]() {
 			auto &pendingRx = sc->sc_awdl_pending_rx_ba;
@@ -13907,6 +13930,8 @@ mwx_awdl_peer_task(void *arg)
 		}
 		if (failure)
 			mwx_awdl_peer_error(sc, failure);
+		if (firmware.candidate && !slot.active)
+			cancelPending();
 		if (!slot.active && slot.bssMayExist && !sc->sc_resetting && failure.code != ETIMEDOUT) {
 			if (const auto cleanup = slot.remove(firmware))
 				mwx_awdl_peer_error(sc, cleanup);

@@ -100,14 +100,16 @@ UInt32 MtkLLWInterface::submit(OSObject *owner, IOSkywalkTxSubmissionQueue *,
         const unsigned len = p->getDataLength(), off = itlPacketGetDataOffset(p);
         auto *base = p->getPacketBufferCount() == 1 ?
             reinterpret_cast<const uint8_t *>(p->getDataVirtualAddress()) : nullptr;
-        // Limit LLW occupancy in the shared queue and reject traffic for a different session owner.
+        // Sharing a home channel does not transfer ownership of the radio.
         if (self->rejects.accept(a!=nullptr, a && a->ipv6Enabled, a && a->dataFrames,
             a && a->llwQueued<32, a && a->dataQueued<a->dataCapacity-a->dataDoneCapacity,
             base,off,len,[a](const uint8_t *dst) {
-                return !a->currentSessionPlan.hasOwner || a->currentSessionPlan.matchesOwner(dst);
+                return !a->currentSessionPlan.hasOwner || a->currentSessionPlan.matchesOwner(dst) ||
+                    a->canShareHome(dst, a->clockUS(), true);
             })) {
             auto &slot = a->dataFrames[(a->dataHead + a->dataQueued++) % a->dataCapacity];
             slot.queuedUS = a->clockUS();
+            slot.serviceGeneration = a->servicePeers.generation(base + off);
             slot.lowLatency = true;
             ++a->llwQueued;
             slot.heldForChannel = 0;
@@ -212,6 +214,7 @@ void MtkAWDLInterface::llwWorker(void *context, void *)
                 self->llwAudit.detached += self->llwQueued;
                 self->llwQueued = 0;
                 self->llwFlows.clear();
+                self->servicePeers.reset();
                 self->resetLLWRxHandoff();
                 for (auto *q : child->queues) if (q) q->disable();
                 *static_cast<MtkLLWInterface **>(arg) = child;

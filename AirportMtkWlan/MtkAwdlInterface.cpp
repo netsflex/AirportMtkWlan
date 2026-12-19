@@ -258,14 +258,10 @@ IOReturn MtkAWDLInterface::setLLW_PARAMS(apple80211_llw_params *data)
         // Retire only the old binding's flow matches. IO80211 may keep
         // the peer cached while another service still uses it.
         if (peerControlEnabled && workLoop && workLoop->inGate()) {
-            const bool enabled = llwSetup.enabled && MtkAwdl::electionAddress(llwSetup.paramPeer);
-            if (!enabled || memcmp(llwBinding, llwSetup.paramPeer, 6)) {
+            const auto previous = servicePeers.binding;
+            if (servicePeers.bind(llwSetup.paramPeer, llwSetup.enabled)) {
                 resetLLWRxHandoff();
-                if (MtkAwdl::electionAddress(llwBinding)) {
-                    llwFlows.forgetPeer(llwBinding);
-                }
-                if (enabled) memcpy(llwBinding, llwSetup.paramPeer, 6);
-                else memset(llwBinding, 0, sizeof(llwBinding));
+                if (previous.generation) llwFlows.forgetPeer(previous.mac);
             }
         }
         return kIOReturnSuccess;
@@ -278,6 +274,10 @@ IOReturn MtkAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
         const auto result = configuration.setTraffic(data);
         if (llwLock && result == kIOReturnSuccess)
             llwSetup.traffic(data->active != 0);
+#if __IO80211_TARGET == __MAC_26_0
+        if (result == kIOReturnSuccess && peerControlEnabled && workLoop && workLoop->inGate())
+            servicePeers.traffic(data->peer, data->name, data->name_len, data->active != 0);
+#endif
         return result;
     });
 }
@@ -1301,6 +1301,7 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
 
     activeChannel = next;
     currentSessionPlan = {};
+    servicePeers.clearEvidence();
     currentSessionPolicy = {};
     awayProbe.reset();
     publishAwayProbeState();
@@ -1817,7 +1818,8 @@ void MtkAWDLInterface::publishLLWSetup(const MtkAwdl::AnnouncementCompletions &c
     const auto &b = counts.llwBa;
     const uint32_t events = b.sent + b.accepted + b.rejected + b.timeout + b.activated +
         b.delRx + b.delTx + b.failed + b.actionOK + b.actionFail + b.aggregated +
-        llwSetup.revision + ba.requests + ba.reports + ba.req7 + ba.resp7 + ba.del7;
+        llwSetup.revision + ba.requests + ba.reports + ba.req7 + ba.resp7 + ba.del7 +
+        llwSharedTx + llwRetired;
     const auto state = b.state | (b.cleanup ? 0x80 : 0);
     if (llwSetupPublished == events && llwSetupActive == counts.peerBaRxActiveTidMask &&
         llwBaPublished == state) {
@@ -1834,6 +1836,10 @@ void MtkAWDLInterface::publishLLWSetup(const MtkAwdl::AnnouncementCompletions &c
         unsigned(llwParamsABI), snapshot.gets, snapshot.sets, unsigned(snapshot.enabled),
         snapshot.registrations, unsigned(snapshot.lastRegActive));
     setProperty("MtkLLWSetup",text);
+    snprintf(text, sizeof(text), "sharedTx=%u retired=%u bound=%u registrations=%u overflow=%u",
+        llwSharedTx, llwRetired, unsigned(servicePeers.binding.generation != 0),
+        servicePeers.active, servicePeers.overflow);
+    setProperty("MtkLLWPeers", text);
     snprintf(text,sizeof(text),
         "txsAsk=%u txs=%u err=%u match=%u lateOrMismatch=%u expected=%u last=%u req7=%u resp7=%u del7=%u rxActive=0x%x "
         "askMs=%llu matchMs=%llu actionMs=%llu",
@@ -1862,7 +1868,36 @@ void MtkAWDLInterface::resetPeerControl()
     peerCache.reset();
     unicastMI.reset();
     resetLLWRxHandoff();
-    memset(llwBinding, 0, sizeof(llwBinding));
+    servicePeers.reset();
+}
+
+// Only a native MI request or live companion session may share the home
+// channel. This decision never selects a timing peer, WCID or visit.
+bool MtkAWDLInterface::canShareHome(const uint8_t *mac, uint64_t now, bool media) const
+{
+    const auto &plan = currentSessionPlan;
+    if (!peerControlEnabled || !hardwareMacActive || visiting || !infraAllowed ||
+        activeChannel < 36 || activeChannel != infraChannel || plan.dataChannel != activeChannel ||
+        !plan.allowHomeData || (plan.policy.mode != MtkAwdl::SessionMode::HomeOnly &&
+                                plan.policy.mode != MtkAwdl::SessionMode::HomeSession) ||
+        !MtkAwdl::electionAddress(mac) || !memcmp(&appliedHardwareMac, mac, 6) ||
+        appliedHardwareMac != __atomic_load_n(&requestedMac, __ATOMIC_RELAXED))
+        return false;
+
+    auto recent = [now](uint64_t t) {
+        return t && now >= t && now - t < MtkAwdl::sessionHomeYieldUS;
+    };
+    const auto *peer = servicePeers.find(mac);
+    if (peer && recent(peer->rxUS)) return peer->rxChannel == activeChannel;
+    // Before the first media packet only the explicit LLW binding can
+    // bootstrap a stream. The peer manager can request MI before registration.
+    if (media && !servicePeers.binding.matches(mac)) return false;
+    for (const auto &p : observedPeers) {
+        if (!p.frames || p.channel != activeChannel || memcmp(p.address, mac, 6)) continue;
+        if (!recent(p.lastDataRxUS) && !recent(p.lastFrameUS)) continue;
+        return MtkAwdl::classifyPeer(observedPeers, mac, buildRadioProfile(), now, &awayProbe).isSameChannel();
+    }
+    return false;
 }
 
 // The workloop serializes completions. Report them outside the configuration
@@ -1883,15 +1918,19 @@ void MtkAWDLInterface::servicePeerControl(AirportItlwm *controller,
                (currentSessionPlan.policy.mode != MtkAwdl::SessionMode::OffChannelSession ||
                 currentSessionPlan.allowHomeData)) {
         auto *frame = tx.ready([&](const uint8_t *mac) {
-            return !currentSessionPlan.hasOwner || currentSessionPlan.matchesOwner(mac);
+            return !currentSessionPlan.hasOwner || currentSessionPlan.matchesOwner(mac) ||
+                canShareHome(mac, now, false);
         });
         if (frame) {
             const auto n = frame->build(reinterpret_cast<const uint8_t *>(&appliedHardwareMac),
                                         now, announcementFrame, sizeof(announcementFrame));
             const auto result = n ? controller->transmitAwdlAnnouncement(announcementFrame, n,
                 MtkAwdl::TxKind::UnicastMI, activeChannel) : kIOReturnBadArgument;
-            if (result == kIOReturnSuccess) tx.sent(*frame, counts.umiIssued + 1);
-            else if (result != kIOReturnBusy && result != kIOReturnNotReady) {
+            if (result == kIOReturnSuccess) {
+                if (currentSessionPlan.hasOwner && !currentSessionPlan.matchesOwner(frame->mac))
+                    ++tx.shared;
+                tx.sent(*frame, counts.umiIssued + 1);
+            } else if (result != kIOReturnBusy && result != kIOReturnNotReady) {
                 tx.lastError = uint32_t(result);
                 ++tx.failed;
                 tx.finish(*frame, false, status);
@@ -1905,7 +1944,7 @@ void MtkAWDLInterface::servicePeerControl(AirportItlwm *controller,
     // defer deletion only for the peer bound to LLW.
     if (peerCache.depth && peerCache.pop(event, [&](const uint8_t *mac) {
         if (tx.references(mac)) return true;
-        if (memcmp(mac, llwBinding, 6)) return false;
+        if (!servicePeers.binding.matches(mac)) return false;
         const auto *state = peerManagerState(this);
         uint32_t transaction = 0;
         if (state) memcpy(&transaction, state + 0x102ac, sizeof(transaction));
@@ -1927,9 +1966,9 @@ void MtkAWDLInterface::servicePeerControl(AirportItlwm *controller,
         tx.dirty = false;
         snprintf(text, sizeof(text),
             "pending=%u submitted=%u ok=%u noAck=%u timeout=%u cancelled=%u "
-            "invalid=%u refused=%u failed=%u lastError=0x%x",
+            "invalid=%u refused=%u failed=%u lastError=0x%x shared=%u queuedTimeout=%u",
             tx.pending, tx.submitted, tx.ok, tx.noAck, tx.expired, tx.cancelled,
-            tx.invalid, tx.refused, tx.failed, tx.lastError);
+            tx.invalid, tx.refused, tx.failed, tx.lastError, tx.shared, tx.queuedTimeout);
         setProperty("MtkAwdlUnicastMI", text);
     }
 }
@@ -2223,6 +2262,7 @@ void MtkAWDLInterface::syncHardwareMac(AirportItlwm *controller)
     const IOReturn result = controller->setAwdlMacAddress(mac, true);
     setProperty("MtkAwdlDevUpdateResult", static_cast<UInt32>(result), 32);
     if (result == kIOReturnSuccess) {
+        if (appliedHardwareMac != want) servicePeers.clearEvidence();
         appliedHardwareMac = want;
         hardwareMacActive = true;
     } else {
@@ -2557,6 +2597,7 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
     intent.minHomeGapMs = currentSessionPlan.minHomeGapMs;
     intent.suppressHomeBusyBlock = currentSessionPlan.suppressHomeBusyBlock;
     intent.hasOwner = currentSessionPlan.hasOwner;
+    intent.guardServicePeers = peerControlEnabled && (servicePeers.binding.generation || servicePeers.active);
     if (currentSessionPlan.hasOwner)
         memcpy(intent.ownerMac, currentSessionPlan.ownerMac, sizeof(intent.ownerMac));
     updateSessionState(radio, currentSessionPlan, now);
@@ -2962,10 +3003,14 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         // blocking when stale media would delay ordinary AWDL traffic.
         while (dataQueued && dataFrames[dataHead].lowLatency) {
             const auto &p = dataFrames[dataHead];
-            const bool conflict = currentSessionPlan.hasOwner && !currentSessionPlan.matchesOwner(p.bytes);
+            const bool retired = p.serviceGeneration &&
+                p.serviceGeneration != servicePeers.generation(p.bytes);
+            const bool conflict = currentSessionPlan.hasOwner && !currentSessionPlan.matchesOwner(p.bytes) &&
+                !canShareHome(p.bytes, now, true);
             const bool stale = dataQueued > llwQueued && now >= p.queuedUS && now - p.queuedUS >= 100000;
-            if (!conflict && !stale) break;
-            llwAudit.discard(conflict,stale,now,p.queuedUS);
+            if (!retired && !conflict && !stale) break;
+            if (retired) ++llwRetired;
+            else llwAudit.discard(conflict,stale,now,p.queuedUS);
             dataHead = (dataHead + 1) % dataCapacity;
             --dataQueued;
             --llwQueued;
@@ -2975,6 +3020,10 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         }
         if (!dataQueued) return true;
         auto &head = dataFrames[dataHead];
+        // A shared reply is already confirmed on home. It cannot request
+        // an off-channel visit on behalf of the scheduling owner.
+        if (head.lowLatency && currentSessionPlan.hasOwner &&
+            !currentSessionPlan.matchesOwner(head.bytes)) return false;
         if (!counts.visitsAvailable) return false;
         const bool holdWindowOpen = now - head.queuedUS < MtkAwdl::peerTxHoldUS;
         if (head.bytes[0] & 1) {
@@ -3336,6 +3385,8 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
                 dataProbe.lastTxUS = now;
             batch.submitted();
             if (slot.lowLatency) {
+                if (currentSessionPlan.hasOwner && !currentSessionPlan.matchesOwner(ethernet))
+                    ++llwSharedTx;
                 llwFlows.note(ethernet, slot.length, loopNow, appleProbe);
                 ++llwRadio;
                 llwApple += appleProbe;
@@ -3493,8 +3544,11 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch,
             auto *sample = timing ? timing->packet(rxTimeUS, view.source, view.wifiSequence,
                 frame[0] == 0x88 ? frame[24] & 15 : 16, (frame[1] & 8) != 0) : nullptr;
             if (sample) sample->readyUS = clockUS();
-            if (llw->receive(view, sample ? &sample->enqueueUS : nullptr) && llwEnqueued)
-                *llwEnqueued = true;
+            if (llw->receive(view, sample ? &sample->enqueueUS : nullptr)) {
+                if (llwEnqueued) *llwEnqueued = true;
+                if (peerControlEnabled && !(destination[0] & 1))
+                    servicePeers.noteDelivery(view.source, uint8_t(channel), rxTimeUS ? rxTimeUS : clockUS());
+            }
         }
         return;
     }
@@ -3792,7 +3846,7 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         int mixed = 0;
         PE_parse_boot_argn("amtk_llw_mixed",&mixed,sizeof(mixed));
         llwMixed = mixed == 1;
-        setProperty("MtkLLWBuild", "peer-cache-v1-clean");
+        setProperty("MtkLLWBuild", "multi-peer-v1");
         llwLock = IOLockAlloc();
         if (llwLock)
             llwCall = thread_call_allocate_with_options(llwWorker, this, THREAD_CALL_PRIORITY_KERNEL,

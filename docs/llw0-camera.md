@@ -1,6 +1,6 @@
 # Experimental LLW companion for AWDL
 
-The optional `llw0` interface shares the AWDL radio and MAC address. Wireless iPhone microphone recording in QuickTime has been verified on an MT7922 running macOS Tahoe 26.7.3 (25G342, x86_64). Video capture and Sidecar remain unverified. During wireless video testing, AVConference failed to initialize the video negotiator with error 32033. A separate USB test also produced a black preview.
+The optional `llw0` interface shares the AWDL radio and MAC address. Wireless iPhone microphone recording in QuickTime has been verified on an MT7922 running macOS Tahoe 26.7.3 (25G342, x86_64). A previous build also carried wireless video with a separate, temporary AVConference capability workaround on the receiver. The driver does not install that workaround. Native video compatibility, session recovery and Sidecar remain unverified.
 
 ## Build and enable
 
@@ -15,7 +15,7 @@ The peer control path requires an MT7922, build 25G342, the companion worker and
 
 ## Data path
 
-- The AWDL workloop serializes the shared queue. LLW can occupy up to 32 slots. A session ownership change can invalidate queued LLW traffic. When ordinary AWDL traffic is waiting, an LLW frame at the head of the queue expires after 100 ms.
+- The AWDL workloop serializes the shared queue. LLW can occupy up to 32 slots. The driver checks the destination at submission and again at the head of the queue. Frames tagged with a retired service generation are discarded. When ordinary AWDL traffic is waiting, an LLW frame at the head of the queue expires after 100 ms.
 - Eligible LLW UDP packets use the voice queue and TID 7 with separate sequence numbers and Block Ack state. Other packets use non-QoS framing. LLW completions do not train the bulk AWDL rate controller.
 - Ordinary AWDL traffic takes precedence on receive. For Apple-encapsulated UDP replies with an IPv6 address starting with `fd`, the driver can match one of 16 recent LLW flows for up to 30 seconds. A probe reply may change its source port only when the MAC addresses, IPv6 endpoints and local port identify a unique flow.
 - Changing or disabling a binding retires the old peer's flow matches. IO80211 controls service registrations separately. The LLW parameter callback tracks the binding without programming firmware parameters.
@@ -26,18 +26,31 @@ The logical cache holds 32 peers and up to 64 pending operations. Adding a peer 
 
 A queued or submitted unicast master indication (MI) holds a reference to its peer. For the bound peer, deletion also checks the manager's Ensemble UMI status during the interval before IO80211 submits the MI. This read uses a private, build-specific layout at offset `0x102ac` where 1 means WAIT. The status is shared across the manager and cannot distinguish concurrent services by itself. Verify the layout before extending support to other builds.
 
-The driver validates the manager-owned template and TLV boundaries, then copies the payload under the controller gate. Event `0x45` identifies requests by MAC, so each destination can have one request pending. Up to four destinations may queue requests. A single firmware completion token limits submissions to one at a time. Transmission requires the same 5 GHz home channel and a compatible session owner. Only a matching successful TX-free completion reports success. The failure deadline is 1.5 seconds. Disabling AWDL sync or tearing down the interface cancels pending operations and clears cached state.
+The driver validates the manager-owned template and TLV boundaries, then copies the payload under the controller gate. Event `0x45` identifies requests by MAC, so each destination can have one request pending. Up to four destinations may queue requests. A single firmware completion token limits submissions to one at a time. Transmission requires the same 5 GHz home channel. Only a matching successful TX-free completion reports success. The failure deadline is 1.5 seconds from acceptance, including time waiting for the radio. Disabling AWDL sync or tearing down the interface cancels pending operations and clears cached state.
+
+## Concurrent peers
+
+The scheduling owner directs timing and channel visits. A separate table tracks the current LLW binding and up to 32 traffic registrations keyed by MAC and service name. Removing a service preserves the other registrations. A delayed disable naming an older MAC cannot clear a newer binding.
+
+On a permitted 5 GHz home channel in `HomeOnly` or `HomeSession`, a second peer can exchange traffic under these conditions.
+
+- A recent unicast LLW delivery to Skywalk permits replies to a bound or registered peer on that channel. Before the first delivery, the explicit LLW binding also needs a recent AWDL observation classified as local to that channel.
+- A validated native unicast MI request can precede registration. It still needs recent home-channel evidence. A cache entry by itself is insufficient.
+- Evidence expires after 1.5 seconds. Channel transitions, off-channel visits and restricted channels cannot use the sharing exception. Shared traffic cannot request a visit or rebind the timing peer.
+
+The dedicated WCID and BA agreements belong to one hardware peer. Shared LLW traffic uses TID 7 only when the hardware peer matches and QoS is available. While service tracking is active, the firmware worker rechecks replacement eligibility before DELBA and verifies ownership between installation steps.
 
 ## Verification
 
 ```sh
-ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Rejects|Skips|Ba7|Negotiation)|Awdl(PeerControlEnabled|PeerCache|UnicastMI))" ='
+ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Peers|Rejects|Skips|Ba7|Negotiation)|Awdl(PeerControlEnabled|PeerCache|UnicastMI))" ='
 netstat -ibn | grep -E '^(llw0|awdl0) .*<Link'
 ```
 
 1. In QuickTime, start an audio-only recording with the iPhone microphone. Compare the counters before and during recording, then check playback. Repeat after reconnecting and after switching the iPhone between Macs.
 2. Check that pending peer and MI operations drain. Cached peers can outlive a media session. `lastRegActive` describes only the most recent registration callback. `fwOK` counts firmware completions, while `delivered` counts packets passed to Skywalk.
 3. For regression checks, compare bidirectional AirDrop transfers with LLW enabled and disabled. Verify file hashes and check Universal Control separately. Universal Control can work without increasing the LLW counters.
+4. Keep the media inputs fixed and connect Universal Control from another Mac. Compare `MtkLLWPeers.sharedTx` and `MtkLLWRejects.owner` before, during and after the overlap. The former counts successful shared submissions to the HAL. `retired` tracks discarded frames from earlier service generations. In `MtkAwdlUnicastMI`, `shared` counts non-owner submissions and `queuedTimeout` counts requests that expired before submission. A zero shared count is expected if the scheduler never selected a competing owner.
 
 ## Known issue with RDLink address resolution after a service update
 

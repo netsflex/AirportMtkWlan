@@ -4,7 +4,7 @@
 #include <deque>
 #include <vector>
 #include <random>
-#include <HAL/MtkAwdlPeerCache.hpp>
+#include <HAL/MtkAwdlServicePeers.hpp>
 #include <HAL/MtkAwdlUnicastMI.hpp>
 #include <HAL/MtkLLWSetup.hpp>
 
@@ -83,6 +83,14 @@ constexpr int kIOReturnSuccess=0, kIOReturnBusy=1, kIOReturnNotReady=2;
 constexpr int kIOReturnBadArgument=3, kIOReturnUnsupported=4, kIOReturnNoResources=5;
 constexpr unsigned APPLE80211_VERSION=1;
 struct apple80211_llw_params { uint8_t bytes[44]{}; };
+#define __MAC_26_0 260000
+#define __IO80211_TARGET __MAC_26_0
+struct apple80211_awdl_peer_traffic_registration {
+    uint8_t peer[6];
+    unsigned name_len;
+    char name[128];
+    unsigned active;
+};
 struct apple80211_peer_cache_control { unsigned version, operation; uint8_t peer[6]; };
 struct apple80211_awdl_oob_request { uint8_t peer[6]; const void *payload; uint16_t data_len; };
 static uint8_t state[0x102b0]{};
@@ -111,12 +119,30 @@ struct MtkAWDLInterface : IO80211SkywalkInterface {
     UnicastMI unicastMI;
     LLWSetup llwSetup{};
     LLWFlows llwFlows{};
-    uint8_t llwBinding[6]{};
+    ServicePeers servicePeers;
+    struct Observation {
+        uint8_t address[6]{}, channel{};
+        unsigned frames{};
+        uint64_t lastFrameUS{}, lastDataRxUS{}, lastScheduleUS{};
+        ItlAWDL::PeerSyncInfo sync{};
+    } observedPeers[2];
+    AwayProbeTracker awayProbe{};
+    bool infraAllowed = true;
+    MacRadioProfile buildRadioProfile() const {
+        MacRadioProfile r{};
+        r.homeChannel = infraChannel;
+        r.homeAllowed = infraAllowed;
+        return r;
+    }
+    bool canShareHome(const uint8_t *, uint64_t, bool) const;
     unsigned handoffResets = 0;
     void resetLLWRxHandoff() { ++handoffResets; }
     struct Loop { bool inGate() const { return true; } } gate, *workLoop=&gate;
     struct Config {
         struct { int set(apple80211_peer_cache_control *) { return 0; } } peerCache;
+        int setTraffic(apple80211_awdl_peer_traffic_registration *p) {
+            return p && p->name_len && p->name_len <= 128 ? 0 : kIOReturnBadArgument;
+        }
     } configuration;
     bool peerControlEnabled=true, llwLock=true, llwParamsABI=true, reenter=false;
     bool windowStopping=false, ipv6Enabled=true, hardwareMacActive=true, visiting=false;
@@ -132,6 +158,7 @@ struct MtkAWDLInterface : IO80211SkywalkInterface {
     int record(const char *, int value=kIOReturnUnsupported) { return value; }
     void setProperty(const char*,const char*) {}
     int setLLW_PARAMS(apple80211_llw_params *);
+    int setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_peer_traffic_registration *);
     int setAWDL_OOB_REQUEST(apple80211_awdl_oob_request *);
     int setPEER_CACHE_CONTROL(apple80211_peer_cache_control *);
     void servicePeerControl(AirportItlwm *, const AnnouncementCompletions &);
@@ -246,8 +273,7 @@ static void testControl() {
         assert(!iface.peerCache.live && !tx.pending);
     }
 
-    // Only the radio owner may go first. A blocked request cannot prevent
-    // another peer's eligible traffic, or change ownership or data queues.
+    // A peer without home-channel evidence must wait behind the owner.
     assert(!iface.request(b) && !iface.request(a));
     iface.currentSessionPlan.hasOwner=true;
     memcpy(iface.currentSessionPlan.ownerMac,a.bytes,6);
@@ -264,20 +290,125 @@ static void testControl() {
     iface.request(a); pump();
     auto old=++counts.umiIssued;
     iface.cache(0,c); iface.resetPeerControl();
-    assert(!tx.pending && !iface.peerCache.depth && !iface.peerCache.live && !iface.llwBinding[0]);
+    assert(!tx.pending && !iface.peerCache.depth && !iface.peerCache.live && !iface.servicePeers.binding.generation);
     iface.request(a); pump();
     counts.umiDone=old; pump(); assert(events.empty());
     complete(0); expect(0x45,1,0);
     iface.request(a); pump(); ++counts.umiIssued;
     timeUS+=UnicastMI::completionTimeoutUS;
     pump(); expect(0x45,1,0xda);
-    assert(tx.expired==1);
+    assert(tx.expired==1 && !tx.queuedTimeout);
     iface.request(a); radio.result=kIOReturnBadArgument;
     pump(); expect(0x45,1,0xda);
     assert(tx.failed==1 && !tx.pending);
     iface.peerControlEnabled=false;
     assert(iface.request(a)==kIOReturnUnsupported && !iface.cache(0,a));
     assert(!iface.peerCache.depth);
+}
+
+static void testConcurrentServices() {
+    MtkAWDLInterface iface;
+    AirportItlwm radio;
+    AnnouncementCompletions counts{};
+    auto &peers = iface.servicePeers;
+    auto &plan = iface.currentSessionPlan;
+    plan.hasOwner = true;
+    memcpy(plan.ownerMac,b.bytes,6);
+    plan.policy.mode = SessionMode::HomeOnly;
+    plan.dataChannel = 149;
+    auto allowed = [&] { return iface.canShareHome(a.bytes,timeUS,true); };
+    auto pump = [&] { iface.servicePeerControl(&radio,counts); };
+    auto traffic = [&](const Mac &mac, const char *name, bool active) {
+        apple80211_awdl_peer_traffic_registration req{};
+        memcpy(req.peer,mac.bytes,6);
+        req.name_len = unsigned(strlen(name));
+        memcpy(req.name,name,req.name_len);
+        req.active = active;
+        assert(!iface.setAWDL_PEER_TRAFFIC_REGISTRATION(&req));
+    };
+
+    iface.bind(a,true);
+    assert(!allowed());
+    auto &obs = iface.observedPeers[0];
+    memcpy(obs.address,a.bytes,6);
+    obs.frames = 1;
+    obs.channel = 149;
+    obs.lastFrameUS = timeUS;
+    assert(allowed());
+    const auto epoch = peers.generation(a.bytes);
+    iface.bind(a,true);
+    iface.bind(c,false);
+    const uint8_t invalid[6]{};
+    assert(!peers.bind(invalid,true));
+    assert(epoch && epoch == peers.generation(a.bytes) && allowed());
+
+    // Both destinations progress using one firmware token, including when
+    // the MI request precedes the traffic registration for the second peer.
+    assert(!iface.request(a) && !iface.request(b));
+    pump(); pump();
+    assert(radio.calls==1 && iface.unicastMI.shared==1);
+    counts.umiDone=++counts.umiIssued;
+    pump(); pump();
+    assert(radio.calls==2 && iface.unicastMI.shared==1);
+    counts.umiDone=++counts.umiIssued;
+    pump();
+    assert(iface.unicastMI.ok==2 && iface.events.size()==2);
+    assert(iface.events[0].id==1 && iface.events[1].id==2 && plan.matchesOwner(b.bytes));
+    timeUS+=sessionHomeYieldUS;
+    assert(!allowed() && !iface.request(a));
+    pump();
+    timeUS+=UnicastMI::completionTimeoutUS;
+    pump();
+    assert(radio.calls==2 && iface.unicastMI.queuedTimeout==1 && iface.events.back().result==0xda);
+
+    traffic(a,"video",true);
+    traffic(a,"video",true);
+    traffic(a,"audio",true);
+    traffic(b,"input",true);
+    assert(peers.active==3);
+    peers.noteDelivery(a.bytes,149,timeUS);
+    assert(allowed());
+    iface.bind(c,true);
+    iface.bind(a,false);
+    assert(peers.binding.matches(c.bytes) && !allowed());
+    assert(peers.generation(a.bytes)!=epoch);
+    peers.noteDelivery(a.bytes,149,++timeUS);
+    assert(allowed());
+    traffic(a,"audio",false);
+    traffic(b,"input",false);
+    assert(peers.active==1 && allowed());
+    iface.visiting=true; assert(!allowed());
+    iface.visiting=false;
+    iface.infraAllowed=false; assert(!allowed());
+    iface.infraAllowed=true;
+    iface.hardwareMacActive=false; assert(!allowed());
+    iface.hardwareMacActive=true;
+    iface.requestedMac=8; assert(!allowed());
+    iface.requestedMac=6;
+    iface.peerControlEnabled=false; assert(!allowed());
+    iface.peerControlEnabled=true;
+    plan.policy.mode=SessionMode::OffChannelSession; assert(!allowed());
+    plan.policy.mode=SessionMode::HomeSession; assert(allowed());
+    iface.activeChannel=iface.infraChannel=plan.dataChannel=6;
+    peers.noteDelivery(a.bytes,6,++timeUS);
+    assert(!allowed());
+    iface.activeChannel=iface.infraChannel=plan.dataChannel=149;
+    assert(!allowed());
+    peers.noteDelivery(a.bytes,149,++timeUS);
+    assert(allowed());
+    peers.clearEvidence(); assert(!allowed());
+    peers.noteDelivery(a.bytes,149,++timeUS);
+    traffic(a,"video",false);
+    assert(!allowed() && !peers.active);
+    traffic(a,"video",true);
+    assert(!allowed());
+    iface.resetPeerControl();
+    assert(!peers.active && !peers.binding.generation && !allowed());
+
+    for (unsigned i=0; i<PeerCache::capacity; ++i) traffic(Mac(i),"service",true);
+    traffic(Mac(100),"overflow",true);
+    assert(peers.overflow==1 && !peers.find(Mac(100).bytes));
+    for (unsigned i=0; i<PeerCache::capacity; ++i) assert(peers.find(Mac(i).bytes));
 }
 
 static void testFrames() {
@@ -312,5 +443,6 @@ static void testFrames() {
 int main() {
     testCache();
     testControl();
+    testConcurrentServices();
     testFrames();
 }

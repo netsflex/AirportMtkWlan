@@ -200,6 +200,7 @@ struct VisitIntent {
     bool suppressHomeBusyBlock = false;
     uint8_t ownerMac[6] = {};
     bool hasOwner = false;
+    bool guardServicePeers = false;
 };
 
 inline bool discoveryBoostActive(const uint8_t (&slots)[16], uint8_t infraChannel, bool twoGHz,
