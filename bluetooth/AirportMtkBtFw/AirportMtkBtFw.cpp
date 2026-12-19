@@ -17,6 +17,7 @@
 #include <IOKit/IOMessage.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
+#include "MtkBtIds.hpp"
 #include "Hci.h"
 #include "linux.h"
 #include "Log.h"
@@ -26,37 +27,105 @@ OSDefineMetaClassAndStructors(AirportMtkBtFw, IOService)
 
 enum { kMyOffPowerState = 0, kMyOnPowerState = 1 };
 
-/*
- * Linux btusb_mtk_reset() recovery mirror.
- *
- * When BT firmware setup fails, BtMtk::subsystemReset() has already toggled
- * BTSYS over the USB UHW control pipe; the MTK core then yanks itself off the
- * bus. Linux follows that with usb_queue_reset_device() to force a clean USB
- * re-enumeration so the next probe runs against the reset core. On macOS the
- * equivalent is IOUSBHostDevice::reset(), but it must not run on the port
- * workloop (start() may be called there), so we bounce it to a kernel thread
- * call and keep the device retained across the hand-off.
- */
 namespace {
+// A USB reset replaces the device object. Keep a single recovery ticket on
+// its parent, scoped to the physical location, until HCI handoff succeeds.
+// Only the exclusive device owner can claim or clear a ticket.
+enum class Ticket { Claim, Check, Clear };
+
+bool recoveryTicket(IOUSBHostDevice *dev, uint64_t owner, Ticket op)
+{
+    if (!dev || dev->isInactive() || !owner)
+        return false;
+    auto *location = dev->copyProperty("locationID");
+    auto *number = OSDynamicCast(OSNumber, location);
+    // Some controllers publish a sign-extended 32-bit USB location.
+    const uint32_t id = number ? number->unsigned32BitValue() : 0;
+    OSSafeReleaseNULL(location);
+    if (!id || id == 0xffffffffU)
+        return false;
+    auto *parent = dev->copyParentEntry(gIOServicePlane);
+    if (!parent)
+        return false;
+
+    char key[40];
+    snprintf(key, sizeof(key), MtkBtIds::kResetOwnerKey, id);
+    auto *old = parent->copyProperty(key);
+    bool ok = false;
+    if (op == Ticket::Claim) {
+        ok = !old && parent->setProperty(key, owner, 64);
+    } else if (op == Ticket::Check) {
+        auto *token = OSDynamicCast(OSNumber, old);
+        ok = token && token->unsigned64BitValue() == owner;
+    } else if (old) {
+        parent->removeProperty(key);
+    }
+    OSSafeReleaseNULL(old);
+    parent->release();
+    return ok;
+}
+
 struct BtReenumCtx {
-    thread_call_t    call;
+    thread_call_t call;
     IOUSBHostDevice *dev;
+    AirportMtkBtFw *owner;
 };
 
+// IOUSBHostDevice::reset must run outside the port workloop. A BTSYS reset
+// can already have removed this device, so never look up a replacement.
 void btReenumCallback(void *arg, void *)
 {
     auto *ctx = static_cast<BtReenumCtx *>(arg);
-    if (!ctx)
-        return;
-    IOUSBHostDevice *dev = ctx->dev;
-    thread_call_t call = ctx->call;
-    IOFree(ctx, sizeof(*ctx));
-    if (dev) {
-        (void)dev->reset();
-        dev->release();
+    auto *dev = ctx->dev;
+    if (recoveryTicket(dev, ctx->owner->getRegistryEntryID(), Ticket::Check) &&
+        !dev->isInactive() && !dev->isOpen()) {
+        const auto result = dev->reset();
+        IOLog("AirportMtkBtFw: USB reset returned 0x%x\n", result);
+        if (result != kIOReturnSuccess)
+            dev->setProperty("MtkBtFwResetResult", static_cast<uint32_t>(result), 32);
+    } else {
+        IOLog("AirportMtkBtFw: skipping stale or busy USB reset\n");
     }
-    if (call)
-        thread_call_free(call);
+    dev->release();
+    thread_call_free(ctx->call);
+    ctx->owner->release();
+    IOFree(ctx, sizeof(*ctx));
+}
+
+BtReenumCtx *prepareRecovery(AirportMtkBtFw *owner, IOUSBHostDevice *dev, BtMtk *bt)
+{
+    int disabled = 0;
+    if (!bt->needsRecovery())
+        return nullptr;
+    if (PE_parse_boot_argn("-mtkbtfwresetoff", &disabled, sizeof(disabled))) {
+        XYLog("Skipping firmware timeout recovery by request\n");
+        return nullptr;
+    }
+
+    // Reserve the callback before touching the core. A failed allocation
+    // must not strand the device after a partial reset.
+    auto *ctx = static_cast<BtReenumCtx *>(IOMalloc(sizeof(BtReenumCtx)));
+    if (!ctx) {
+        XYLog("Could not allocate USB recovery context\n");
+        return nullptr;
+    }
+    ctx->call = thread_call_allocate(btReenumCallback, ctx);
+    if (!ctx->call || !recoveryTicket(dev, owner->getRegistryEntryID(), Ticket::Claim)) {
+        XYLog("Skipping USB recovery: %s\n", ctx->call ? "unknown or already retried location" : "no worker");
+        if (ctx->call)
+            thread_call_free(ctx->call);
+        IOFree(ctx, sizeof(*ctx));
+        return nullptr;
+    }
+    ctx->dev = dev;
+    ctx->owner = owner;
+    dev->retain();
+    owner->retain();
+    dev->setProperty("MtkBtFwResetAttempts", 1ULL, 32);
+    const bool reset = bt->resetForRecovery();
+    dev->setProperty("MtkBtFwSubsystemReset", reset);
+    XYLog("BTSYS reset confirmed=%d, scheduling USB re-enumeration\n", reset);
+    return ctx;
 }
 }  // namespace
 
@@ -65,22 +134,18 @@ void btReenumCallback(void *arg, void *)
 static char            g_btLog[16384];
 static size_t          g_btLogLen = 0;
 static IOLock         *g_btLogLock = nullptr;
-static IOUSBHostDevice *g_btLogDev = nullptr;
-
-void btFwLogBind(IOUSBHostDevice *dev)
+// A reset invalidates the device. Publish a snapshot during setup while
+// the provider is held, and never cache a global pointer to the last probe.
+static void btFwLogPublish(IOUSBHostDevice *dev)
 {
-    if (!g_btLogLock)
-        g_btLogLock = IOLockAlloc();
-    g_btLogDev = dev;
-}
-
-static void btFwLogPublish(void)
-{
-    if (!g_btLogDev || g_btLogLen == 0)
+    auto *lock = __atomic_load_n(&g_btLogLock, __ATOMIC_ACQUIRE);
+    if (!lock || !dev || dev->isInactive())
         return;
+    IOLockLock(lock);
     OSString *str = OSString::withCString(g_btLog);
+    IOLockUnlock(lock);
     if (str) {
-        g_btLogDev->setProperty("MtkBtFwLog", str);
+        dev->setProperty("MtkBtFwLog", str);
         str->release();
     }
 }
@@ -96,10 +161,11 @@ void btFwLogAppend(const char *fmt, ...)
 
     IOLog("%s: %s", "AirportMtkBtFw", line);
 
-    if (!g_btLogLock)
+    auto *lock = __atomic_load_n(&g_btLogLock, __ATOMIC_ACQUIRE);
+    if (!lock)
         return;
 
-    IOLockLock(g_btLogLock);
+    IOLockLock(lock);
     size_t n = strlen(line);
     if (g_btLogLen + n + 1 >= sizeof(g_btLog)) {
         /* Keep the most recent half when the ring overflows. */
@@ -110,8 +176,7 @@ void btFwLogAppend(const char *fmt, ...)
     memcpy(g_btLog + g_btLogLen, line, n);
     g_btLogLen += n;
     g_btLog[g_btLogLen] = '\0';
-    btFwLogPublish();
-    IOLockUnlock(g_btLogLock);
+    IOLockUnlock(lock);
 }
 
 #define kIOPMPowerOff 0
@@ -124,7 +189,13 @@ static IOPMPowerState myTwoStates[2] =
 
 bool AirportMtkBtFw::init(OSDictionary *dictionary)
 {
-    btFwLogBind(nullptr);   /* allocate the log lock before the first XYLog */
+    if (!__atomic_load_n(&g_btLogLock, __ATOMIC_ACQUIRE)) {
+        IOLock *expected = nullptr;
+        IOLock *lock = IOLockAlloc();
+        if (lock && !__atomic_compare_exchange_n(&g_btLogLock, &expected, lock, false,
+                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            IOLockFree(lock);
+    }
     XYLog("Driver init()\n");
     return super::init(dictionary);
 }
@@ -144,7 +215,7 @@ bool AirportMtkBtFw::start(IOService *provider)
         XYLog("Driver Start fail, not usb device\n");
         return false;
     }
-    btFwLogBind(m_pDevice);
+    btFwLogPublish(m_pDevice);
     if (!super::start(provider)) {
         m_pDevice = nullptr;
         return false;
@@ -183,54 +254,16 @@ bool AirportMtkBtFw::start(IOService *provider)
         if (m_pDevice)
             m_pDevice->setProperty("MtkBtFwStatus", fwStatus);
 
-        /*
-         * Warm-reboot recovery (Linux btusb_mtk_reset + usb_queue_reset_device):
-         * BtMtk already toggled BTSYS over USB UHW, so the MTK core is going
-         * to yank itself off the bus. Force IOUSBHostDevice to reset and
-         * re-enumerate so the next probe runs against the freshly reset core
-         * instead of retrying on the now-stale handle (the 8x connect/dead
-         * warm-reboot loop). Bounded to 3 attempts so a genuinely dead core
-         * still terminates. Disable with -mtkbtfwresetoff.
-         */
-        static uint32_t sReenumAttempts = 0;
-        int disableReenum = 0;
-        const bool allowReenum =
-            !PE_parse_boot_argn("-mtkbtfwresetoff", &disableReenum, sizeof(disableReenum));
-        IOUSBHostDevice *dev = m_pDevice;
-        const bool wantReset = allowReenum && dev && sReenumAttempts < 3;
-        if (wantReset) {
-            sReenumAttempts++;
-            dev->setProperty("MtkBtFwResetAttempts",
-                             static_cast<unsigned long long>(sReenumAttempts), 32);
-        }
-        XYLog("BT setup failed (%s); USB re-enumerate=%d attempt=%u\n",
-              fwStatus ? fwStatus : "?", wantReset ? 1 : 0, sReenumAttempts);
-
+        auto *ctx = prepareRecovery(this, m_pDevice, m_pBTMtk);
         publishReg(false, nullptr);
-        OSSafeReleaseNULL(m_pBTMtk);
-        if (m_pDevice && m_pDevice->isOpen(this))
-            m_pDevice->close(this);
-        m_pDevice = nullptr;
+        cleanUp();
         PMstop();
         super::stop(provider);
-
-        if (wantReset) {
-            auto *ctx = static_cast<BtReenumCtx *>(IOMalloc(sizeof(BtReenumCtx)));
-            if (ctx) {
-                thread_call_t call = thread_call_allocate(btReenumCallback, ctx);
-                if (call) {
-                    ctx->call = call;
-                    ctx->dev = dev;   /* keep alive across the async reset */
-                    dev->retain();
-                    thread_call_enter_delayed(
-                        call, mach_absolute_time() + 100ULL * 1000 * 1000);
-                } else {
-                    IOFree(ctx, sizeof(*ctx));
-                }
-            }
-        }
+        if (ctx)
+            thread_call_enter(ctx->call);
         return false;
     }
+    recoveryTicket(m_pDevice, getRegistryEntryID(), Ticket::Clear);
     m_pBTMtk->getFirmwareName(fwName, sizeof(fwName));
     // Publish firmware-ready properties before releasing exclusive ownership
     // so bluetoothd observes the final state as soon as it can open the device.
@@ -244,6 +277,7 @@ bool AirportMtkBtFw::start(IOService *provider)
 
 void AirportMtkBtFw::publishReg(bool isSucceed, const char *fwName)
 {
+    btFwLogPublish(m_pDevice);
     m_pDevice->setProperty("FirmwareLoaded", isSucceed);
     if (isSucceed && fwName) {
         OSString *fwNameString = OSString::withCString(fwName);
@@ -277,7 +311,6 @@ IOReturn AirportMtkBtFw::setPowerState(unsigned long powerStateOrdinal, IOServic
 void AirportMtkBtFw::stop(IOService *provider)
 {
     XYLog("Driver Stop()\n");
-    btFwLogBind(nullptr);   /* the device is going away; never touch it again */
     PMstop();
     super::stop(provider);
 }
