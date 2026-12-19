@@ -21,7 +21,7 @@ class MtkLLWInterface final : public IO80211InfraInterface {
     uint32_t tx = 0, rx = 0, dropped = 0, txDrop = 0, rxDrop = 0;
     static UInt32 submit(OSObject *, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *, UInt32, void *);
     bool setup(IOWorkLoop *, const ether_addr &);
-    void receive(const ItlAWDL::DataFrameView &, uint64_t *enqueueUS);
+    bool receive(const ItlAWDL::DataFrameView &, uint64_t *enqueueUS);
     void count(uint32_t &, const char *);
 public:
     const char *getBSDNamePrefix() override { return "llw"; }

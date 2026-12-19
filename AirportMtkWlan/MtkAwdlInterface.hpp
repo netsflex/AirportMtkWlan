@@ -26,7 +26,8 @@ public:
     IOReturn initializeNetwork(IO80211Controller *, IOWorkLoop *, const ether_addr &);
     void observeAction(IO80211Controller *, mbuf_t, uint32_t channel, int32_t rssi);
     IOReturn enableIPv6(AirportItlwm *);
-    void observeData(mbuf_t, uint32_t, bool batch, uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *);
+    void observeData(mbuf_t, uint32_t, bool batch, uint64_t rxTimeUS,
+                     MtkAwdl::LLWRxTiming *, bool *llwEnqueued);
     void flushRxBatch();
     void stopLLW();
     void onTxCompleted(AirportItlwm *);
@@ -193,6 +194,7 @@ private:
     MtkAwdl::PeerCache peerCache;
     MtkAwdl::UnicastMI unicastMI;
     uint8_t llwBinding[6]{};
+    void resetLLWRxHandoff();
     void resetPeerControl();
     void servicePeerControl(AirportItlwm *, const MtkAwdl::AnnouncementCompletions &);
     uint32_t llwSetupPublished = 0;

@@ -260,6 +260,7 @@ IOReturn MtkAWDLInterface::setLLW_PARAMS(apple80211_llw_params *data)
         if (peerControlEnabled && workLoop && workLoop->inGate()) {
             const bool enabled = llwSetup.enabled && MtkAwdl::electionAddress(llwSetup.paramPeer);
             if (!enabled || memcmp(llwBinding, llwSetup.paramPeer, 6)) {
+                resetLLWRxHandoff();
                 if (MtkAwdl::electionAddress(llwBinding)) {
                     llwFlows.forgetPeer(llwBinding);
                 }
@@ -1849,10 +1850,18 @@ void MtkAWDLInterface::publishLLWSetup(const MtkAwdl::AnnouncementCompletions &c
     setProperty("MtkLLWBa7",text);
 }
 
+void MtkAWDLInterface::resetLLWRxHandoff()
+{
+    if (auto *controller = OSDynamicCast(AirportItlwm, getProvider()))
+        if (auto *hal = OSDynamicCast(MtkMwx, controller->fHalService))
+            hal->resetLLWRxHandoff();
+}
+
 void MtkAWDLInterface::resetPeerControl()
 {
     peerCache.reset();
     unicastMI.reset();
+    resetLLWRxHandoff();
     memset(llwBinding, 0, sizeof(llwBinding));
 }
 
@@ -2606,6 +2615,7 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
         llwAudit.flushed += llwQueued;
         llwQueued = 0;
         llwFlows.clear();
+        resetLLWRxHandoff();
         urgentChannel = 0;
         urgentUntil = 0;
         heldVisit = {};
@@ -3404,7 +3414,7 @@ void MtkAWDLInterface::flushRxBatch()
 }
 
 void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch,
-                                   uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *timing)
+                                   uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *timing, bool *llwEnqueued)
 {
     if (!mbuf)
         return;
@@ -3479,7 +3489,8 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch,
             auto *sample = timing ? timing->packet(rxTimeUS, view.source, view.wifiSequence,
                 frame[0] == 0x88 ? frame[24] & 15 : 16, (frame[1] & 8) != 0) : nullptr;
             if (sample) sample->readyUS = clockUS();
-            llw->receive(view, sample ? &sample->enqueueUS : nullptr);
+            if (llw->receive(view, sample ? &sample->enqueueUS : nullptr) && llwEnqueued)
+                *llwEnqueued = true;
         }
         return;
     }

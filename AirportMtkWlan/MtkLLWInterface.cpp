@@ -128,16 +128,16 @@ UInt32 MtkLLWInterface::submit(OSObject *owner, IOSkywalkTxSubmissionQueue *,
     return n;
 }
 
-void MtkLLWInterface::receive(const ItlAWDL::DataFrameView &view, uint64_t *enqueueUS)
+bool MtkLLWInterface::receive(const ItlAWDL::DataFrameView &view, uint64_t *enqueueUS)
 {
-    if (!parent || !loop || !loop->inGate() || !registered) return;
+    if (!parent || !loop || !loop->inGate() || !registered) return false;
     auto *buffers = reinterpret_cast<ItlSkywalkPoolView *>(pool);
     ItlSkywalkPacketView *p = nullptr;
     // RX uses only a completion queue. Return the packet to the pool if enqueue fails.
     if (buffers->allocatePacket(1, &p, 1) != kIOReturnSuccess || !p) {
         ++rxDrop;
         count(dropped, "MtkLLWDrops");
-        return;
+        return false;
     }
     if (p->prepareWithQueue(nullptr, 2, 0) == kIOReturnSuccess &&
         p->getPacketBufferCount() == 1 && itlPacketSetHeadroom(p, 0) == kIOReturnSuccess &&
@@ -152,13 +152,14 @@ void MtkLLWInterface::receive(const ItlAWDL::DataFrameView &view, uint64_t *enqu
             if (itlRxEnqueue(queues[1], &p, 1, 0) == kIOReturnSuccess) {
                 if (enqueueUS) *enqueueUS = MtkAWDLInterface::clockUS();
                 count(rx, "MtkLLWRxDelivered");
-                return;
+                return true;
             }
         }
     }
     buffers->deallocatePacket(p);
     ++rxDrop;
     count(dropped, "MtkLLWDrops");
+    return false;
 }
 
 IOReturn MtkAWDLInterface::setCOMPANION_SKYWALK_IF_CREATE(apple80211_companion_skywalk_if_create *data)
@@ -211,6 +212,7 @@ void MtkAWDLInterface::llwWorker(void *context, void *)
                 self->llwAudit.detached += self->llwQueued;
                 self->llwQueued = 0;
                 self->llwFlows.clear();
+                self->resetLLWRxHandoff();
                 for (auto *q : child->queues) if (q) q->disable();
                 *static_cast<MtkLLWInterface **>(arg) = child;
             }

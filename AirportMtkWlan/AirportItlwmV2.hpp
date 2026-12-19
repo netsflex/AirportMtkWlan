@@ -233,7 +233,8 @@ public:
     IO80211VirtualInterface *getAwdlInterface() const { return fAwdlIf; }
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     void observeAwdlAction(mbuf_t, uint32_t channel, int32_t rssi);
-    void observeAwdlData(mbuf_t, uint32_t channel, bool batch, uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *);
+    void observeAwdlData(mbuf_t, uint32_t channel, bool batch, uint64_t rxTimeUS,
+                         MtkAwdl::LLWRxTiming *, bool *llwEnqueued);
     void flushAwdlRx();
     void awdlTxCompleted();
     IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool doorbell = true);

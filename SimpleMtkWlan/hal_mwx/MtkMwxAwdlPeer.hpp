@@ -528,6 +528,12 @@ struct RxBa {
     uint64_t lastBurstUS, lastRecoveryDelbaUS;
     uint8_t unackedBurstCount, recoveryDelbas;
 
+    bool sameRequest(const MtkAwdl::BaRequest &request) const {
+        return pendingRequest.token == request.token && pendingRequest.ssn == request.ssn &&
+            pendingRequest.window == request.window && pendingRequest.immediate == request.immediate &&
+            pendingRequest.peerBssid == request.peerBssid;
+    }
+
     bool matchesDuplicate(const MtkAwdl::BaRequest &request, uint16_t reorderHead, uint64_t now) const {
         return active && ssn == request.ssn && token == request.token &&
             MtkAwdl::RxReorder<void *>::distance(reorderHead, request.ssn) < window &&
@@ -703,6 +709,60 @@ inline RaFixedRequest makeRaFixedRequest(uint8_t channel, bool twoStreams, Chann
     return req;
 }
 
+// A direct LLW delivery can precede the ADDBA action in the RX workloop.
+// Retain only successful deliveries on this peer until the first agreement.
+struct LlwRxHandoff {
+    static constexpr unsigned capacity = MtkAwdl::baWindow;
+    static_assert(capacity <= 64, "One validity bit per sequence slot");
+    uint64_t valid, rxUS[capacity];
+    uint16_t sequence[capacity];
+    uint32_t generation;
+    uint16_t credited;
+
+    void reset() {
+        valid = 0;
+        credited = 0;
+        ++generation;
+    }
+
+    void delivered(uint16_t sn, uint64_t now) {
+        const auto i = sn % capacity;
+        sequence[i] = sn;
+        rxUS[i] = now;
+        valid |= uint64_t(1) << i;
+    }
+
+    uint16_t initialHead(const RxBa &ba) {
+        uint16_t count = 0;
+        while (count < ba.window) {
+            const uint16_t sn = (ba.ssn + count) & 0xfff;
+            const auto i = sn % capacity;
+            if (!(valid & (uint64_t(1) << i)) || sequence[i] != sn ||
+                !MtkAwdl::baRequestWindow(true, ba.setupUS, rxUS[i]))
+                break;
+            ++count;
+        }
+        reset();
+        // A whole window of overlap is ambiguous with a new agreement.
+        if (count < ba.window) credited = count;
+        return (ba.ssn + credited) & 0xfff;
+    }
+
+    // Replays of the initial prefix, especially SN 0..5, must not count
+    // towards the generic sequence-reset heuristic.
+    bool duplicate(const RxBa &ba, uint16_t head, uint16_t sn, uint64_t now) {
+        if (!credited) return false;
+        using Order = MtkAwdl::RxReorder<void *>;
+        const auto advanced = Order::distance(head, ba.ssn);
+        if (now < ba.setupUS || now - ba.setupUS >= RxBa::duplicateWindowUS ||
+            advanced < credited || advanced >= ba.window) {
+            credited = 0;
+            return false;
+        }
+        return Order::distance(sn, ba.ssn) < credited;
+    }
+};
+
 struct Slot {
     uint8_t mac[IEEE80211_ADDR_LEN];
     uint8_t channel;
@@ -713,6 +773,7 @@ struct Slot {
     uint32_t inFlight;
     TxBa ba;
     LlwBa llw;
+    LlwRxHandoff llwRx;
     RxBa rxBa[rxBaTids];
     uint64_t lastDataAckUS, lastDataRxUS;
     // The same WCID may carry data on both the associated and visit channels.
@@ -728,6 +789,7 @@ struct Slot {
     }
 
     void stopRxBa() {
+        llwRx.reset();
         for (auto &session : rxBa)
             session.active = session.pending = session.responsePending = false;
     }

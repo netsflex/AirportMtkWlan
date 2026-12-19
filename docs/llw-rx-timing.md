@@ -1,7 +1,7 @@
 # LLW receive timing
 
 The Tahoe AWDL build collects timing on MT7922 when `-mtkllw` is present.
-The wireless settings, Block Ack (BA) windows and timeouts are unchanged.
+The negotiated Block Ack (BA) window size and gap timeout are unchanged.
 No capture process is required. Start the microphone, allow a few seconds
 for publication and run `sh llw-rx-timing.sh` from the extracted archive.
 In a checkout the script is under `tools/`.
@@ -48,7 +48,16 @@ an event to an LLW packet.
 | L | Peer ended the RX agreement | SSN | head | token |
 
 A duplicate request can generate C without I. D alone does not establish
-successful delivery. Look for an enqueued packet with the requested starting
-sequence number (SSN) before A, followed by G waiting for that SSN and T
-releasing a batch. Compare the original packet spacing with the two
-intervals. A 150 ms application delay alone does not establish a BA stall.
+successful delivery. A direct delivery may also precede Q and have no D.
+Check the packet's enqueue time against the activation time.
+
+On MT7922 the initial home-channel TID 7 agreement can show a host head
+ahead of the requested starting sequence number (SSN). The host counts
+consecutive complete LLW packets starting at the SSN that were delivered
+directly to Skywalk within the BA freshness interval. The first unconfirmed
+sequence stays at the head. Firmware retains the original SSN. This decision
+is independent of the timing history and its sample limits.
+
+If G still shows a wait for a delivered SSN, check both R (including a
+window advance) and T (expiry). A 150 ms application delay alone does not
+establish a BA stall.
