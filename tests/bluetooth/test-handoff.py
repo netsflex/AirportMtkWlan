@@ -35,6 +35,7 @@ using u8=uint8_t; using u16=uint16_t; using u32=uint32_t;
 using __le16=u16; using __be16=u16; using __le32=u32;
 using IOReturn=int;
 constexpr int kIOReturnSuccess=0, kIOReturnTimeout=-1, kMillisecondScale=1;
+constexpr int kIOUSBTransactionTimeout=-6, kIOReturnNotResponding=-7;
 #define XYLog(...) ((void)0)
 static int mockWant2mPhy = 0;
 static bool PE_parse_boot_argn(const char *arg, void *out, int len) {
@@ -94,6 +95,8 @@ struct BtMtk {
     int fwSetupCalls = 0, uhwWriteCalls = 0, resetCalls = 0;
     int fwFailBefore = 0, enableFailBefore = 0, verifyFailBefore = 0;
     bool resetSucceeds = true;
+    bool m_transportTimeout = false;
+    bool resetForRecovery();
     bool mockSetupFlow = false;
     bool readDeviceId(u32 reg, u32 *val) {
         if (reg == 0x80000008) { *val = 0x8a00; return true; }
@@ -155,7 +158,8 @@ int main() {
           case 7:usb.events.clear();break;
           case 8:usb.events.push_front({0xff,1,0});usb.readTime=3000000000ULL;break;
         }
-        BtMtk bt{&usb};assert(!bt.verifyHciController());++cases;
+        BtMtk bt{&usb};assert(!bt.verifyHciController());
+        assert(bt.m_transportTimeout == (fault==7 || fault==8));++cases;
     }
     // MT7922's short FUNC_CTRL acknowledgement: zero flag succeeds; a
     // negative acknowledgement must not become FirmwareLoaded=true.
@@ -205,44 +209,51 @@ int main() {
         ++cases;
     }
     {
-        // Firmware setup fails -> calls subsystemReset once and returns false for USB re-enum.
+        // A missing image or malformed firmware is not a transport timeout.
         auto usb = ready();
-        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
         BtMtk bt{&usb};
         bt.fwFailBefore = 1;
-        assert(!bt.setupUsb());
-        assert(bt.fwSetupCalls == 1 && bt.resetCalls == 1 && bt.uhwWriteCalls == 0);
-        assert(strcmp(bt.m_status, "reset-for-reenum") == 0);
+        assert(!bt.setupUsb() && !bt.resetForRecovery());
+        assert(bt.fwSetupCalls == 1 && bt.resetCalls == 0 && bt.uhwWriteCalls == 0);
+        assert(strcmp(bt.m_status, "fail-fw-download") == 0);
         ++cases;
     }
     {
-        // HCI verification fails -> calls subsystemReset once and returns false for USB re-enum.
+        // A valid negative HCI reply must not reset working hardware.
         auto usb = ready();
-        usb.events.push_front({0x0e, 4, 1, 0x03, 0x0c, 0x0c}); // HCI_OP_RESET rejected
+        usb.events.push_front({0x0e, 4, 1, 0x03, 0x0c, 0x0c});
         usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
         BtMtk bt{&usb};
-        assert(!bt.setupUsb());
-        assert(bt.fwSetupCalls == 1 && bt.resetCalls == 1 && bt.uhwWriteCalls == 1);
-        assert(strcmp(bt.m_status, "reset-for-reenum") == 0);
+        assert(!bt.setupUsb() && !bt.resetForRecovery());
+        assert(bt.resetCalls == 0 && strcmp(bt.m_status, "fail-hci-verify") == 0);
+        ++cases;
+    }
+    for (auto error : {kIOReturnTimeout, kIOUSBTransactionTimeout, kIOReturnNotResponding, -4}) {
+        auto usb = ready();
+        usb.sendResult = error;
+        BtMtk bt{&usb};
+        assert(!bt.setupUsb() && bt.resetCalls == 0);
+        assert(strcmp(bt.m_status, "fail-func-ctrl") == 0);
+        assert(bt.resetForRecovery() == (error != -4));
+        assert(!bt.resetForRecovery() && bt.resetCalls == (error != -4));
         ++cases;
     }
     {
-        // Failed subsystemReset still aborts cleanly and reports reset-for-reenum.
         auto usb = ready();
         usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
+        usb.events.clear();
         BtMtk bt{&usb};
-        bt.fwFailBefore = 1;
         bt.resetSucceeds = false;
-        assert(!bt.setupUsb());
-        assert(bt.fwSetupCalls == 1 && bt.resetCalls == 1);
-        assert(strcmp(bt.m_status, "reset-for-reenum") == 0);
+        assert(!bt.setupUsb() && bt.m_transportTimeout && bt.resetCalls == 0);
+        assert(!bt.resetForRecovery() && !bt.resetForRecovery() && bt.resetCalls == 1);
+        assert(strcmp(bt.m_status, "fail-hci-verify") == 0);
         ++cases;
     }
     printf("PASS: %u production WMT/HCI handoff cases\n",cases);
 }
 '''
-code = prelude + "\n".join(function(source, "bool BtMtk::" + name)
-                           for name in ["setupUsb", "setup79xxOnce", "hciWmtSync", "enableBluetoothProtocol", "verifyHciController"]) + main
+code = prelude + function(source, "static bool btTransportTimeout") + "\n".join(function(source, "bool BtMtk::" + name)
+                           for name in ["setupUsb", "resetForRecovery", "setup79xxOnce", "hciWmtSync", "enableBluetoothProtocol", "verifyHciController"]) + main
 cpp = OUT / "handoff.cpp"
 cpp.write_text(code)
 binary = OUT / "handoff"
