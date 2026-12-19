@@ -40,6 +40,12 @@ On a permitted 5 GHz home channel in `HomeOnly` or `HomeSession`, a second peer 
 
 The dedicated WCID and BA agreements belong to one hardware peer. Shared LLW traffic uses TID 7 only when the hardware peer matches and QoS is available. While service tracking is active, the firmware worker rechecks replacement eligibility before DELBA and verifies ownership between installation steps.
 
+### Single-station baseline
+
+Compare both connection orders on the same home channel. Start with one active service, add the other, then remove each in turn. Record the assigned WCID and its peer alongside the deltas in `sharedTx`, `radio`, `tid7`, `delivered` and the RX BA mask. The scheduling owner and hardware peer can differ. A rising `sharedTx` counter alone does not identify the station used for transmission.
+
+The host test in `tests/awdl/test-peer-channel-tx.py` models 600 LLW submissions per run. When the timing peer changes but the camera keeps the station, all 600 can retain TID 7. When the other peer holds the station for the entire run, all 600 are still submitted but none use TID 7. The test checks framing and admission only. For hardware comparisons, separate failures before service registration from interruptions after media delivery begins.
+
 ## Verification
 
 ```sh
