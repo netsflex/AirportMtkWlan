@@ -986,6 +986,9 @@ bool AirportItlwm::start(IOService *provider)
     if (!fHalService->attach(pciNub)) {
         XYLog("attach fail\n");
         super::stop(provider);
+        // The PCI wrapper retains the HAL across controller probes. A failed
+        // attach has already unwound hardware resources and can be unbound.
+        fHalService->releaseController();
         releaseAll();
         return false;
     }
