@@ -19,7 +19,7 @@ kmutil showloaded 2>/dev/null | grep -iE 'AirportMtk|MtkWlan|BtFw|BtPatcher'
 
 hr "AirportItlwm BT properties"
 ioreg -w0 -r -c AirportItlwm -l 2>/dev/null \
-    | grep -E '"MtkBt(Recovery|UsbLocation|SubsysReset|CoexProfileActive)" =' \
+    | grep -E '"MtkBt(Recovery|UsbController|UsbPort|UsbLocation|SubsysReset|CoexProfileActive)" =' \
     || echo "(no Wi-Fi recovery status)"
 
 hr "BT firmware kext log (MtkBtFwLog)"
@@ -49,9 +49,43 @@ for line in m.group(1).replace("\\n","\n").split("\n"):
         print(line)'
 
 hr "USB ports with attached devices or enumeration failures"
-ioreg -a -r -c AppleUSBHostPort -l -d 2 2>/dev/null \
-    | python3 -c 'import sys, plistlib
-for port in plistlib.loads(sys.stdin.buffer.read()):
+python3 - <<'PY'
+import plistlib
+import subprocess
+from collections import Counter
+
+def registry(name):
+    try:
+        return plistlib.loads(subprocess.check_output(
+            ["ioreg", "-a", "-r", "-c", name, "-l", "-d", "2"]))
+    except (OSError, subprocess.CalledProcessError, plistlib.InvalidFileException):
+        print("Could not read " + name)
+        return []
+
+# Join direct PCI -> host -> port edges by registry ID within this boot.
+# A hub port cannot inherit the mapping of its upstream root port.
+paths = {}
+for pci in registry("IOPCIDevice"):
+    path = pci.get("acpi-path")
+    if (isinstance(path, str) and path.startswith("IOACPIPlane:/") and
+            len("IOACPIPlane:/") < len(path) <= 255 and all("!" <= c <= "~" for c in path)):
+        for child in pci.get("IORegistryEntryChildren", []):
+            if child.get("IORegistryEntryID"):
+                paths[child["IORegistryEntryID"]] = path
+
+direct = {}
+for host in registry("AppleUSBHostController"):
+    path = paths.get(host.get("IORegistryEntryID"))
+    if not path:
+        continue
+    for port in host.get("IORegistryEntryChildren", []):
+        raw = port.get("port")
+        if (port.get("IORegistryEntryID") and isinstance(raw, bytes) and
+                len(raw) == 4 and 1 <= int.from_bytes(raw, "little") <= 255):
+            direct[port["IORegistryEntryID"]] = (path, raw)
+
+counts = Counter(direct.values())
+for port in registry("AppleUSBHostPort"):
     stats = port.get("port-statistics", {})
     failures = stats.get("kPortStatAddressFailureCount", 0)
     enum = stats.get("kPortStatEnumerationFailureCount", 0)
@@ -62,12 +96,18 @@ for port in plistlib.loads(sys.stdin.buffer.read()):
     loc = port.get("locationID", 0) & 0xffffffff
     print("port=%08x addressFailures=%d enumFailures=%d fwResetPending=%d" %
           (loc, failures, enum, pending))
+    mapping = direct.get(port.get("IORegistryEntryID"))
+    if mapping and counts[mapping] == 1 and port.get("port") == mapping[1]:
+        path, raw = mapping
+        print("  mtk-bt-usb-controller=%s mtk-bt-usb-port=%d (%s)" %
+              (path, int.from_bytes(raw, "little"), raw.hex()))
     for dev in children:
         if "idVendor" in dev and "idProduct" in dev:
             print("  %04x:%04x" % (dev["idVendor"], dev["idProduct"]),
                   *(key + "=" + str(dev[key]) for key in
                     ("FirmwareLoaded", "MtkBtFwStatus", "MtkBtFwResetAttempts",
-                     "MtkBtFwSubsystemReset", "MtkBtFwResetResult") if key in dev))'
+                     "MtkBtFwSubsystemReset", "MtkBtFwResetResult") if key in dev))
+PY
 
 hr "IOBluetooth controllers"
 ioreg -w0 -r -c IOBluetoothHostController 2>/dev/null | grep -iE 'Address|Vendor|Product|Transport|Power|Class' | head -15 \

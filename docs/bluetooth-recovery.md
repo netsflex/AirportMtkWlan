@@ -27,14 +27,26 @@ identify a Bluetooth port or imply that the Bluetooth firmware driver is in use.
 
 ## Optional recovery when USB enumeration fails
 
-Use this only for an internal combo module with a confirmed physical USB
-mapping and repeated address assignment failures. A board can set
-`mtk-bt-usb-location` on its **Wi-Fi PCI device** to the four little-endian
-bytes of the corresponding USB port's 32-bit `locationID`. Record the full
-location on a healthy boot. A bare port number is ambiguous on systems with
-multiple controllers. Remove the property if the board or USB mapping changes.
+Use this only for an internal combo module with repeated USB address
+assignment failures. On a healthy boot, run `bash tools/bt-warm-diag.sh`.
+Find the port containing the module's Bluetooth VID and PID. Verify the
+same controller path and port number after a restart. USB bus numbers
+can change between boots, so a saved `locationID` can point at an unrelated
+port on another controller.
 
-Without the property the Wi-Fi driver creates no recovery timer. The legacy
+Set both properties on the **Wi-Fi PCI device** in board configuration.
+
+| Property | Value |
+| --- | --- |
+| `mtk-bt-usb-controller` | Exact `acpi-path` of the USB controller's PCI provider, including `IOACPIPlane:/`. Use a string or up to 255 printable ASCII bytes without spaces. A single trailing NUL is accepted. |
+| `mtk-bt-usb-port` | The root port's `port` property as four little-endian bytes. The script prints the decimal number and the hex data in parentheses. Port 11 is `0b000000`. |
+
+Only direct ports on PCI USB controllers are supported. Leave recovery
+disabled for hubs, missing ACPI paths or uncertain mappings. Recheck the
+pair after any firmware, ACPI or USB mapping changes. The earlier
+`mtk-bt-usb-location` property alone cannot enable recovery.
+
+Without a valid pair the Wi-Fi driver creates no recovery timer. The legacy
 opt-outs `-mtkbtportresetoff`, `-mtknobtsubsysreset` and
 `-mtknolatesubsysreset` each disable this optional path. The old force-port,
 GPIO and strong-reset switches no longer request hardware operations.
@@ -43,8 +55,9 @@ The first check runs 15 seconds after Wi-Fi startup. The driver requires one
 unambiguous port, no attached child, no other recognized MediaTek Bluetooth
 device, no firmware recovery reservation and a positive
 `kPortStatAddressFailureCount`. A second check one second later must see the
-same port and an unchanged count. Missing statistics or a changing topology
-prevent the pulse. On an eligible, powered MT7921 or MT7922 the Wi-Fi HAL
+same controller and port registry IDs, current USB location and failure
+count. Missing statistics or a changing topology prevent the pulse.
+On an eligible, powered MT7921 or MT7922 the Wi-Fi HAL
 can issue one BT bus reset on the combo chip. It never writes to the USB
 host controller. Sleep cancels the startup sequence. The driver checks for
 reappearance once, three seconds after the pulse.
@@ -62,6 +75,8 @@ following properties when available.
 | Property | Meaning |
 | --- | --- |
 | `MtkBtRecovery` | `disabled` by default. The optional path reports the reason it skipped recovery or the observed USB result. |
+| `MtkBtUsbController`, `MtkBtUsbPort` | Configured controller path and physical port. Incomplete or invalid pairs report `invalid-mapping`. |
+| `MtkBtUsbLocation` | USB location resolved for this boot. A missing or ambiguous match reports `port-unconfirmed`. A changed attachment between checks reports `port-changed`. |
 | `MtkBtSubsysReset` | PCI-side pulse return code. Zero means the pulse completed. |
 | `MtkBtFwStatus`, `FirmwareLoaded` | Firmware handoff state on the current USB device. |
 | `MtkBtFwResetAttempts`, `MtkBtFwSubsystemReset`, `MtkBtFwResetResult` | Attempt, BTSYS result and any asynchronous USB reset error on the original device. These can disappear when the device terminates. |

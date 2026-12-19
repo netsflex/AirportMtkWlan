@@ -751,38 +751,100 @@ bool visitBtServices(const char *className, Visit visit)
     return valid;
 }
 
-MtkBtRecovery::Observation observeBtPort(uint32_t location)
+uint32_t btPortNumber(IORegistryEntry *entry, const char *key)
+{
+    auto *value = entry->copyProperty(key);
+    auto *data = OSDynamicCast(OSData, value);
+    uint32_t number = 0;
+    if (data && data->getLength() == sizeof(number))
+        memcpy(&number, data->getBytesNoCopy(), sizeof(number));
+    OSSafeReleaseNULL(value);
+    return number;
+}
+
+bool readBtTarget(IOPCIDevice *wifi, OSObject *controller, MtkBtRecovery::Target &target)
+{
+    const auto port = btPortNumber(wifi, "mtk-bt-usb-port");
+    if (auto *path = OSDynamicCast(OSString, controller))
+        return target.configure(path->getCStringNoCopy(), path->getLength(), port);
+    auto *data = OSDynamicCast(OSData, controller);
+    return data && target.configure(static_cast<const char *>(data->getBytesNoCopy()),
+                                    data->getLength(), port);
+}
+
+// Require the direct port -> host controller -> PCI provider chain. A hub
+// can have a port with the same number as the controller it is attached to.
+MtkBtRecovery::Attachment btAttachment(IOService *port, const MtkBtRecovery::Target &target)
+{
+    if (port->isInactive() || btPortNumber(port, "port") != target.port) return {};
+    auto *parent = port->copyParentEntry(gIOServicePlane);
+    auto *host = OSDynamicCast(IOService, parent);
+    auto *provider = host && host->metaCast("AppleUSBHostController") && !host->isInactive() &&
+        port->isParent(host, gIOServicePlane, true) ? host->copyParentEntry(gIOServicePlane) : nullptr;
+    auto *pci = OSDynamicCast(IOPCIDevice, provider);
+    MtkBtRecovery::Attachment result;
+    if (pci && !pci->isInactive() && host->isParent(pci, gIOServicePlane, true)) {
+        auto *value = pci->copyProperty("acpi-path");
+        auto *path = OSDynamicCast(OSString, value);
+        if (path && path->isEqualTo(target.controller))
+            result = {host->getRegistryEntryID(), port->getRegistryEntryID(), btNumber(port, "locationID")};
+        OSSafeReleaseNULL(value);
+    }
+    OSSafeReleaseNULL(provider);
+    OSSafeReleaseNULL(parent);
+    return result;
+}
+
+MtkBtRecovery::Observation observeBtPort(const MtkBtRecovery::Target &target)
 {
     MtkBtRecovery::Observation usb;
+    IOService *port = nullptr;
+    const bool ports = visitBtServices("AppleUSBHostPort", [&](IOService *candidate) {
+        const auto match = btAttachment(candidate, target);
+        if (!match.portId) return;
+        if (port) {
+            usb.ambiguous = true;
+            return;
+        }
+        candidate->retain();
+        port = candidate;
+        usb.port = match;
+    });
+    if (!ports || usb.ambiguous || !usb.port.valid()) {
+        OSSafeReleaseNULL(port);
+        usb.ambiguous = true;
+        return usb;
+    }
+
     const bool devices = visitBtServices("IOUSBHostDevice", [&](IOService *dev) {
         const auto vid = btNumber(dev, "idVendor");
         const auto pid = btNumber(dev, "idProduct");
-        // Match the firmware driver's generic Bluetooth class personality too.
         const bool generic = vid == 0x0e8d && btNumber(dev, "bDeviceClass") == 0xe0 &&
             btNumber(dev, "bDeviceSubClass") == 1 && btNumber(dev, "bDeviceProtocol") == 1;
-        usb.device(btNumber(dev, "locationID") == location,
-                   generic || MtkBtIds::isKnownMtkBtUsbId(vid, pid));
+        const bool attached = dev->isParent(port, gIOServicePlane);
+        if (attached != (btNumber(dev, "locationID") == usb.port.location))
+            usb.ambiguous = true;
+        usb.device(attached, generic || MtkBtIds::isKnownMtkBtUsbId(vid, pid));
     });
-    // Check the physical port last so a newly attached child or a pending
-    // firmware recovery vetoes the pulse even if it missed the device scan.
-    const bool ports = visitBtServices("AppleUSBHostPort", [&](IOService *port) {
-        if (btNumber(port, "locationID") != location) return;
-        char key[40];
-        snprintf(key, sizeof(key), MtkBtIds::kResetOwnerKey, location);
-        auto *ticket = port->copyProperty(key);
-        usb.firmwareRecovery |= ticket != nullptr;
-        OSSafeReleaseNULL(ticket);
-        OSObject *value = port->copyProperty("port-statistics");
-        auto *stats = OSDynamicCast(OSDictionary, value);
-        auto *errors = stats ? OSDynamicCast(OSNumber, stats->getObject("kPortStatAddressFailureCount")) : nullptr;
-        auto *child = port->copyChildEntry(gIOServicePlane);
-        usb.port(port->getRegistryEntryID(), errors ? errors->unsigned32BitValue() : 0, child != nullptr);
-        if (!errors) usb.missingStats = true;
-        if (port->isInactive()) usb.ambiguous = true;
-        OSSafeReleaseNULL(child);
-        OSSafeReleaseNULL(value);
-    });
-    if (!ports || !devices) usb.ambiguous = true;
+
+    // Recheck the retained port after enumerating devices. The firmware
+    // driver keys its reservation by this boot's location on the same port.
+    auto *value = port->copyProperty("port-statistics");
+    auto *stats = OSDynamicCast(OSDictionary, value);
+    auto *errors = stats ? OSDynamicCast(OSNumber, stats->getObject("kPortStatAddressFailureCount")) : nullptr;
+    usb.missingStats = !errors;
+    if (errors) usb.failures = errors->unsigned32BitValue();
+    OSSafeReleaseNULL(value);
+    char key[40];
+    snprintf(key, sizeof(key), MtkBtIds::kResetOwnerKey, usb.port.location);
+    auto *ticket = port->copyProperty(key);
+    usb.firmwareRecovery = ticket != nullptr;
+    OSSafeReleaseNULL(ticket);
+    auto *child = port->copyChildEntry(gIOServicePlane);
+    usb.occupied |= child != nullptr;
+    OSSafeReleaseNULL(child);
+    if (!devices || !(btAttachment(port, target) == usb.port)) usb.ambiguous = true;
+    port->release();
     return usb;
 }
 } // namespace
@@ -798,20 +860,20 @@ void AirportItlwm::startBtRecovery()
         PE_parse_boot_argn("-mtknolatesubsysreset", &disabled, sizeof(disabled)))
         return;
 
-    OSObject *value = pciNub->copyProperty("mtk-bt-usb-location");
-    if (!value) return;
-    auto *data = OSDynamicCast(OSData, value);
-    uint32_t location = 0;
-    if (data && data->getLength() == sizeof(location))
-        memcpy(&location, data->getBytesNoCopy(), sizeof(location));
-    value->release();
-    if (!location || location == UINT32_MAX) {
-        setProperty("MtkBtRecovery", "invalid-location");
+    auto *controller = pciNub->copyProperty("mtk-bt-usb-controller");
+    if (!controller) {
+        if (pciNub->getProperty("mtk-bt-usb-port") || pciNub->getProperty("mtk-bt-usb-location"))
+            setProperty("MtkBtRecovery", "invalid-mapping");
         return;
     }
-
-    btUsbLocation = location;
-    setProperty("MtkBtUsbLocation", static_cast<uint64_t>(location), 32);
+    const bool valid = readBtTarget(pciNub, controller, btTarget);
+    controller->release();
+    if (!valid) {
+        setProperty("MtkBtRecovery", "invalid-mapping");
+        return;
+    }
+    setProperty("MtkBtUsbController", btTarget.controller);
+    setProperty("MtkBtUsbPort", static_cast<uint64_t>(btTarget.port), 32);
     btTimer = IOTimerEventSource::timerEventSource(this, &AirportItlwm::btRecoveryFired);
     if (!btTimer || !_fWorkloop || _fWorkloop->addEventSource(btTimer) != kIOReturnSuccess) {
         OSSafeReleaseNULL(btTimer);
@@ -831,7 +893,9 @@ void AirportItlwm::btRecoveryFired(OSObject *owner, IOTimerEventSource *sender)
     if (!self || sender != self->btTimer || self->isInactive() ||
         self->btRecovery.step == Recovery::Step::Idle) return;
     auto &recovery = self->btRecovery;
-    const auto usb = observeBtPort(self->btUsbLocation);
+    const auto usb = observeBtPort(self->btTarget);
+    if (!usb.ambiguous && usb.port.valid())
+        self->setProperty("MtkBtUsbLocation", static_cast<uint64_t>(usb.port.location), 32);
     const auto action = recovery.observe(usb);
     unsigned delay = 0;
     if (action == Recovery::Action::Recheck) {

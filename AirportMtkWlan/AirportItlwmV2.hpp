@@ -190,7 +190,7 @@ public:
     void startBtRecovery();
     static void btRecoveryFired(OSObject *owner, IOTimerEventSource *sender);
     IOTimerEventSource *btTimer = nullptr;
-    uint32_t btUsbLocation = 0;
+    MtkBtRecovery::Target btTarget;
     MtkBtRecovery::Recovery btRecovery;
     static IOReturn halDebugPollGated(OSObject *, void *, void *, void *, void *);
     uint32_t watchdogBusyCount = 0;
