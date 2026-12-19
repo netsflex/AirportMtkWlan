@@ -1,9 +1,6 @@
 //
 //  MtkBtIds.hpp
-//  AirportMtkBtPatcher
-//
-//  Shared non-BAM MediaTek USB VID:PID tables for MT7921 and MT7922 remapping
-//  to Apple's native BAM SRS_7922 identifier (0x13D3:0x3568).
+//  Shared USB identities for Bluetooth recovery and BAM remapping.
 //
 
 #pragma once
@@ -12,6 +9,10 @@
 #include <stdint.h>
 
 namespace MtkBtIds {
+
+// Shared across the firmware and PCI drivers so both can yield to an
+// outstanding device recovery without depending on each other's kext.
+static constexpr char kResetOwnerKey[] = "MtkBtFwResetOwner-%08x";
 
 struct MtkUsbId {
     uint16_t vid;
