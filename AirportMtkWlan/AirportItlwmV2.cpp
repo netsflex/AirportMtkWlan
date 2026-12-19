@@ -722,197 +722,130 @@ initCCLogs()
     return driverLogPipe && driverDataPathPipe && driverSnapshotsPipe && driverFaultReporter;
 }
 
-void AirportItlwm::btPortResetThread(void *arg, void *)
+namespace {
+uint32_t btNumber(IOService *service, const char *key)
 {
-    auto self = static_cast<AirportItlwm *>(arg);
-    if (!self)
-        return;
-    const bool done = self->btPortResetAction();
-    if (!done && self->btPortResetAttempts < 4 && self->fBtPortResetCall) {
-        /* BT is still absent: the port may still be settling, try again. */
-        thread_call_enter_delayed(self->fBtPortResetCall,
-            mach_absolute_time() + 15ULL * 1000 * 1000 * 1000);
-        return;
-    }
-    thread_call_t call = self->fBtPortResetCall;
-    self->fBtPortResetCall = nullptr;
-    if (call)
-        thread_call_free(call);
-    self->release();
+    OSObject *value = service->copyProperty(key);
+    auto *number = OSDynamicCast(OSNumber, value);
+    const uint32_t result = number ? number->unsigned32BitValue() : 0;
+    OSSafeReleaseNULL(value);
+    return result;
 }
 
-bool AirportItlwm::btPortResetAction()
+// Inspect published services only. Port and host-controller ownership stays
+// with IOUSBHostFamily, even when a device fails to enumerate.
+template <typename Visit>
+bool visitBtServices(const char *className, Visit visit)
 {
-    ++btPortResetAttempts;
-    setProperty("MtkBtPortResetAttempts",
-                static_cast<unsigned long long>(btPortResetAttempts), 32);
-    auto setStatus = [this](const char *s) { setProperty("MtkBtPortResetStatus", s); };
-
-    /* Skip when the BT USB device (MT7921/MT7922, remapped or not) is present. */
-    bool btPresent = false;
-    OSDictionary *devMatch = IOService::serviceMatching("IOUSBHostDevice");
-    if (devMatch) {
-        OSIterator *iter = IOService::getMatchingServices(devMatch);
-        if (iter) {
-            while (IOService *dev = OSDynamicCast(IOService, iter->getNextObject())) {
-                OSNumber *vid = OSDynamicCast(OSNumber, dev->getProperty("idVendor"));
-                if (vid && (vid->unsigned32BitValue() == 0x0e8d ||
-                            vid->unsigned32BitValue() == 0x13d3)) {
-                    btPresent = true;
-                    break;
-                }
-            }
-            iter->release();
-        }
-        devMatch->release();
+    auto *match = IOService::serviceMatching(className);
+    if (!match) return false;
+    auto *it = IOService::getMatchingServices(match);
+    match->release();
+    if (!it) return false;
+    while (auto *obj = it->getNextObject()) {
+        auto *service = OSDynamicCast(IOService, obj);
+        if (service && !service->isInactive()) visit(service);
     }
-    if (btPresent) {
-        /*
-         * Even when the BT USB device is present, HCI control transfers may
-         * be dead after handoff. Force one port reset on the first attempt so
-         * the firmware kext re-runs its handoff. -mtkbtnoforcereset disables.
-         */
-        if (!btForceReset || btPortResetAttempts > 1) {
-            setStatus("bt-present");
-            XYLog("btPortReset: BT USB device already present, skip\n");
-            return true;
-        }
-        XYLog("btPortReset: BT present, forcing reset (attempt %u)\n", btPortResetAttempts);
-    }
+    const bool valid = it->isValid();
+    it->release();
+    return valid;
+}
 
-    /*
-     * Power-cycle the BT core through the WiFi HAL CONN/HIF remap window.
-     *
-     * The early resetBtSubsystem() in start() runs right after attach(), while
-     * the WiFi MCU is still down and the CONN clock domain may not be ready:
-     * the BTSYS_RST writes then land on stale shadow registers and the BT USB
-     * PHY never drives D+. This delayed action runs ~15 s later once WiFi is
-     * fully up and passing traffic, so the same register sequence actually
-     * resets BTSYS and lets the BT USB function boot. Doing the BTSYS reset
-     * here (before the xHCI port reset below) is what makes a warm reboot
-     * recover instead of leaving the device absent.
-     *
-     * Disable with -mtknolatesubsysreset.
-     */
-    {
-        int disableLateReset = 0;
-        if (!PE_parse_boot_argn("-mtknolatesubsysreset", &disableLateReset,
-                                sizeof(disableLateReset))) {
-            int lateRv = -1;
-            uint32_t lateDevId = 0xffffffff, lateMisc = 0, lateRguWf = 0, lateConnV3 = 0;
-            if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
-                lateRv = hal->resetBtSubsystem(&lateDevId, &lateMisc, &lateRguWf, &lateConnV3);
-                setProperty("MtkBtSubsysResetLate",
-                            static_cast<unsigned long long>(lateRv), 32);
-                setProperty("MtkBtRegDevIdLate",
-                            static_cast<unsigned long long>(lateDevId), 32);
-                setProperty("MtkBtRegMiscLate",
-                            static_cast<unsigned long long>(lateMisc), 32);
-                setProperty("MtkBtRegRguWfLate",
-                            static_cast<unsigned long long>(lateRguWf), 32);
-                setProperty("MtkBtRegConnV3Late",
-                            static_cast<unsigned long long>(lateConnV3), 32);
-                /* Give the BT core time to boot its USB function. */
-                IOSleep(150);
-            }
-            setStatus(lateRv == 0 ? "late-reset-ok" : "late-reset-fail");
-            XYLog("btPortReset: late BTSYS reset rv=%d devId=0x%08x misc=0x%08x rguWf=0x%08x connV3=0x%08x\n",
-                  lateRv, lateDevId, lateMisc, lateRguWf, lateConnV3);
-        }
+MtkBtRecovery::Observation observeBtPort(uint32_t location)
+{
+    MtkBtRecovery::Observation usb;
+    const bool devices = visitBtServices("IOUSBHostDevice", [&](IOService *dev) {
+        const auto vid = btNumber(dev, "idVendor");
+        const auto pid = btNumber(dev, "idProduct");
+        // Match the firmware driver's generic Bluetooth class personality too.
+        const bool generic = vid == 0x0e8d && btNumber(dev, "bDeviceClass") == 0xe0 &&
+            btNumber(dev, "bDeviceSubClass") == 1 && btNumber(dev, "bDeviceProtocol") == 1;
+        usb.device(btNumber(dev, "locationID") == location,
+                   generic || MtkBtIds::isKnownMtkBtUsbId(vid, pid));
+    });
+    // Check the physical port last so a newly attached child or a pending
+    // firmware recovery vetoes the pulse even if it missed the device scan.
+    const bool ports = visitBtServices("AppleUSBHostPort", [&](IOService *port) {
+        if (btNumber(port, "locationID") != location) return;
+        char key[40];
+        snprintf(key, sizeof(key), MtkBtIds::kResetOwnerKey, location);
+        auto *ticket = port->copyProperty(key);
+        usb.firmwareRecovery |= ticket != nullptr;
+        OSSafeReleaseNULL(ticket);
+        OSObject *value = port->copyProperty("port-statistics");
+        auto *stats = OSDynamicCast(OSDictionary, value);
+        auto *errors = stats ? OSDynamicCast(OSNumber, stats->getObject("kPortStatAddressFailureCount")) : nullptr;
+        auto *child = port->copyChildEntry(gIOServicePlane);
+        usb.port(port->getRegistryEntryID(), errors ? errors->unsigned32BitValue() : 0, child != nullptr);
+        if (!errors) usb.missingStats = true;
+        if (port->isInactive()) usb.ambiguous = true;
+        OSSafeReleaseNULL(child);
+        OSSafeReleaseNULL(value);
+    });
+    if (!ports || !devices) usb.ambiguous = true;
+    return usb;
+}
+} // namespace
+
+void AirportItlwm::startBtRecovery()
+{
+    // A Wi-Fi-only installation may have an independent Bluetooth driver.
+    // Absence from the registry alone never authorizes a subsystem reset.
+    setProperty("MtkBtRecovery", "disabled");
+    int disabled = 0;
+    if (PE_parse_boot_argn("-mtkbtportresetoff", &disabled, sizeof(disabled)) ||
+        PE_parse_boot_argn("-mtknobtsubsysreset", &disabled, sizeof(disabled)) ||
+        PE_parse_boot_argn("-mtknolatesubsysreset", &disabled, sizeof(disabled)))
+        return;
+
+    OSObject *value = pciNub->copyProperty("mtk-bt-usb-location");
+    if (!value) return;
+    auto *data = OSDynamicCast(OSData, value);
+    uint32_t location = 0;
+    if (data && data->getLength() == sizeof(location))
+        memcpy(&location, data->getBytesNoCopy(), sizeof(location));
+    value->release();
+    if (!location || location == UINT32_MAX) {
+        setProperty("MtkBtRecovery", "invalid-location");
+        return;
     }
 
-    OSDictionary *xhcMatch = IOService::serviceMatching("AppleUSBXHCIPCI");
-    IOService *xhc = xhcMatch ? IOService::copyMatchingService(xhcMatch) : nullptr;
-    if (xhcMatch)
-        xhcMatch->release();
-    if (!xhc) {
-        setStatus("no-xhci");
-        XYLog("btPortReset: AppleUSBXHCIPCI not found\n");
-        return false;
+    btUsbLocation = location;
+    setProperty("MtkBtUsbLocation", static_cast<uint64_t>(location), 32);
+    btTimer = IOTimerEventSource::timerEventSource(this, &AirportItlwm::btRecoveryFired);
+    if (!btTimer || !_fWorkloop || _fWorkloop->addEventSource(btTimer) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(btTimer);
+        setProperty("MtkBtRecovery", "timer-unavailable");
+        return;
     }
-    OSNumber *loc = OSDynamicCast(OSNumber, xhc->getProperty("locationID"));
-    if (!loc || loc->unsigned32BitValue() != 0x14000000U) {
-        setStatus("bad-xhci-location");
-        XYLog("btPortReset: unexpected XHCI locationID=%u, skip\n",
-              loc ? loc->unsigned32BitValue() : 0U);
-        xhc->release();
-        return false;
+    btRecovery.start();
+    if (btTimer->setTimeoutMS(15000) != kIOReturnSuccess)
+        btRecovery.stop("timer-unavailable");
+    setProperty("MtkBtRecovery", btRecovery.status);
+}
+
+void AirportItlwm::btRecoveryFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    using Recovery = MtkBtRecovery::Recovery;
+    auto *self = OSDynamicCast(AirportItlwm, owner);
+    if (!self || sender != self->btTimer || self->isInactive() ||
+        self->btRecovery.step == Recovery::Step::Idle) return;
+    auto &recovery = self->btRecovery;
+    const auto usb = observeBtPort(self->btUsbLocation);
+    const auto action = recovery.observe(usb);
+    unsigned delay = 0;
+    if (action == Recovery::Action::Recheck) {
+        delay = 1000;
+    } else if (action == Recovery::Action::Pulse) {
+        auto *hal = OSDynamicCast(MtkMwx, self->fHalService);
+        const int result = hal ? hal->pulseBtSubsystem() : ENXIO;
+        self->setProperty("MtkBtSubsysReset", static_cast<uint64_t>(result), 32);
+        if (result) recovery.stop("reset-unavailable");
+        else delay = 3000;
     }
-    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, xhc->getProvider());
-    if (!pci) {
-        setStatus("no-pci-provider");
-        XYLog("btPortReset: XHCI provider is not IOPCIDevice\n");
-        xhc->release();
-        return false;
-    }
-    IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, 0);
-    if (!map) {
-        setStatus("map-bar0-failed");
-        XYLog("btPortReset: map BAR0 failed\n");
-        xhc->release();
-        return false;
-    }
-    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
-    /* USB2 port 10 (HS10, locationID 0x14a00000): PORTSC = 0x400 + 9*0x10. */
-    volatile uint32_t *portsc = base + (0x490 / sizeof(uint32_t));
-    uint32_t before = *portsc;
-    /*
-     * Power the port (PP) before requesting a reset (PR): xHCI ignores PR
-     * while PP=0, which is why the first attempt read back unchanged. Do not
-     * write 1 to PED (bit 1).
-     *
-     * NOTE: a PP 0->1 power cycle was tried here to re-init the BT USB PHY,
-     * but it wedged BTSYS (MTK_BT_MISC RST_DONE stayed 0, subsystem reset
-     * timed out) without making the device enumerate, so it was reverted.
-     */
-    *portsc = (before & ~0x00000002U) | 0x00000200U | 0x00000010U;
-    bool cleared = false;
-    for (int i = 0; i < 500; i++) {
-        if ((*portsc & 0x00000010U) == 0) {
-            cleared = true;
-            break;
-        }
-        IOSleep(1);
-    }
-    const uint32_t after = *portsc;
-    auto bit = [](uint32_t v, unsigned n) { return (v >> n) & 1U; };
-    char bits[256];
-    snprintf(bits, sizeof(bits),
-             "before: CCS=%u PED=%u OCA=%u PR=%u PLS=%u PP=%u CSC=%u PEC=%u "
-             "WRC=%u OCC=%u PRC=%u PLC=%u CEC=%u CAS=%u WCE=%u WDE=%u WOE=%u DR=%u",
-             bit(before, 0), bit(before, 1), bit(before, 2), bit(before, 3),
-             (before >> 5) & 0xfU, bit(before, 9), bit(before, 16), bit(before, 17),
-             bit(before, 18), bit(before, 19), bit(before, 20), bit(before, 21),
-             bit(before, 22), bit(before, 23), bit(before, 24), bit(before, 25),
-             bit(before, 26), bit(before, 30));
-    setProperty("MtkBtPortResetBitsBefore", bits);
-    XYLog("btPortReset: %s\n", bits);
-    snprintf(bits, sizeof(bits),
-             "after:  CCS=%u PED=%u OCA=%u PR=%u PLS=%u PP=%u CSC=%u PEC=%u "
-             "WRC=%u OCC=%u PRC=%u PLC=%u CEC=%u CAS=%u WCE=%u WDE=%u WOE=%u DR=%u",
-             bit(after, 0), bit(after, 1), bit(after, 2), bit(after, 3),
-             (after >> 5) & 0xfU, bit(after, 9), bit(after, 16), bit(after, 17),
-             bit(after, 18), bit(after, 19), bit(after, 20), bit(after, 21),
-             bit(after, 22), bit(after, 23), bit(after, 24), bit(after, 25),
-             bit(after, 26), bit(after, 30));
-    setProperty("MtkBtPortResetBitsAfter", bits);
-    XYLog("btPortReset: %s\n", bits);
-    const bool powered = (after & 0x00000200U) != 0;
-    setProperty("MtkBtPortResetPortSCBefore",
-                static_cast<unsigned long long>(before), 32);
-    setProperty("MtkBtPortResetPortSCAfter",
-                static_cast<unsigned long long>(after), 32);
-    setProperty("MtkBtPortResetPowered",
-                static_cast<unsigned long long>(powered), 32);
-    if (!powered)
-        setStatus("port-power-off");
-    else
-        setStatus(cleared ? "reset-done" : "reset-timeout");
-    XYLog("btPortReset: port 0x14a00000 PORTSC before=0x%08x after=0x%08x powered=%d cleared=%d\n",
-          before, after, powered ? 1 : 0, cleared ? 1 : 0);
-    map->release();
-    xhc->release();
-    return powered && cleared;
+    if (delay && sender->setTimeoutMS(delay) != kIOReturnSuccess)
+        recovery.stop("timer-unavailable");
+    self->setProperty("MtkBtRecovery", recovery.status);
 }
 
 bool AirportItlwm::start(IOService *provider)
@@ -988,37 +921,6 @@ bool AirportItlwm::start(IOService *provider)
         super::stop(provider);
         releaseAll();
         return false;
-    }
-
-    /*
-     * Linux btmtk-style BT subsystem reset. After a warm reboot the MT7921
-     * BT core can be left in reset, so its USB function never enumerates and
-     * AirportMtkBtFw has nothing to bind to. Toggle BTSYS_RST through the
-     * CONN/HIF remap window (the same registers btmtk.c writes over USB
-     * UHW), then let the delayed port reset re-enumerate the device.
-     * Disable with -mtknobtsubsysreset.
-     */
-    {
-        int disableBtSubsysReset = 0;
-        if (!PE_parse_boot_argn("-mtknobtsubsysreset", &disableBtSubsysReset,
-                                sizeof(disableBtSubsysReset))) {
-            int btResetRv = -1;
-            uint32_t btDevId = 0xffffffff, btMisc = 0, rguWf = 0, connV3 = 0;
-            if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
-                btResetRv = hal->resetBtSubsystem(&btDevId, &btMisc, &rguWf, &connV3);
-            setProperty("MtkBtSubsysReset",
-                        static_cast<unsigned long long>(btResetRv), 32);
-            setProperty("MtkBtRegDevIdEarly",
-                        static_cast<unsigned long long>(btDevId), 32);
-            setProperty("MtkBtRegMiscEarly",
-                        static_cast<unsigned long long>(btMisc), 32);
-            setProperty("MtkBtRegRguWfEarly",
-                        static_cast<unsigned long long>(rguWf), 32);
-            setProperty("MtkBtRegConnV3Early",
-                        static_cast<unsigned long long>(connV3), 32);
-            XYLog("btSubsysReset: rv=%d devId=0x%08x misc=0x%08x rguWf=0x%08x connV3=0x%08x\n",
-                  btResetRv, btDevId, btMisc, rguWf, connV3);
-        }
     }
 
 #ifdef AIRPORT_WCL
@@ -1190,25 +1092,7 @@ bool AirportItlwm::start(IOService *provider)
         roleTimer->setTimeoutMS(1000);
     else
         OSSafeReleaseNULL(roleTimer);
-    {
-        int disableBtPortReset = 0;
-        int forceBtPortReset = 0;
-        btForceReset = PE_parse_boot_argn("-mtkbtforceportreset", &forceBtPortReset,
-                                         sizeof(forceBtPortReset)) && forceBtPortReset;
-        setProperty("MtkBtPortResetForce", static_cast<unsigned long long>(btForceReset ? 1 : 0), 32);
-        if (!PE_parse_boot_argn("-mtkbtportresetoff", &disableBtPortReset,
-                                sizeof(disableBtPortReset))) {
-            fBtPortResetCall = thread_call_allocate(btPortResetThread, this);
-            if (fBtPortResetCall) {
-                retain();
-                thread_call_enter_delayed(fBtPortResetCall,
-                    mach_absolute_time() + 15ULL * 1000 * 1000 * 1000);
-                XYLog("btPortReset: scheduled in 15s\n");
-            } else {
-                XYLog("btPortReset: thread_call_allocate failed\n");
-            }
-        }
-    }
+    startBtRecovery();
     return true;
 }
 
@@ -1216,6 +1100,12 @@ void AirportItlwm::stop(IOService *provider)
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
     struct _ifnet *ifp = fHalService ? &fHalService->get80211Controller()->ic_ac.ac_if : NULL;
+    if (btTimer) {
+        btTimer->cancelTimeout();
+        if (auto *loop = btTimer->getWorkLoop())
+            loop->removeEventSource(btTimer);
+        OSSafeReleaseNULL(btTimer);
+    }
     if (roleTimer) {
         roleTimer->cancelTimeout();
         if (_fWorkloop)
@@ -2459,6 +2349,13 @@ void AirportItlwm::setPowerStateOff()
 {
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOff;
+    // A wake resumes a different USB enumeration cycle. Never carry a
+    // pending boot-time recovery across the power transition.
+    if (btTimer && btRecovery.step != MtkBtRecovery::Recovery::Step::Idle) {
+        btRecovery.stop("sleep");
+        btTimer->cancelTimeout();
+        setProperty("MtkBtRecovery", btRecovery.status);
+    }
     disableAdapter(bsdInterface);
     if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
         IOReturn status = hal->systemPower(true);

@@ -29,6 +29,7 @@
 #include <kern/thread_call.h>
 
 #include "MtkMwx.hpp"
+#include <HAL/MtkBtRecovery.hpp>
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkAwdlPeerIdentity.hpp>
@@ -186,17 +187,11 @@ public:
     IOTimerEventSource *roleTimer;
     uint32_t roleChecks;
     void watchdogAction(IOTimerEventSource *timer);
-    /*
-     * MT7921 combo workaround: on a warm reboot the BT USB function can fail
-     * SET_ADDRESS and xHCI gives up, leaving Bluetooth absent until a full
-     * power cycle. Reset the BT port once after Wi-Fi init so USB re-enumerates
-     * it. Disable with -mtkbtportresetoff.
-     */
-    static void btPortResetThread(void *arg, void *);
-    bool btPortResetAction();
-    thread_call_t fBtPortResetCall = nullptr;
-    uint32_t btPortResetAttempts = 0;
-    bool btForceReset = false;
+    void startBtRecovery();
+    static void btRecoveryFired(OSObject *owner, IOTimerEventSource *sender);
+    IOTimerEventSource *btTimer = nullptr;
+    uint32_t btUsbLocation = 0;
+    MtkBtRecovery::Recovery btRecovery;
     static IOReturn halDebugPollGated(OSObject *, void *, void *, void *, void *);
     uint32_t watchdogBusyCount = 0;
     
