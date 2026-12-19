@@ -1,8 +1,8 @@
 from pathlib import Path
 import subprocess
+import tempfile
 
 root = Path(__file__).resolve().parents[2]
-out = Path(__file__).resolve().parent
 src = (root / "SimpleMtkWlan/hal_mwx/MtkMwx.cpp").read_text()
 
 
@@ -23,6 +23,7 @@ def extract_fn(sig: str) -> str:
 load_fw_fn = extract_fn("int\nmwx_load_firmware(struct mwx_softc *sc)")
 sem_ctrl_fn = extract_fn("int\nmwx_mcu_patch_sem_ctrl(struct mwx_softc *sc, int semget)")
 restart_fn = extract_fn("static int\nmwx_bootstrap_restart_download(")
+poll_fn = extract_fn("static int\nmwx_bootstrap_poll_reg(")
 
 assert "resetOnTimeout = false" in src or ", false);" in sem_ctrl_fn, \
     "mwx_mcu_patch_sem_ctrl must pass resetOnTimeout=false to avoid async mwx_reset mid-attach"
@@ -137,7 +138,7 @@ struct mwx_softc {
     int sc_detaching = 0;
     bool sc_is_mt7920 = false;
     bool sc_bootstrapping = false, sc_boot_restart_download = false, sc_dma_resetting = false;
-    unsigned sc_boot_attempts = 0;
+    unsigned sc_boot_attempts = 0, sc_boot_rom_waits = 0, sc_boot_rom_timeouts = 0;
     struct { unsigned mq_regbase = 0xd4410, mq_prod = 1; } sc_txmcuq;
 };
 
@@ -145,10 +146,11 @@ struct State {
     std::vector<int> sem_wait_rvs;
     std::vector<uint32_t> sem_vals;
     size_t sem_idx = 0;
-    uint32_t lpctl = 0;
-    int restarts = 0, polls = 0, restart_error = 0, poll_error = 0;
-    int tx_error = 0, tx_polls = 0;
-    bool lose_own = false;
+    uint32_t lpctl = 0, misc = 0, lpctl_after = 0;
+    unsigned elapsed_ms = 0, transition_ms = 0;
+    int restarts = 0, restart_error = 0;
+    unsigned misc_reads = 0, lpctl_reads = 0;
+    bool tx_stalled = false;
     int sem_get_calls = 0;
     int sem_rel_calls = 0;
     int patch_dl_calls = 0;
@@ -163,20 +165,20 @@ struct State {
     std::string last_wm;
 } g;
 
-static uint32_t mwx_read(struct mwx_softc *, uint32_t reg) {
-    return reg == MT_CONN_ON_LPCTL ? g.lpctl : 0;
-}
-static int mwx_bootstrap_poll_reg(mwx_softc *, uint32_t reg, uint32_t mask,
-                                  uint32_t expected, unsigned timeout) {
-    if (reg == 0xd441c) {
-        assert(mask == UINT32_MAX && expected == 1 && timeout == 1000);
-        ++g.tx_polls;
-        return g.tx_error;
+static uint64_t mwx_now_us() { return g.elapsed_ms * 1000ULL; }
+static void IOSleep(unsigned ms) { g.elapsed_ms += ms; }
+static uint32_t mwx_read(struct mwx_softc *sc, uint32_t reg) {
+    if (reg == MT_CONN_ON_LPCTL) {
+        ++g.lpctl_reads;
+        return g.lpctl;
     }
-    assert(g.tx_polls > g.polls && reg == MT_CONN_ON_MISC && mask == 7 && expected == 1 && timeout == 1000);
-    if (g.lose_own) g.lpctl = 4;
-    ++g.polls;
-    return g.poll_error;
+    if (reg == sc->sc_txmcuq.mq_regbase + MT_DMA_DMA_IDX)
+        return g.tx_stalled ? 0 : sc->sc_txmcuq.mq_prod;
+    assert(reg == MT_CONN_ON_MISC);
+    ++g.misc_reads;
+    if (g.elapsed_ms < g.transition_ms) return 0;
+    if (g.lpctl_after) g.lpctl = g.lpctl_after;
+    return g.misc;
 }
 static uint32_t mwx_get_data_mode(struct mwx_softc *, uint32_t) { return 0; }
 static uint32_t mwx_mcu_gen_dl_mode(uint8_t) { return 0; }
@@ -259,7 +261,7 @@ static int mwx_poll(struct mwx_softc *, uint32_t, uint32_t, uint32_t, int) { ret
 
 int mwx_mcu_patch_sem_ctrl(struct mwx_softc *sc, int semget);
 
-""" + load_fw_fn + "\n\n" + sem_ctrl_fn + "\n\n" + restart_fn + r"""
+""" + poll_fn + "\n\n" + load_fw_fn + "\n\n" + sem_ctrl_fn + "\n\n" + restart_fn + r"""
 
 int main() {
     mwx_softc sc;
@@ -331,6 +333,93 @@ int main() {
     assert(g.last_wm == MT7920_FIRMWARE_WM);
     assert(g.alloc_count == g.free_count);
 
+    // Nonzero MISC, runtime reloads and earlier chips keep their original path.
+    auto prepare = [&] {
+        sc = mwx_softc{};
+        sc.sc_hwtype = MWX_HW_MT7922;
+        sc.sc_bootstrapping = true;
+        sc.sc_boot_attempts = 1;
+        g = State{};
+        g.sem_wait_rvs = {0, 0};
+        g.sem_vals = {2, 3};
+    };
+    for (uint32_t misc : {1u, 2u, 4u, 0x100u, 0x103u}) {
+        prepare();
+        g.misc = misc;
+        assert(!mwx_load_firmware(&sc));
+        assert(g.sem_get_calls == (misc == 0x103 ? 0 : 1));
+        assert(!g.lpctl_reads && !g.elapsed_ms && !sc.sc_boot_rom_waits);
+    }
+    for (bool runtime : {false, true}) {
+        prepare();
+        sc.sc_hwtype = runtime ? MWX_HW_MT7922 : MWX_HW_MT7921;
+        sc.sc_bootstrapping = !runtime;
+        assert(!mwx_load_firmware(&sc) && g.sem_get_calls == 1);
+        assert(!g.lpctl_reads && !g.elapsed_ms && !sc.sc_boot_rom_waits);
+    }
+
+    // A delayed ROM can become ready on the last poll with unrelated bits set.
+    prepare();
+    g.transition_ms = 500;
+    g.misc = 0x101;
+    assert(!mwx_load_firmware(&sc) && g.sem_get_calls == 1 && g.fw_start_calls == 1);
+    assert(g.elapsed_ms == 500 && g.lpctl_reads >= 2);
+    assert(sc.sc_boot_rom_waits == 1 && !sc.sc_boot_rom_timeouts);
+
+    // N9 may complete initialization without exposing the intermediate ROM state.
+    for (uint32_t misc : {3u, 0x103u}) {
+        prepare();
+        g.transition_ms = misc == 3 ? 2 : 500;
+        g.misc = misc;
+        assert(!mwx_load_firmware(&sc) && g.elapsed_ms == g.transition_ms);
+        assert(sc.sc_boot_rom_waits == 1 && !sc.sc_boot_rom_timeouts);
+        assert(!g.alloc_count && !g.sem_get_calls && !g.fw_start_calls);
+    }
+
+    // A pre-command failure must not trigger the lost-reply recovery path.
+    auto blocked = [&](int expected) {
+        assert(mwx_load_firmware(&sc) == expected);
+        assert(!g.alloc_count && !g.sem_get_calls && !g.sem_rel_calls);
+        assert(!sc.sc_boot_restart_download && !g.restarts);
+    };
+    prepare();
+    g.transition_ms = 1;
+    g.misc = 5; // PWR_ON bit alone is insufficient.
+    blocked(ETIMEDOUT);
+    assert(g.elapsed_ms == 500 && sc.sc_boot_rom_waits == 1 && sc.sc_boot_rom_timeouts == 1);
+    ++sc.sc_boot_attempts;
+    g.transition_ms = 503;
+    g.misc = 1;
+    assert(!mwx_load_firmware(&sc) && g.sem_get_calls == 1);
+    assert(sc.sc_boot_rom_waits == 2 && sc.sc_boot_rom_timeouts == 1 && !g.restarts);
+    for (unsigned ms : {0u, 3u}) {
+        prepare();
+        g.transition_ms = ms;
+        g.misc = UINT32_MAX;
+        blocked(ENXIO);
+        assert(g.elapsed_ms == ms && sc.sc_boot_rom_waits == (ms != 0) && !sc.sc_boot_rom_timeouts);
+    }
+    for (uint32_t lpctl : {4u, UINT32_MAX}) {
+        prepare();
+        g.lpctl = lpctl;
+        blocked(ENXIO);
+        assert(!g.elapsed_ms && !sc.sc_boot_rom_timeouts);
+
+        prepare();
+        g.transition_ms = 4;
+        g.misc = lpctl == 4 ? 1 : 0x103;
+        g.lpctl_after = lpctl;
+        blocked(ENXIO);
+        assert(g.elapsed_ms == 4 && g.lpctl_reads >= 2 && !sc.sc_boot_rom_timeouts);
+    }
+    for (bool detach : {false, true}) {
+        prepare();
+        sc.sc_detaching = detach;
+        sc.sc_dma_resetting = !detach;
+        blocked(ENXIO);
+        assert(!g.lpctl_reads && !g.elapsed_ms);
+    }
+
     // A missing acquire reply is distinct from a busy semaphore or a lost release.
     for (int path = 0; path < 5; ++path) {
         g = State{};
@@ -352,29 +441,31 @@ int main() {
         assert(mwx_bootstrap_restart_download(&sc) == ENXIO && !g.restarts);
         g.lpctl = 0;
         g.restart_error = EIO;
-        assert(mwx_bootstrap_restart_download(&sc) == EIO && !g.polls);
+        assert(mwx_bootstrap_restart_download(&sc) == EIO && !g.misc_reads);
         g.restart_error = 0;
-        g.tx_error = ETIMEDOUT;
-        assert(mwx_bootstrap_restart_download(&sc) == ETIMEDOUT && !g.polls);
-        g.tx_error = 0;
-        g.poll_error = ETIMEDOUT;
+        g.tx_stalled = true;
+        assert(mwx_bootstrap_restart_download(&sc) == ETIMEDOUT && !g.misc_reads);
+        assert(g.elapsed_ms == 1000);
+        g.tx_stalled = false;
         assert(mwx_bootstrap_restart_download(&sc) == ETIMEDOUT && sc.sc_boot_restart_download);
-        g.poll_error = 0;
-        g.lose_own = true;
+        assert(g.elapsed_ms == 2000);
+        g.misc = MT_TOP_MISC2_FW_PWR_ON;
+        g.lpctl_after = PCIE_LPCR_HOST_OWN_SYNC;
         assert(mwx_bootstrap_restart_download(&sc) == ENXIO && sc.sc_boot_restart_download);
-        g.lose_own = false;
+        g.lpctl_after = 0;
         g.lpctl = 0;
         assert(!mwx_bootstrap_restart_download(&sc) && !sc.sc_boot_restart_download);
-        assert(!mwx_bootstrap_restart_download(&sc) && g.restarts == 5 && g.tx_polls == 4 && g.polls == 3);
+        assert(!mwx_bootstrap_restart_download(&sc) && g.restarts == 5 && g.elapsed_ms == 2000);
         assert(g.sem_get_calls == 1 && !g.sem_rel_calls && !g.patch_dl_calls);
     }
-    std::puts("OK: firmware semaphore retry, ROM restart and PATCH_IS_DL tests passed");
+    std::puts("OK: ROM readiness, firmware semaphore retry, ROM restart and PATCH_IS_DL tests passed");
     return 0;
 }
 """
 
-cpp = out / "test-firmware-semaphore.cpp"
-exe = out / "test-firmware-semaphore"
-cpp.write_text(harness)
-subprocess.run(["clang++", "-std=gnu++14", "-Wall", "-Wextra", "-Wno-sign-compare", "-o", str(exe), str(cpp)], check=True)
-subprocess.run([str(exe)], check=True)
+with tempfile.TemporaryDirectory() as work:
+    exe = Path(work) / "firmware-semaphore"
+    subprocess.run(["clang++", "-std=gnu++14", "-Wall", "-Wextra", "-Wno-sign-compare",
+                    "-fsanitize=address,undefined", "-x", "c++", "-", "-o", str(exe)],
+                   input=harness, text=True, check=True)
+    subprocess.run([exe], check=True)

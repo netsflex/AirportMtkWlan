@@ -31,9 +31,13 @@ enum { MWX_HW_MT7921, MWX_HW_MT7922 };
 struct IOPCIDevice {} pci;
 struct mwx_softc {
     bool sc_bootstrapping = true;
+    bool sc_ih = false, sc_dma_started = false, sc_detaching = false, sc_suspended = false;
+    const char *sc_boot_rgu_stage = nullptr;
+    int sc_boot_rgu_error = 0, rguResult = EIO;
     int sc_hwtype = MWX_HW_MT7922;
     IOPCIDevice *sc_tag = &pci;
     uint32_t lpctl = 0, misc = 0;
+    uint32_t sc_boot_entry_lpctl = UINT32_MAX, sc_boot_entry_misc = UINT32_MAX;
     unsigned failures = 0, requests = 0, goneAt = 0;
     int flrError = 0, resetError = 0, handoffError = 0;
     std::string events;
@@ -65,6 +69,12 @@ int mwx_mcu_drv_pmctrl(mwx_softc *s) {
 int mwx_wfsys_reset(mwx_softc *s) {
     s->events += "WFSYS ";
     return s->resetError;
+}
+int mwx_bootstrap_rgu_reset(mwx_softc *s) {
+    s->events += "RGU ";
+    s->sc_boot_rgu_stage = s->rguResult ? "idle" : "ok";
+    if (!s->rguResult) s->lpctl = 0;
+    return s->rguResult;
 }
 int mwx_pci_flr(mwx_softc *s, IOPCIDevice *dev) {
     assert(dev == &pci);
@@ -114,6 +124,7 @@ int main() {
         fw.misc = state;
         fw.lpctl = PCIE_LPCR_HOST_OWN_SYNC;
         check(fw, "CLR ");
+        assert(fw.sc_boot_entry_lpctl == PCIE_LPCR_HOST_OWN_SYNC && fw.sc_boot_entry_misc == state);
     }
     mwx_softc missing, inaccessible;
     missing.lpctl = UINT32_MAX;
@@ -148,20 +159,45 @@ int main() {
     };
     recovery(0, "CLR ");
     recovery(1, "CLR WFSYS CLR ");
-    recovery(2, "CLR WFSYS CLR FLR CLR ");
-    recovery(3, "CLR WFSYS CLR FLR CLR WFSYS CLR ");
-    recovery(4, "CLR WFSYS CLR FLR CLR WFSYS CLR D3 WFSYS CLR ");
-    recovery(5, "CLR WFSYS CLR FLR CLR WFSYS CLR D3 WFSYS CLR ", EIO);
+    recovery(2, "CLR WFSYS CLR RGU FLR CLR ");
+    recovery(3, "CLR WFSYS CLR RGU FLR CLR WFSYS CLR ");
+    recovery(4, "CLR WFSYS CLR RGU FLR CLR WFSYS CLR D3 WFSYS CLR ");
+    recovery(5, "CLR WFSYS CLR RGU FLR CLR WFSYS CLR D3 WFSYS CLR ", EIO);
+    for (int result : {0, ENXIO}) {
+        mwx_softc s;
+        s.lpctl = PCIE_LPCR_HOST_OWN_SYNC;
+        s.failures = 2;
+        s.rguResult = result;
+        check(s, "CLR WFSYS CLR RGU ", result);
+        assert(s.sc_boot_rgu_error == result);
+    }
+    for (int skip = 0; skip < 8; ++skip) {
+        mwx_softc s;
+        s.lpctl = PCIE_LPCR_HOST_OWN_SYNC;
+        s.failures = 2;
+        const char *ctx = "attach";
+        switch (skip) {
+        case 0: s.sc_hwtype = MWX_HW_MT7921; break;
+        case 1: s.sc_bootstrapping = false; break;
+        case 2: s.sc_ih = true; break;
+        case 3: s.sc_dma_started = true; break;
+        case 4: s.sc_detaching = true; break;
+        case 5: s.sc_suspended = true; break;
+        case 6: s.sc_boot_rgu_stage = "own"; break;
+        case 7: ctx = "resume"; break;
+        }
+        check(s, "CLR WFSYS CLR FLR CLR ", 0, ctx);
+    }
     mwx_softc noFlr;
     noFlr.lpctl = PCIE_LPCR_HOST_OWN_SYNC;
     noFlr.flrError = ENODEV;
     noFlr.failures = 2;
-    check(noFlr, "CLR WFSYS CLR FLR D3 WFSYS CLR ");
+    check(noFlr, "CLR WFSYS CLR RGU FLR D3 WFSYS CLR ");
     mwx_softc isolation;
     isolation.lpctl = PCIE_LPCR_HOST_OWN_SYNC;
     isolation.flrError = ENXIO;
     isolation.failures = 2;
-    check(isolation, "CLR WFSYS CLR FLR ", ENXIO);
+    check(isolation, "CLR WFSYS CLR RGU FLR ", ENXIO);
 
     mwx_softc resetGone;
     resetGone.lpctl = PCIE_LPCR_HOST_OWN_SYNC;

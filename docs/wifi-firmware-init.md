@@ -17,6 +17,36 @@ resident firmware case in [#17](https://github.com/Arxusion/AirportMtkWlan/issue
 An existing firmware owner always requires a successful driver request.
 The driver checks ownership again after the Wi-Fi reset, before DMA setup.
 
+### MT7922 ownership recovery
+
+If both the initial driver request and the retry after WFSYS reset fail,
+attach can try one Wi-Fi whole-path reset before PCIe FLR. It runs only
+before interrupt registration and DMA startup. The path verifies that
+PCI bus mastering is off and the connectivity block reports the expected
+MT7922 version. It requests TX halt and checks the DMA engine and both HIF
+busy indicators. A busy interface prevents the pulse.
+
+The [MT7922 callbacks](https://github.com/MotorolaMobilityLLC/vendor-mediatek-kernel_modules-connectivity-wlan-core-gen4-mt79xx/blob/7f93dfc5b08fda5d9cd600451d0401b6fe3030da/chips/mt7922/mt7922.c#L508-L516)
+and [PCIe reset sequence](https://github.com/MotorolaMobilityLLC/vendor-mediatek-kernel_modules-connectivity-wlan-core-gen4-mt79xx/blob/7f93dfc5b08fda5d9cd600451d0401b6fe3030da/chips/mt7961/hal_wfsys_reset_mt7961.c#L81-L165)
+use the Wi-Fi reset at `0x70002600`. Attach saves and verifies the L1
+mapping, pulses bit 0, verifies release and restores the original selector.
+The Bluetooth reset register, USB controller and parent bridge are outside
+this procedure. An inaccessible device or unverified release or restoration
+ends attach. Recoverable errors leave the endpoint PCIe fallbacks available.
+
+After a pulse, attach verifies the connectivity block version and
+`INIT_DONE` before an explicit firmware-to-host handoff. Only a confirmed
+host owner can proceed to DMA setup. The normal startup, runtime reset,
+sleep and shutdown paths do not use this pulse.
+
+### ROM readiness and retries
+
+When an MT7922 firmware attempt reads an initial MISC value of zero,
+attach waits up to 500 ms for the ROM download state while checking
+ownership. If N9 becomes ready directly, the driver skips the download.
+A readiness timeout returns before any patch command is issued, so it
+cannot count as a lost semaphore reply.
+
 The first firmware attempt uses those fresh rings. An attach-time timeout,
 I/O error or transient busy result can trigger at most two further attempts.
 Each transition resets WFSYS and WFDMA once and rebuilds the queues. A failed
@@ -79,6 +109,15 @@ entry and one set only after handoff are different failure modes.
 | `polledReplies` | Pending requests completed by the normal MCU decoder while the bootstrap poll held the interrupt workloop gate. |
 | `timeouts` | MCU commands whose response wait expired during this attach. |
 | `lastTimeout` | Last timed-out command. The ROM patch semaphore command is `0x10`. |
+| `entryLPCTL`, `entryMISC` | First ownership sample, retained even when the log rotates. An unavailable value is `0xffffffff`. |
+| `rgu` | `unused` for no whole-path recovery, `ok` for a successful recovery, otherwise the stage that stopped it. |
+| `rguError` | Error returned by that recovery, retained even if FLR or a later step succeeds. |
+| `romWaits`, `romTimeouts` | Number of zero-state waits and expired waits before patch commands. |
+
+The recovery stages are `isolate`, `version`, `halt`, `idle`, `map`,
+`assert`, `release`, `restore`, `infra`, `init`, `own` and `unhalt`.
+Check `attached` separately. Restoring ownership alone does not establish
+firmware readiness, network association or Bluetooth availability.
 
 For a request still pending after the first sleep, the driver checks the
 interrupt status and the two MCU receive rings under the same gate as the

@@ -30,6 +30,7 @@ bindings = "\n".join(function(service, signature) for signature in (
 source = r"""
 #include <cassert>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -46,6 +47,10 @@ struct mwx_softc : device {
     bool sc_fw_loaded = false;
     unsigned sc_boot_attempts = 0, sc_boot_replies = 0;
     unsigned sc_mcu_timeouts = 0, sc_boot_last_timeout = 0;
+    unsigned sc_boot_rom_waits = 0, sc_boot_rom_timeouts = 0;
+    unsigned sc_boot_entry_lpctl = 0, sc_boot_entry_misc = 0;
+    const char *sc_boot_rgu_stage = nullptr;
+    int sc_boot_rgu_error = 0;
     unsigned char ic_myaddr[6] = {};
 };
 int preinitResult;
@@ -53,6 +58,9 @@ bool loaded;
 unsigned char firstByte;
 int mwx_preinit(mwx_softc *sc) {
     assert(sc->sc_bootstrapping);
+    assert(sc->sc_boot_entry_lpctl == UINT32_MAX && sc->sc_boot_entry_misc == UINT32_MAX);
+    sc->sc_boot_entry_lpctl = 4;
+    sc->sc_boot_entry_misc = 0;
     sc->sc_boot_attempts = preinitResult == ETIMEDOUT ? 3 : 1;
     sc->sc_mcu_timeouts = preinitResult == ETIMEDOUT ? 3 : 0;
     sc->sc_boot_last_timeout = preinitResult == ETIMEDOUT ? 0x10 : 0;
@@ -103,6 +111,8 @@ struct Pci {
     void setProperty(const char *key, const char *status) {
         assert(queueOwned && !strcmp(key, "MtkWiFiBootstrap"));
         attached = strstr(status, "attached=1") != nullptr;
+        assert(strstr(status, "entryLPCTL=0x4 entryMISC=0x0"));
+        assert(strstr(status, "rgu=unused rguError=0 romWaits=0 romTimeouts=0"));
         if (preinitResult == ETIMEDOUT)
             assert(strstr(status, "attached=0 attempts=3 polledReplies=0 timeouts=3 lastTimeout=0x10"));
         if (attached)

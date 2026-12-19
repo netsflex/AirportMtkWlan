@@ -706,6 +706,12 @@ struct mwx_softc {
 	uint32_t		sc_boot_attempts;
 	uint32_t		sc_boot_replies;
 	uint32_t		sc_boot_last_timeout;
+	uint32_t		sc_boot_entry_lpctl;
+	uint32_t		sc_boot_entry_misc;
+	uint32_t		sc_boot_rom_waits;
+	uint32_t		sc_boot_rom_timeouts;
+	const char		*sc_boot_rgu_stage;
+	int			sc_boot_rgu_error;
 	uint32_t		sc_dma_reset_gen; /* Incremented on each MCU TX ring reset */
 	uint32_t		sc_fwdl_reset_gen; /* DMA reset_gen bound to active FW region init */
 	volatile int8_t		sc_sys_suspended; /* runtime/S3 HIF suspended state */
@@ -7419,6 +7425,173 @@ mwx_pci_d3_cycle(struct mwx_softc *sc, IOPCIDevice *dev)
 	return 0;
 }
 
+/* A previous owner may have left either side of the DMA bridge busy.
+ * Sample all three indicators in the same pass before asserting reset. */
+static int
+mwx_bootstrap_wait_hif_idle(struct mwx_softc *sc)
+{
+	const uint64_t deadline = mwx_now_us() + 100000;
+	const uint32_t busy = MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY;
+	for (;;) {
+		const uint32_t cfg = mwx_read(sc, MT_WFDMA0_GLO_CFG);
+		const uint32_t inner = mwx_read(sc, MT7922_WFDMA_INT_HIF_MISC);
+		const uint32_t outer = mwx_read(sc, MT7922_WFDMA_EXT_HIF_MISC);
+		if (cfg == UINT32_MAX || inner == UINT32_MAX || outer == UINT32_MAX)
+			return ENXIO;
+		if (!(cfg & busy) && !((inner | outer) & MT7922_WFDMA_HIF_BUSY))
+			return 0;
+		if (mwx_now_us() >= deadline) {
+			MWX_DEV_LOG(sc, "bootstrap RGU busy cfg=0x%08x inner=0x%08x outer=0x%08x\n",
+			    cfg, inner, outer);
+			return EBUSY;
+		}
+		IOSleep(1);
+	}
+}
+
+/* Never deassert a reset owned by another function. If our own assertion
+ * was not observed, still issue the release while the mapping is valid. */
+static int
+mwx_bootstrap_rgu_toggle(struct mwx_softc *sc, uint32_t selected)
+{
+	const uint32_t window = MT7921_HIF_REMAP_BASE_L1 +
+	    MWX_HIF_REG_OFFSET(MT_CBTOP_RGU_WF_SUBSYS_RST);
+	sc->sc_boot_rgu_stage = "assert";
+	const uint32_t before = mwx_read(sc, window);
+	if (before == UINT32_MAX)
+		return ENXIO;
+	if (before & MT_WF_WHOLE_PATH_RST)
+		return EBUSY;
+
+	mwx_write(sc, window, before | MT_WF_WHOLE_PATH_RST);
+	const uint32_t posted = mwx_read(sc, window);
+	IOSleep(1);
+	sc->sc_boot_rgu_stage = "release";
+	const uint32_t current = mwx_read(sc, MT7921_HIF_REMAP_L1);
+	if (current != selected) {
+		/* Reset may have restored the default mapping while asserted. */
+		if (current == UINT32_MAX)
+			return ENXIO;
+		mwx_write(sc, MT7921_HIF_REMAP_L1, selected);
+		if (mwx_read(sc, MT7921_HIF_REMAP_L1) != selected)
+			return ENXIO;
+		delay(2);
+	}
+	const uint32_t asserted = mwx_read(sc, window);
+	mwx_write(sc, window, before);
+	if (mwx_bootstrap_poll_reg(sc, window, MT_WF_WHOLE_PATH_RST, 0, 5) != 0 ||
+	    posted == UINT32_MAX || asserted == UINT32_MAX)
+		return ENXIO;
+	if (!((posted | asserted) & MT_WF_WHOLE_PATH_RST)) {
+		sc->sc_boot_rgu_stage = "assert";
+		return EIO;
+	}
+	return 0;
+}
+
+/* Attach is the only remap user before the interrupt and worker queues
+ * exist. Keep the L1 selector stable across both edges of the pulse. */
+static int
+mwx_bootstrap_rgu_pulse(struct mwx_softc *sc)
+{
+	sc->sc_boot_rgu_stage = "map";
+	const uint32_t saved = mwx_read(sc, MT7921_HIF_REMAP_L1);
+	if (saved == UINT32_MAX)
+		return ENXIO;
+	const uint32_t selected = (saved & ~MT7921_HIF_REMAP_L1_MASK) |
+	    (MWX_HIF_REG_BASE(MT_CBTOP_RGU_WF_SUBSYS_RST) << MT7921_HIF_REMAP_L1_SHIFT);
+	mwx_write(sc, MT7921_HIF_REMAP_L1, selected);
+	const uint32_t mapped = mwx_read(sc, MT7921_HIF_REMAP_L1);
+	int rv = mapped == UINT32_MAX ? ENXIO : EIO;
+	if (mapped == selected) {
+		delay(2);
+		rv = mwx_bootstrap_rgu_toggle(sc, selected);
+	}
+	mwx_write(sc, MT7921_HIF_REMAP_L1, saved);
+	if (mwx_read(sc, MT7921_HIF_REMAP_L1) != saved) {
+		sc->sc_boot_rgu_stage = "restore";
+		return ENXIO;
+	}
+	return rv;
+}
+
+static int
+mwx_bootstrap_rgu_reclaim(struct mwx_softc *sc)
+{
+	sc->sc_boot_rgu_stage = "infra";
+	IOSleep(1);
+	int rv = mwx_bootstrap_poll_reg(sc, MT_CONN_INFRA_VERSION, UINT32_MAX,
+	    MT7922_CONN_INFRA_VERSION, 20);
+	if (rv)
+		return rv;
+	sc->sc_boot_rgu_stage = "init";
+	rv = mwx_bootstrap_poll_reg(sc, MT_CONN_INFRA_WFSYS_SW_RST_B,
+	    WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 100);
+	if (rv)
+		return rv;
+
+	/* INIT_DONE can precede LPCTL readiness. Reclaim ownership even if
+	 * SET was not observed, so the host never abandons a pending handoff. */
+	sc->sc_boot_rgu_stage = "own";
+	mwx_write(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_SET_OWN);
+	rv = mwx_bootstrap_poll_reg(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC,
+	    PCIE_LPCR_HOST_OWN_SYNC, 5);
+	if (rv == ENXIO)
+		return rv;
+	MWX_DEV_LOG(sc, "bootstrap RGU handoff error=%d\n", rv);
+	return mwx_mcu_drv_pmctrl(sc);
+}
+
+static int
+mwx_bootstrap_rgu_reset(struct mwx_softc *sc)
+{
+	sc->sc_boot_rgu_stage = "isolate";
+	if (!mwx_pci_stop_master(sc))
+		return ENXIO;
+	sc->sc_boot_rgu_stage = "version";
+	const uint32_t version = mwx_read(sc, MT_CONN_INFRA_VERSION);
+	MWX_DEV_LOG(sc, "bootstrap RGU CONN_INFRA version=0x%08x\n", version);
+	if (version != MT7922_CONN_INFRA_VERSION)
+		return version == UINT32_MAX ? ENXIO : ENODEV;
+
+	sc->sc_boot_rgu_stage = "halt";
+	const uint32_t ext = mwx_read(sc, MT_WFDMA0_GLO_CFG_EXT2);
+	if (ext == UINT32_MAX)
+		return ENXIO;
+	const uint32_t halt = MT_WFDMA0_CSR_TX_HALT_MODE;
+	mwx_write(sc, MT_WFDMA0_GLO_CFG_EXT2, ext | halt);
+	const uint32_t stopped = mwx_read(sc, MT_WFDMA0_GLO_CFG_EXT2);
+	if (stopped == UINT32_MAX)
+		return ENXIO;
+	if (!(stopped & halt))
+		return EIO;
+
+	sc->sc_boot_rgu_stage = "idle";
+	int rv = mwx_bootstrap_wait_hif_idle(sc);
+	if (!rv)
+		rv = mwx_bootstrap_rgu_pulse(sc);
+	if (!rv)
+		rv = mwx_bootstrap_rgu_reclaim(sc);
+
+	/* Preserve unrelated EXT2 changes. Release an inherited halt only
+	 * after successful recovery, before the new DMA rings can start. */
+	if (!rv || !(ext & halt)) {
+		const uint32_t current = mwx_read(sc, MT_WFDMA0_GLO_CFG_EXT2);
+		if (current == UINT32_MAX)
+			return ENXIO;
+		if (current & halt) {
+			mwx_write(sc, MT_WFDMA0_GLO_CFG_EXT2, current & ~halt);
+			if (mwx_read(sc, MT_WFDMA0_GLO_CFG_EXT2) & halt) {
+				sc->sc_boot_rgu_stage = "unhalt";
+				return ENXIO;
+			}
+		}
+	}
+	if (!rv)
+		sc->sc_boot_rgu_stage = "ok";
+	return rv;
+}
+
 int
 mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 {
@@ -7428,6 +7601,8 @@ mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 	const bool hostOwn = !(lpctl & PCIE_LPCR_HOST_OWN_SYNC);
 	if (strcmp(ctx, "attach") == 0) {
 		const uint32_t misc = mwx_read(sc, MT_CONN_ON_MISC);
+		sc->sc_boot_entry_lpctl = lpctl;
+		sc->sc_boot_entry_misc = misc;
 		if (misc == UINT32_MAX)
 			return ENXIO;
 		/* A resident firmware may need a wake cycle. Giving an MT7922
@@ -7453,8 +7628,7 @@ mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 
 	/*
 	 * A warm reboot, sleep/wake, or firmware coredump can leave LPCTL
-	 * wedged; escalate from WFSYS reset to PCIe FLR and D3hot->D0 before
-	 * giving up.
+	 * wedged. Try Wi-Fi resets before escalating to PCIe recovery.
 	 */
 	MWX_DEV_LOG(sc, "%s MCU power control failed lpctl=0x%08x misc=0x%08x, "
 	    "trying WFSYS reset\n", ctx, mwx_read(sc, MT_CONN_ON_LPCTL),
@@ -7469,6 +7643,16 @@ mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 	}
 
 	if (sc->sc_tag != NULL) {
+		/* Keep the deeper Wi-Fi reset out of live DMA, wake and teardown. */
+		if (sc->sc_hwtype == MWX_HW_MT7922 && sc->sc_bootstrapping &&
+		    !sc->sc_ih && !sc->sc_dma_started && !sc->sc_detaching &&
+		    !sc->sc_suspended && !sc->sc_boot_rgu_stage && !strcmp(ctx, "attach")) {
+			rv = mwx_bootstrap_rgu_reset(sc);
+			sc->sc_boot_rgu_error = rv;
+			MWX_DEV_LOG(sc, "bootstrap RGU stage=%s error=%d\n", sc->sc_boot_rgu_stage, rv);
+			if (!rv || rv == ENXIO)
+				return rv;
+		}
 		MWX_DEV_LOG(sc, "%s still failing lpctl=0x%08x wfsys_rv=%d, trying PCIe FLR\n",
 		    ctx, mwx_read(sc, MT_CONN_ON_LPCTL), wfsys_rv);
 		rv = mwx_pci_flr(sc, sc->sc_tag);
@@ -7802,6 +7986,30 @@ mwx_load_firmware(struct mwx_softc *sc)
 	reg = mwx_read(sc, MT_CONN_ON_MISC);
 	if (reg == UINT32_MAX)
 		return ENXIO;
+	/* Ownership can precede ROM readiness after reset. N9 can also
+	 * become ready during the wait, in which case skip the download. */
+	if (reg == 0 && sc->sc_bootstrapping && sc->sc_hwtype == MWX_HW_MT7922) {
+		++sc->sc_boot_rom_waits;
+		const uint64_t deadline = mwx_now_us() + 500000ULL;
+		for (;;) {
+			if (sc->sc_detaching || sc->sc_dma_resetting)
+				return ENXIO;
+			reg = mwx_read(sc, MT_CONN_ON_MISC);
+			if (reg == UINT32_MAX ||
+			    (mwx_read(sc, MT_CONN_ON_LPCTL) & PCIE_LPCR_HOST_OWN_SYNC))
+				return ENXIO;
+			if ((reg & MT_TOP_MISC_FW_STATE) == MT_TOP_MISC2_FW_PWR_ON ||
+			    (reg & MT_TOP_MISC2_FW_N9_RDY) == MT_TOP_MISC2_FW_N9_RDY)
+				break;
+			if (mwx_now_us() >= deadline) {
+				++sc->sc_boot_rom_timeouts;
+				MWX_DEV_LOG(sc, "bootstrap ROM wait timeout attempt=%u misc=0x%08x\n",
+				    sc->sc_boot_attempts, reg);
+				return ETIMEDOUT;
+			}
+			IOSleep(1);
+		}
+	}
 	reg &= MT_TOP_MISC2_FW_N9_RDY;
 	if (reg == MT_TOP_MISC2_FW_N9_RDY) {
 		MWX_DEV_LOG(sc, "firmware already downloaded status=0x%08x\n", reg);
@@ -11461,12 +11669,18 @@ MtkMwx::attach(IOPCIDevice *device)
 	MWX_LOG("HAL attach pci_id=0x%08x workloop=%p\n",
 	    pci->pa_id, (void *)pci->workloop);
 	com->sc_bootstrapping = true;
+	com->sc_boot_entry_lpctl = UINT32_MAX;
+	com->sc_boot_entry_misc = UINT32_MAX;
 	const bool attached = mwx_attach(NULL, (struct device *)com, pci);
 	com->sc_bootstrapping = false;
-	char boot[128];
-	snprintf(boot, sizeof(boot), "attached=%u attempts=%u polledReplies=%u timeouts=%u lastTimeout=0x%x",
+	char boot[256];
+	snprintf(boot, sizeof(boot), "attached=%u attempts=%u polledReplies=%u timeouts=%u lastTimeout=0x%x "
+	    "entryLPCTL=0x%x entryMISC=0x%x rgu=%s rguError=%d romWaits=%u romTimeouts=%u",
 	    attached ? 1U : 0U, com->sc_boot_attempts, com->sc_boot_replies,
-	    com->sc_mcu_timeouts, com->sc_boot_last_timeout);
+	    com->sc_mcu_timeouts, com->sc_boot_last_timeout,
+	    com->sc_boot_entry_lpctl, com->sc_boot_entry_misc,
+	    com->sc_boot_rgu_stage ? com->sc_boot_rgu_stage : "unused", com->sc_boot_rgu_error,
+	    com->sc_boot_rom_waits, com->sc_boot_rom_timeouts);
 	device->setProperty("MtkWiFiBootstrap", boot);
 	if (!attached) {
 		MWX_LOG("HAL attach failed inside mwx_attach\n");
