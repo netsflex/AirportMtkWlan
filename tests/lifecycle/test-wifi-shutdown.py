@@ -60,12 +60,16 @@ struct Gate {
         return rv;
     }
 };
-struct Queue { unsigned busy = 0; } systemQueue, *systq = &systemQueue;
-bool taskq_stop(Queue *q) {
-    assert(inGate);
-    if (!q->busy) return true;
-    --q->busy;
-    return false;
+struct Queue { unsigned busy = 0; bool stopped = false; } systemQueue;
+bool taskq_try_stop_with_system(Queue *q) {
+    assert(inGate && !q->stopped && !systemQueue.stopped);
+    if (q->busy || systemQueue.busy) {
+        if (q->busy) --q->busy;
+        if (systemQueue.busy) --systemQueue.busy;
+        return false;
+    }
+    q->stopped = systemQueue.stopped = true;
+    return true;
 }
 struct mwx_softc {
     Pci *sc_tag = &pci;
@@ -106,8 +110,9 @@ struct MtkMwx {
 """
 cases = r"""
 int main() {
-    for (int path = 0; path < 11; ++path) {
+    for (int path = 0; path < 12; ++path) {
         events.clear(); elapsed = 0;
+        systemQueue = {};
         MtkMwx hal;
         auto &s = hal.dev;
         const char *want = "";
@@ -128,11 +133,20 @@ int main() {
         case 8: hal.com = nullptr; break;
         case 9: s.tasks.busy = 500; break;
         case 10: s.sc_resetting = true; break;
+        case 11: systemQueue.busy = 500; break;
         }
         hal.shutdownWiFi();
         assert(events == want && !inGate && elapsed <= 100000);
         if (path == 0) assert(elapsed == 5000 && !(s.sc_ic.ic_if.if_flags & IFF_RUNNING));
         if (path >= 9) assert(elapsed == 100000);
+        assert(s.tasks.stopped == bool(*want) && systemQueue.stopped == bool(*want));
+        if (path >= 9) {
+            assert(!s.sc_detaching && !s.sc_dma_resetting && (s.sc_ic.ic_if.if_flags & IFF_RUNNING));
+            s.tasks.busy = systemQueue.busy = 0;
+            s.sc_resetting = false;
+            hal.shutdownWiFi();
+            assert(events == "LIPDLWBC" && s.tasks.stopped && systemQueue.stopped);
+        }
         if (*want) {
             assert(!s.sc_dma_started && s.sc_suspended);
             hal.shutdownWiFi();

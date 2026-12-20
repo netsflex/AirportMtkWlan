@@ -700,6 +700,7 @@ struct mwx_softc {
 	int			sc_coredump_cnt;
 	int8_t			sc_resetting;
 	int			sc_stopping;	/* mwx_stop in progress: block/drain sc_nswq */
+	uint32_t		sc_enable_gen;	/* HAL down-to-up transitions */
 	int8_t			sc_hard_reset;	/* reload firmware on reset */
 	int8_t			sc_fw_restart;	/* full hardware/fw re-download inside mwx_fullreset_task */
 	int8_t			sc_tx_amsdu;	/* hardware TX A-MSDU (-mtknoamsdu: off) */
@@ -1386,10 +1387,10 @@ mwx_mcu_wf_rf_pin_ctrl(struct mwx_softc *sc, uint8_t action)
 		uint8_t action;
 		uint8_t value;
 	} req = { .action = action, .value = 0 };
-	int seq = 0;
 
+	/* No waiter collects this ACK. Let the RX path retire its sequence. */
 	return mwx_mcu_send_msg(sc, MCU_EXT_CMD_WF_RF_PIN_CTRL, &req,
-	    sizeof(req), &seq);
+	    sizeof(req), NULL);
 }
 
 int
@@ -11836,8 +11837,7 @@ MtkMwx::shutdownWiFi()
 			if (sc->sc_resetting || sc->sc_stopping || sc->sc_dma_resetting ||
 			    sc->sc_syspm_req != sc->sc_syspm_done)
 				return kIOReturnBusy;
-			const bool idle = taskq_stop(sc->sc_nswq);
-			if (!taskq_stop(systq) || !idle)
+			if (!taskq_try_stop_with_system(sc->sc_nswq))
 				return kIOReturnBusy;
 			sc->sc_detaching = true;
 			sc->sc_dma_resetting = 1;
@@ -11951,14 +11951,22 @@ MtkMwx::enable(IONetworkInterface *interface)
 		MWX_LOG("HAL enable failed: not attached\n");
 		return kIOReturnNotAttached;
 	}
-	struct ifnet *ifp = &com->sc_ic.ic_if;
+	auto *sc = com;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
 	if (ifp->if_flags & IFF_UP) {
 		MWX_DEV_LOG(com, "HAL enable skipped: already up flags=0x%x\n",
 		    ifp->if_flags);
 		return kIOReturnSuccess;
 	}
+	/* MCU waits may release the gate. A newer enable can own IFF_UP
+	 * before it sets IFF_RUNNING, particularly during off-channel stop. */
+	const uint32_t generation = ++sc->sc_enable_gen;
 	ifp->if_flags |= IFF_UP;
-	int rv = mwx_init(ifp);
+	const int rv = mwx_init(ifp);
+	if (com != sc)
+		return kIOReturnNotAttached;
+	if (rv && generation == sc->sc_enable_gen && !(ifp->if_flags & IFF_RUNNING))
+		ifp->if_flags &= ~IFF_UP;
 	MWX_DEV_LOG(com, "HAL enable done mwx_init=%d flags=0x%x\n",
 	    rv, ifp->if_flags);
 	return rv == 0 ? kIOReturnSuccess : kIOReturnError;

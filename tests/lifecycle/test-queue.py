@@ -57,6 +57,32 @@ void stop_self(void*p){
 }
 int main(){
  assert(taskq_stop(nullptr)&&taskq_stop(systq));
+ // A best-effort shutdown must leave both queues usable if either has work.
+ for(bool system_busy : {false,true}){
+  assert(taskq_init());
+  auto*q=taskq_create("shutdown",1,0,0);assert(q);
+  Block b;b.q=system_busy?systq:q;
+  auto*other=system_busy?q:systq;
+  task busy{},queued{},more{},peer{};
+  std::atomic<int> calls{0};
+  task_set(&busy,block,&b,"busy");
+  task_set(&queued,count,&calls,"queued");
+  task_set(&more,count,&calls,"more");
+  task_set(&peer,count,&calls,"peer");
+  assert(task_add(b.q,&busy));wait(b.entered);
+  assert(task_add(b.q,&queued));
+  assert(!taskq_try_stop_with_system(q));
+  assert(queued.t_flags&TASK_ONQUEUE);
+  assert(task_add(b.q,&more)&&task_add(other,&peer));
+  b.release=true;
+  auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+  while(!taskq_try_stop_with_system(q)){
+   assert(std::chrono::steady_clock::now()<end);
+   std::this_thread::yield();
+  }
+  assert(calls==3&&!task_add(q,&more)&&!task_add(systq,&peer));
+  taskq_destroy(q);taskq_destroy(systq);
+ }
  for(int iteration=0;iteration<30;iteration++){
   assert(taskq_init());assert(!taskq_init());
   auto*q=taskq_create("test",1,0,0);assert(q);Block b;b.q=q;task busy{},pending{};std::atomic<int> calls{0},idle_hooks{0};
@@ -81,7 +107,8 @@ int main(){
   // Hold the worker at entry. The scheduled call still counts after removing its task.
   q=taskq_create("scheduled",1,0,0);assert(q);
   IORecursiveLockLock(q->lock);
-  assert(task_add(q,&pending)&&!taskq_stop(q));
+  assert(task_add(q,&pending)&&!taskq_try_stop_with_system(q));
+  assert((pending.t_flags&TASK_ONQUEUE)&&!taskq_stop(q));
   assert(!(pending.t_flags&TASK_ONQUEUE)&&!taskq_stop(q));
   IORecursiveLockUnlock(q->lock);
   taskq_quiesce(q);assert(taskq_stop(q)&&calls==0);taskq_destroy(q);
@@ -92,6 +119,7 @@ int main(){
    task_set(&busy,hook?count:stop_self,hook?(void*)&calls:(void*)&self,"self");
    assert(task_add(self.q,&busy));wait(self.entered);
    assert(self.saw_on_thread&&self.saw_running==!hook);
+   assert(!taskq_try_stop_with_system(self.q));
    assert(!taskq_stop(self.q)&&!task_add(self.q,&pending));
    self.release=true;
    auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);

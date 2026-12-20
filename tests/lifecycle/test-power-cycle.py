@@ -1,5 +1,4 @@
 from pathlib import Path
-import re
 import subprocess
 
 b = Path(__file__).resolve().parents[2]
@@ -20,15 +19,20 @@ def extract_fn(sig: str) -> str:
     raise RuntimeError(f"Unmatched braces for {sig}")
 
 init_fn = extract_fn("int\nmwx_init(struct ifnet *ifp)")
+next_seq_fn = extract_fn("static uint8_t\nmwx_mcu_next_seq(struct mwx_softc *sc)")
+pin_ctrl_fn = extract_fn("static int\nmwx_mcu_wf_rf_pin_ctrl(")
 init_hw_fn = extract_fn("int\nmwx_init_hw(struct ifnet *ifp)")
 cancel_nswq_fn = extract_fn("static void\nmwx_cancel_nswq_tasks(struct mwx_softc *sc)")
 drain_nswq_fn = extract_fn("static bool\nmwx_drain_nswq(struct mwx_softc *sc)")
 stop_fn = extract_fn("void\nmwx_stop(struct ifnet *ifp)")
 reset_task_fn = extract_fn("void\nmwx_reset_task(void *arg)")
+enable_fn = extract_fn("IOReturn\nMtkMwx::enable(")
+disable_fn = extract_fn("IOReturn\nMtkMwx::disable(")
 
 # Strip NVRAM/WCL/EDCA-only calls not needed in this state-machine stub
 pre = r"""
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -49,6 +53,7 @@ pre = r"""
 #define IEEE80211_ADDR_COPY(d,s) memcpy((d),(s),6)
 #define ether_sprintf(a) "00:11:22:33:44:55"
 #define DPRINTF(...) ((void)0)
+#define MWX_LOG(...) ((void)0)
 #define MWX_DEV_LOG(...) ((void)0)
 #define KASSERT(x) assert(x)
 #define M_DEVBUF 0
@@ -60,6 +65,7 @@ pre = r"""
 #define MT_WF_RFCR_DROP_OTHER_UC 1
 #define MT_WF_RFCR(x) 1
 #define MCU_EXT_CMD_SET_RX_PATH 1
+#define MCU_EXT_CMD_WF_RF_PIN_CTRL 0x0000bded
 #define IEEE80211_EVT_DRIVER_STOPPED 1
 #define IEEE80211_EVT_DRIVER_RESET_BEGIN 2
 #define IEEE80211_EVT_DRIVER_READY 3
@@ -103,6 +109,8 @@ struct mwx_node { uint16_t wcid; };
 struct mwx_vif { mwx_node vif_mn; };
 struct mwx_softc {
     struct { uint64_t chip_cap; } sc_capa;
+    uint32_t sc_mcu_seq;
+    struct { uint8_t mcu_state; } sc_mcu_wait[16];
     ieee80211com sc_ic;
     mwx_vif sc_vif;
     void *sc_ih;
@@ -118,6 +126,8 @@ struct mwx_softc {
     int sc_hard_reset;
     int sc_resetting;
     int sc_stopping;
+    uint32_t sc_enable_gen;
+    bool sc_offchan_stop, sc_offchan_restart;
     uint32_t sc_scan_gen = 0;
     uint32_t sc_assoc_gen = 0;
     int sc_dma_stall_logged;
@@ -126,6 +136,14 @@ struct mwx_softc {
     ieee80211_state sc_ns_state;
     uint32_t sc_rxfilter;
     int (*sc_newstate)(ieee80211com *, ieee80211_state, int);
+};
+using IOReturn = int;
+enum { kIOReturnSuccess, kIOReturnError, kIOReturnNotAttached };
+struct IONetworkInterface {};
+struct MtkMwx {
+    mwx_softc *com;
+    IOReturn enable(IONetworkInterface *);
+    IOReturn disable(IONetworkInterface *);
 };
 
 static const uint8_t etheranyaddr[6] = {0};
@@ -204,7 +222,23 @@ static int mt7921_mcu_uni_add_dev(mwx_softc *, mwx_vif *, mwx_node *, int en) {
 static int mt7921_mcu_set_tx(mwx_softc *, mwx_vif *) { return 0; }
 static int mt7921_mcu_set_sniffer(mwx_softc *, int) { return 0; }
 static int mt7921_mcu_set_beacon_filter(mwx_softc *, int) { return 0; }
-static int mwx_mcu_wf_rf_pin_ctrl(mwx_softc *, int) { return 0; }
+static uint64_t mwx_now_us() { return 0; }
+static uint8_t mwx_mcu_next_seq(mwx_softc *);
+static int pin_acks = 0;
+static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t cmd, void *data, size_t len, int *seqp) {
+    assert(cmd == MCU_EXT_CMD_WF_RF_PIN_CTRL);
+    const uint8_t init[] = {0, 0};
+    assert(len == sizeof(init) && memcmp(data, init, len) == 0);
+    const uint8_t seq = mwx_mcu_next_seq(sc);
+    if (!seq) return EBUSY;
+    // Model an immediate ACK. Only a synchronous caller must still collect it.
+    if (seqp) {
+        *seqp = seq;
+        sc->sc_mcu_wait[seq].mcu_state = 1;
+    }
+    ++pin_acks;
+    return 0;
+}
 static int mt7921_mcu_hw_scan_cancel(mwx_softc *) { calls.push_back("scan_cancel"); return 0; }
 static int mt7921_mcu_set_associated_bss(mwx_softc *, int en) {
     calls.push_back(en ? "bss_on" : "bss_off");
@@ -410,13 +444,67 @@ int main() {
         assert(idx_of("uni_add_dev_off") == -1);
     }
 
+    // 11. Repeated pin initialization must not exhaust the 15 usable MCU sequences.
+    {
+        mwx_softc sc; init_sc(sc);
+        assert(pin_acks == 0); // No command without the chip capability.
+        sc.sc_capa.chip_cap = 0x8;
+        for (int cycle = 1; cycle <= 32; ++cycle) {
+            sc.sc_ic.ic_if.if_flags = IFF_UP;
+            assert(mwx_init_hw(&sc.sc_ic.ic_if) == 0);
+            assert(pin_acks == cycle);
+            mwx_stop(&sc.sc_ic.ic_if);
+        }
+        for (const auto &slot : sc.sc_mcu_wait) assert(!slot.mcu_state);
+    }
+
+    // 12. A failed enable must be retryable without an intervening disable.
+    {
+        mwx_softc sc; init_sc(sc);
+        MtkMwx hal{&sc};
+        auto &flags = sc.sc_ic.ic_if.if_flags;
+        flags = 0x100;
+        g_preinit_rv = EIO;
+        assert(hal.enable(nullptr) == kIOReturnError && flags == 0x100);
+        g_preinit_rv = 0;
+        assert(hal.enable(nullptr) == kIOReturnSuccess);
+        assert(flags == (0x100 | IFF_UP | IFF_RUNNING));
+        calls.clear();
+        assert(hal.enable(nullptr) == kIOReturnSuccess && calls.empty());
+    }
+
+    // 13. A newer enable can start while the failed attempt reports DRIVER_STOPPED.
+    for (bool deferred : {false, true}) {
+        mwx_softc sc; init_sc(sc);
+        MtkMwx hal{&sc};
+        static bool defer_restart;
+        defer_restart = deferred;
+        sc.sc_ic.ic_event_handler = [](ieee80211com *ic, int evt, void *) {
+            if (evt != IEEE80211_EVT_DRIVER_STOPPED) return;
+            auto *sc = static_cast<mwx_softc *>(ic->ic_if.if_softc);
+            MtkMwx hal{sc};
+            assert(hal.disable(nullptr) == kIOReturnSuccess);
+            sc->sc_offchan_stop = defer_restart;
+            g_preinit_rv = 0;
+            assert(hal.enable(nullptr) == kIOReturnSuccess);
+        };
+        g_preinit_rv = EIO;
+        assert(hal.enable(nullptr) == kIOReturnError);
+        assert(sc.sc_ic.ic_if.if_flags == (IFF_UP | (deferred ? 0 : IFF_RUNNING)));
+        assert(sc.sc_offchan_restart == deferred);
+        calls.clear();
+        assert(hal.enable(nullptr) == kIOReturnSuccess && calls.empty());
+    }
+
     puts("PASS actual mwx_stop / mwx_init_hw / mwx_reset_task power-cycle and coredump recovery invariants.");
     return 0;
 }
 """
 
 p = out / "test-power-cycle.cpp"
-p.write_text(pre + "\n" + init_fn + "\n" + init_hw_fn + "\n" + cancel_nswq_fn + "\n" + drain_nswq_fn + "\n" + stop_fn + "\n" + reset_task_fn + "\n" + post)
+p.write_text("\n".join([pre, next_seq_fn, pin_ctrl_fn, "#define MTK_AWDL_HAL 1", init_fn,
+                        "#undef MTK_AWDL_HAL", init_hw_fn, cancel_nswq_fn, drain_nswq_fn,
+                        stop_fn, reset_task_fn, enable_fn, disable_fn, post]))
 exe = p.with_suffix("")
 subprocess.run(["clang++", "-std=c++14", "-fsanitize=address,undefined", "-g", str(p), "-o", str(exe)], check=True)
 r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)

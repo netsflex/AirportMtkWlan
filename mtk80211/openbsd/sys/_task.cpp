@@ -117,6 +117,22 @@ struct taskq *taskq_create(const char *, unsigned int nthreads, int, unsigned in
     return q;
 }
 
+bool taskq_try_stop_with_system(struct taskq *q)
+{
+    if (!q || q == systq || !q->lock || !systq->lock) return false;
+    /* Always lock the private queue first. Workers drop their queue lock
+     * before invoking a task or its idle hook. Both count as inflight. */
+    IORecursiveLockLock(q->lock);
+    IORecursiveLockLock(systq->lock);
+    const bool idle = q->inflight == 0 && systq->inflight == 0 &&
+        TAILQ_EMPTY(&q->work) && TAILQ_EMPTY(&systq->work);
+    if (idle)
+        q->stopping = systq->stopping = true;
+    IORecursiveLockUnlock(systq->lock);
+    IORecursiveLockUnlock(q->lock);
+    return idle;
+}
+
 bool taskq_stop(struct taskq *q)
 {
     if (!q || !q->lock) return true;
