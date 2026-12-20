@@ -21,6 +21,8 @@ def extract_fn(sig: str) -> str:
 
 
 load_fw_fn = extract_fn("int\nmwx_load_firmware(struct mwx_softc *sc)")
+init_fn = extract_fn("int\nmt7921_mcu_init(struct mwx_softc *sc)")
+reg_poll_fn = extract_fn("int\nmwx_poll(")
 sem_ctrl_fn = extract_fn("int\nmwx_mcu_patch_sem_ctrl(struct mwx_softc *sc, int semget)")
 restart_fn = extract_fn("static int\nmwx_bootstrap_restart_download(")
 poll_fn = extract_fn("static int\nmwx_bootstrap_poll_reg(")
@@ -45,6 +47,11 @@ harness = r"""
 #define MWX_HW_MT7922 1
 #define MT_CONN_ON_MISC 0x1
 #define MT_CONN_ON_LPCTL 0x2
+#define MT_TOP_LPCR_HOST_BAND0 0x3
+#define MT_TOP_LPCR_HOST_DRV_OWN 1
+#define MT_TOP_LPCR_HOST_FW_OWN 2
+#define MT_PCIE_MAC_PM 0x4
+#define MT_PCIE_MAC_PM_L0S_DIS 1
 #define PCIE_LPCR_HOST_OWN_SYNC 4
 #define MT_TOP_MISC_FW_STATE 7
 #define MT_TOP_MISC2_FW_PWR_ON 1
@@ -134,6 +141,7 @@ struct mwx_fw_region {
 } __packed;
 
 struct mwx_softc {
+    unsigned sc_st = 0, sc_memh = 0;
     int sc_hwtype = MWX_HW_MT7921;
     int sc_detaching = 0;
     bool sc_is_mt7920 = false;
@@ -147,6 +155,7 @@ struct State {
     std::vector<uint32_t> sem_vals;
     size_t sem_idx = 0;
     uint32_t lpctl = 0, misc = 0, lpctl_after = 0;
+    uint32_t poll_reg = 0, poll_value = 0;
     unsigned elapsed_ms = 0, transition_ms = 0;
     int restarts = 0, restart_error = 0;
     unsigned misc_reads = 0, lpctl_reads = 0;
@@ -168,6 +177,7 @@ struct State {
 static uint64_t mwx_now_us() { return g.elapsed_ms * 1000ULL; }
 static void IOSleep(unsigned ms) { g.elapsed_ms += ms; }
 static uint32_t mwx_read(struct mwx_softc *sc, uint32_t reg) {
+    if (reg == MT_TOP_LPCR_HOST_BAND0) return 0;
     if (reg == MT_CONN_ON_LPCTL) {
         ++g.lpctl_reads;
         return g.lpctl;
@@ -257,11 +267,19 @@ static int mwx_mcu_init_download(struct mwx_softc *, uint32_t addr, uint32_t, ui
 static int mwx_mcu_send_firmware(struct mwx_softc *, int, u_char *, size_t, size_t) { return 0; }
 static int mwx_mcu_start_patch(struct mwx_softc *) { g.patch_start_calls++; return 0; }
 static int mwx_mcu_start_firmware(struct mwx_softc *, uint32_t, uint32_t) { g.fw_start_calls++; return 0; }
-static int mwx_poll(struct mwx_softc *, uint32_t, uint32_t, uint32_t, int) { return 0; }
+static unsigned mwx_reg_addr(mwx_softc *, unsigned reg) { return reg; }
+static unsigned bus_space_read_4(unsigned, unsigned, unsigned reg) {
+    if (reg == g.poll_reg) return g.poll_value;
+    return reg == MT_CONN_ON_MISC ? MT_TOP_MISC2_FW_N9_RDY : 0;
+}
+static void mwx_write(mwx_softc *, unsigned, unsigned) {}
+static void mwx_set(mwx_softc *, unsigned, unsigned) {}
+static int mt7921_mcu_get_nic_capability(mwx_softc *) { return 0; }
+static int mt7921_mcu_fw_log_2_host(mwx_softc *, int) { return 0; }
 
 int mwx_mcu_patch_sem_ctrl(struct mwx_softc *sc, int semget);
 
-""" + poll_fn + "\n\n" + load_fw_fn + "\n\n" + sem_ctrl_fn + "\n\n" + restart_fn + r"""
+""" + "\n\n".join((reg_poll_fn, poll_fn, load_fw_fn, sem_ctrl_fn, restart_fn, init_fn)) + r"""
 
 int main() {
     mwx_softc sc;
@@ -343,6 +361,26 @@ int main() {
         g.sem_wait_rvs = {0, 0};
         g.sem_vals = {2, 3};
     };
+    // Both ownership and firmware-ready polls must distinguish a lost BAR
+    // from a timeout. Runtime polls retain the original masked comparison.
+    for (unsigned reg : {MT_TOP_LPCR_HOST_BAND0, MT_CONN_ON_MISC}) {
+        for (bool boot : {false, true}) {
+            for (bool gone : {false, true}) {
+                prepare();
+                sc.sc_bootstrapping = boot;
+                g.misc = MT_TOP_MISC2_FW_PWR_ON;
+                g.poll_reg = reg;
+                g.poll_value = gone ? UINT32_MAX :
+                    (reg == MT_TOP_LPCR_HOST_BAND0 ? MT_TOP_LPCR_HOST_FW_OWN : 0);
+                int expected = EIO;
+                if (gone && boot) expected = ENXIO;
+                if (gone && !boot && reg == MT_CONN_ON_MISC) expected = 0;
+                assert(mt7921_mcu_init(&sc) == expected);
+                assert(g.fw_start_calls == (reg == MT_CONN_ON_MISC));
+                assert(g.alloc_count == g.free_count);
+            }
+        }
+    }
     for (uint32_t misc : {1u, 2u, 4u, 0x100u, 0x103u}) {
         prepare();
         g.misc = misc;

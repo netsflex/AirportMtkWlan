@@ -102,7 +102,9 @@ void mwx_write(mwx_softc *s, unsigned reg, unsigned value) {
 }
 int mwx_poll(mwx_softc *s, unsigned reg, unsigned expected, unsigned mask, int) {
     assert(!s->sc_bootstrapping || s->sc_hwtype != MWX_HW_MT7922);
-    return (mwx_read(s, reg) & mask) == expected ? 0 : ETIMEDOUT;
+    const unsigned value = mwx_read(s, reg);
+    if (s->sc_bootstrapping && value == UINT32_MAX) return ENXIO;
+    return (value & mask) == expected ? 0 : ETIMEDOUT;
 }
 """ + body("int\nmwx_mcu_drv_pmctrl(") + r"""
 }
@@ -233,6 +235,19 @@ int main() {
     assert(mwx_bootstrap_poll_reg(&lost, MT_CONN_ON_LPCTL, 4, 4, 10) == ENXIO && !elapsed);
     assert(!request::mwx_mcu_drv_pmctrl(&resume));
     assert(!request::mwx_mcu_drv_pmctrl(&legacy));
+    for (bool boot : {false, true}) {
+        mwx_softc s;
+        s.sc_hwtype = MWX_HW_MT7921;
+        s.sc_bootstrapping = boot;
+        s.goneAt = 1;
+        assert(request::mwx_mcu_drv_pmctrl(&s) == (boot ? ENXIO : 0));
+        assert(s.requests == (boot ? 1 : 2));
+        s.goneAt = s.requests = 0;
+        s.lpctl = PCIE_LPCR_HOST_OWN_SYNC;
+        s.failures = MWX_MCU_INIT_RETRY_COUNT;
+        assert(request::mwx_mcu_drv_pmctrl(&s) == EIO);
+        assert(s.requests == MWX_MCU_INIT_RETRY_COUNT);
+    }
 }
 """
 

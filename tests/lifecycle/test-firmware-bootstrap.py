@@ -190,6 +190,9 @@ int main() {
     mwx_softc invalid;
     error=EINVAL; events.clear();
     assert(mwx_preinit_hardware(&invalid)==EINVAL && events=="I");
+    mwx_softc gone;
+    error=ENXIO; events.clear();
+    assert(mwx_preinit_hardware(&gone)==ENXIO && events=="I");
     mwx_softc blocked;
     error=ETIMEDOUT; busy=2; events.clear(); forced=0;
     assert(mwx_preinit_hardware(&blocked)==ETIMEDOUT && events=="IWD" && forced==1);

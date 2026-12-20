@@ -1308,9 +1308,9 @@ mt7921_map_reg_l1(struct mwx_softc *sc, uint32_t reg)
 }
 
 /*
- * Poll for timeout milliseconds or until register reg read the value val
- * after applying the mask to the value read. Returns 0 on success ETIMEDOUT
- * on failure.
+ * Poll for a masked match for up to timeout milliseconds. Return zero on
+ * success or ETIMEDOUT on expiry. During bootstrap, an all-ones read
+ * indicates an inaccessible device and returns ENXIO before masking.
  */
 int
 mwx_poll(struct mwx_softc *sc, uint32_t reg, uint32_t val, uint32_t mask,
@@ -7454,17 +7454,14 @@ mwx_mcu_drv_pmctrl(struct mwx_softc *sc)
 			continue;
 		}
 		delay(3000);
-		if (mwx_poll(sc, MT_CONN_ON_LPCTL, 0,
-		    PCIE_LPCR_HOST_OWN_SYNC, 500) == 0)
-			break;
+		const int rv = mwx_poll(sc, MT_CONN_ON_LPCTL, 0,
+		    PCIE_LPCR_HOST_OWN_SYNC, 500);
+		if (rv != ETIMEDOUT)
+			return rv;
 	}
 
-	if (i == MWX_MCU_INIT_RETRY_COUNT) {
-		printf("%s: driver own failed\n", DEVNAME(sc));
-		return EIO;
-	}
-
-	return 0;
+	printf("%s: driver own failed\n", DEVNAME(sc));
+	return EIO;
 }
 
 int
@@ -7996,10 +7993,10 @@ mt7921_mcu_init(struct mwx_softc *sc)
 	/* this read is needed to make interrupts work */
 	(void) mwx_read(sc, MT_TOP_LPCR_HOST_BAND0);
 	mwx_write(sc, MT_TOP_LPCR_HOST_BAND0, MT_TOP_LPCR_HOST_DRV_OWN);
-	if (mwx_poll(sc, MT_TOP_LPCR_HOST_BAND0, 0, MT_TOP_LPCR_HOST_FW_OWN,
-	    5000) != 0) {
-	    MWX_DEV_LOG(sc, "MCU init timeout for driver own\n");
-	    return EIO;
+	rv = mwx_poll(sc, MT_TOP_LPCR_HOST_BAND0, 0, MT_TOP_LPCR_HOST_FW_OWN, 5000);
+	if (rv != 0) {
+		MWX_DEV_LOG(sc, "MCU init driver own poll failed error=%d\n", rv);
+		return rv == ETIMEDOUT ? EIO : rv;
 	}
 	MWX_DEV_LOG(sc, "MCU init driver own ok\n");
 
@@ -8332,10 +8329,12 @@ load_wm:
 	    override, option);
 
 	/* XXX should not busy poll here */
-	if (mwx_poll(sc, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY,
-	    MT_TOP_MISC2_FW_N9_RDY, 1500) != 0) {
-		MWX_DEV_LOG(sc, "firmware ready poll timed out\n");
-		rv = EIO;
+	rv = mwx_poll(sc, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY,
+	    MT_TOP_MISC2_FW_N9_RDY, 1500);
+	if (rv != 0) {
+		MWX_DEV_LOG(sc, "firmware ready poll failed error=%d\n", rv);
+		if (rv == ETIMEDOUT)
+			rv = EIO;
 		goto fail;
 	}
 
