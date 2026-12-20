@@ -3,11 +3,10 @@
 The Tahoe AWDL build collects timing on MT7922 when `-mtkllw` is present.
 The negotiated Block Ack (BA) window size and gap timeout are unchanged.
 No capture process is required. Start the microphone, allow a few seconds
-for publication and run `sh llw-rx-timing.sh` from the extracted archive.
-In a checkout the script is under `tools/`.
+for publication and run `sh tools/llw-rx-timing.sh` from the checkout.
 
 The existing health poll publishes snapshots on `AirportItlwm`. The first
-32 LLW delivery attempts stay in `MtkLLWRxFirst` for the lifetime of the HAL.
+burst retains up to 32 LLW delivery attempts in `MtkLLWRxFirst` for the lifetime of the HAL.
 After at least one second without LLW arrivals, a new burst uses one of
 two alternating slots, `MtkLLWRxRecentA` and `MtkLLWRxRecentB`. These are
 traffic boundaries. Multiple application requests may share a burst.
@@ -31,8 +30,8 @@ No address, packet body or audio sample is published.
 - `enqueue_US` covers the LLW call through successful Skywalk enqueue.
   A raw enqueue time of zero means no successful enqueue was observed.
 
-BA rows have the form `us/peer/event/x/y/z`. They cover TID 7 on the shared
-AWDL peer, so match the peer, sequence numbers and time before attributing
+BA rows have the form `us/peer/event/x/y/z`. Both AWDL stations share the
+TID 7 history, so match the peer, sequence numbers and time before attributing
 an event to an LLW packet.
 
 | Event | Meaning | x | y | z |

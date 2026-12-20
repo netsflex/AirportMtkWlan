@@ -1,6 +1,6 @@
 # Experimental LLW companion for AWDL
 
-The optional `llw0` interface shares the AWDL radio and MAC address. Wireless iPhone microphone recording in QuickTime has been verified on an MT7922 running macOS Tahoe 26.7.3 (25G342, x86_64). A previous build also carried wireless video with a separate, temporary AVConference capability workaround on the receiver. The driver does not install that workaround. Native video compatibility, session recovery and Sidecar remain unverified.
+The optional `llw0` interface shares the AWDL radio and MAC address. Wireless iPhone microphone recording in QuickTime has been verified on an MT7922 running macOS Tahoe 26.7.3 (25G342, x86_64). Wireless video reached the receiver with a separate AVConference capability workaround. That workaround is outside the driver. See the [hardware observations and limits](mt7922-integration.md#hardware-observations) for video, session recovery and concurrent use.
 
 ## Build and enable
 
@@ -42,13 +42,23 @@ Shared LLW traffic uses TID 7 only when the destination has an eligible hardware
 
 ### Experimental dual WCID on MT7922
 
-On Tahoe, `-mtkllw` enables a second station on MT7922 by default in this build. Add `amtk_awdl_dual=0` to keep the single-station path, including the original infrastructure allocation range. Other chips and configurations without LLW keep that range.
+On an MT7922 Tahoe AWDL build, `-mtkllw` reserves a second station index at attach, before infrastructure node allocation. Activation also requires working peer control, a live LLW binding and a compatible AP-role BSS. Add `amtk_awdl_dual=0` to keep the single-station path, including the original infrastructure allocation range. Other chips and configurations without `-mtkllw` keep that range.
 
 The first peer uses WCID 14. A live LLW binding and a second eligible peer on the same 5 GHz home channel can use WCID 13. Both share the AP-role AWDL BSS, channel width and center frequency. Infrastructure nodes use indices 1 through 12 while dual WCID is enabled. The second station uses VHT and does not inherit the first peer's HE capabilities. The driver tracks Block Ack agreements, sequence numbers, RX reordering and TX completions separately.
 
 The timing owner still controls visits. The secondary cannot schedule a visit or transmit on the away channel. Retuning the shared BSS first requires confirmed secondary removal. If that fails, the driver defers the retune. A rejected second station leaves the first station usable. Idle cleanup allows a remaining peer to return to the original path after LLW ends.
 
-`MtkAwdlDualWcid` reports the feature switch, secondary TX eligibility, channel, bandwidth, BA state and cumulative station operations. A rising `add` count records a completed install. `active=0` during a visit may reflect scheduling. Check `remove` and `errors` before inferring teardown. `MtkLLWAudio.secondTid7` counts LLW frames submitted on the secondary. It can stay at zero when the LLW peer holds WCID 14. These counters do not establish media delivery.
+Both stations retain pending RX Block Ack requests per TID during MCU setup. The timing peer determines the available radio window. Each packet uses its destination's rate and agreement to determine the submission limit. Both stations still share the radio and the total in-flight count.
+
+| Property | Interpretation |
+|---|---|
+| `MtkAwdlDualWcid` | `enabled` indicates reservation. `active` indicates current secondary TX eligibility. Check `add`, `remove` and `errors` for station operations. An away visit can temporarily clear `active`. |
+| `MtkAwdlDualWcid.ba`, `win`, `rateIdx` | Secondary TID 0 TX agreement, window and rate index. The index tracks the driver's rate ladder. |
+| `MtkLLWNegotiation.rxActive`, `MtkAwdlDualWcid.rxMask` | Primary and secondary RX agreement masks. Bit 7 means TID 7. A mask alone cannot identify a device or measure loss. |
+| `MtkLLWAudio.secondTid7` | Cumulative secondary TID 7 submissions. This can stay flat when WCID 14 carries LLW. |
+| `MtkLLWBa7` | `state` and `run` describe primary TX negotiation. `sent`, `active` and `agg` accumulate requests, activations and BA-enabled submissions across stations. Compare deltas within one session. |
+
+Firmware completions and the shared reorder drop count cannot establish per-peer delivery. Check the application separately.
 
 ### Single-station baseline
 

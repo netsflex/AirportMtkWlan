@@ -1,0 +1,77 @@
+# MT7922 integration and verification
+
+This branch builds on v2.4.7 (`06e3366`). The upstream release already
+includes the optional LLW interface, peer cache and unicast master
+indications from [PR #60](https://github.com/Arxusion/AirportMtkWlan/pull/60).
+The following changes are available in the source branch.
+
+## What changed
+
+| Area | Behavior | Implementation and diagnostics |
+|---|---|---|
+| Wi-Fi startup and shutdown | Request MCU ownership, check ROM readiness and quiesce DMA before reusing rings. Bound recovery attempts and stop retrying if register access disappears. | [Firmware initialization](wifi-firmware-init.md) |
+| Bluetooth recovery | Wi-Fi leaves Bluetooth alone by default. Optional USB recovery requires an explicitly identified controller and root port. The Bluetooth firmware driver limits recovery attempts per location. | [Recovery policy](bluetooth-recovery.md) |
+| LLW receive handoff | When TID 7 reordering starts, skip the contiguous prefix already delivered directly to Skywalk. Preserve the first unconfirmed sequence number and the firmware starting sequence. | [Receive timing](llw-rx-timing.md) |
+| AWDL scheduling | Restore standalone channel tuning when infrastructure Wi-Fi is idle. Track service registrations, the LLW binding and radio ownership separately. Discard queued media from retired bindings. | [Peer control](llw0-camera.md#peer-control) |
+| Concurrent stations | On a compatible 5 GHz home channel, WCIDs 14 and 13 share one BSS. Each station tracks its own rate, sequence numbers and BA agreements. Pending requests are retained per TID. | [Dual WCID](llw0-camera.md#experimental-dual-wcid-on-mt7922) |
+
+## Selecting a comparison
+
+Build the Tahoe AWDL target from a checkout with the MacKernelSDK submodule.
+
+```sh
+AWDL=1 AIRPORT_OS=tahoe bash build-macos.sh Release AirportMtkWlan
+```
+
+Keep a bootable copy of the previous EFI. Choose one configuration per boot.
+
+| Boot arguments | Behavior |
+|---|---|
+| Omit `-mtkllw` | Leave the companion off and keep the normal infrastructure WCID range. |
+| `-mtkllw amtk_awdl_dual=0` | Enable LLW and keep a single AWDL station. Use this to isolate the effect of the second WCID. |
+| `-mtkllw` | Reserve WCID 13 on the MT7922 Tahoe AWDL build. Peer control on build `25G342` can install the second station when the requirements are met. |
+
+The second station shares the home channel. Only the timing owner can
+schedule visits. During a visit, secondary TX is unavailable. A shared
+BSS retune waits for confirmed secondary removal. A rejected delete
+defers another retune attempt until the retry interval expires.
+
+## Hardware observations
+
+The following runs used `1c8eb02` on MT7922, Tahoe 26.7.3 (`25G342`),
+channel 149 at 80 MHz. The station assignments were correlated with
+service registrations. A BA mask alone does not identify a service.
+
+| Connection order | WCID 14 | WCID 13 | Observed result |
+|---|---|---|---|
+| Universal Control, then iPhone microphone | Universal Control, RX `0x41` | iPhone, RX `0x81` | TID 7 TX and RX BA became active. All 16 sampled audio windows reported zero packet loss. |
+| iPhone camera, then Universal Control | iPhone, RX `0x81` | Universal Control, RX `0x41` | Wireless preview reached about 30 fps. TID 7 RX BA became active. TID 7 submissions increased without a new local TX BA request. |
+
+Video required a separate receiver-side capability workaround. Two
+previews transitioned to `Paused`, reported audio reconfiguration error
+`32016` and disconnected about 12 seconds after the pause. LLW packets
+continued to arrive during recovery. Universal Control also experienced
+TCP timeouts. Its first observed timeout preceded secondary removal.
+In another run an established Universal Control flow continued to receive
+bytes across the camera disconnect. These observations leave the cause
+open. A subsequent preview ran for over four minutes.
+
+Treat [RDLink resolution failures](llw0-camera.md#known-issue-with-rdlink-address-resolution-after-a-service-update)
+before registration separately from pauses during media delivery. A later
+RDLink connection timeout alone cannot establish that an AAAA record was
+missing. Native video compatibility, pause recovery, Sidecar and sustained
+concurrent throughput remain unverified.
+
+## Checks after the hardware runs
+
+The subsequent changes cover secondary retry and idle cleanup, bootstrap
+errors, per-destination TX limits and overlapping RX BA requests. Host
+tests exercise these paths with simulated firmware and extracted driver
+code. Run `bash tests/run-all.sh` and `bash tests/awdl/check-sequoia-protocol-abi.sh`.
+
+For hardware regression checks, compare both connection orders with the
+single-station control. Verify Wi-Fi reconnects, bidirectional AirDrop
+file hashes, Universal Control responsiveness and a channel change while
+one service remains active. Check microphone playback and pause/resume
+independently of packet counters. Test the project's Bluetooth firmware
+driver separately on a system that loads it.

@@ -53,6 +53,10 @@ Each transition resets WFSYS and WFDMA once and rebuilds the queues. A failed
 reset ends the attempt. The runtime watchdog and system wake paths retain
 their own recovery policies.
 
+During bootstrap, an all-ones register read in the ownership or firmware
+readiness poll returns `ENXIO`. The retry loop stops before scheduling
+another DMA reset. An ordinary poll timeout retains its existing retry policy.
+
 The MCU can return a busy status for the ROM patch semaphore. That reply
 uses the existing contention retry path. A missing reply leaves ownership
 unknown. The driver never assumes a grant or starts a duplicate download
