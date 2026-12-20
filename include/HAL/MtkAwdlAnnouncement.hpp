@@ -293,7 +293,7 @@ struct PeerTxView {
     uint64_t lastAckUS = 0;
     uint8_t mac[6] = {};
     uint16_t wcid = 0, window = 0;
-    uint8_t channel = 0, bw = 20, rxMask = 0;
+    uint8_t channel = 0, bw = 20, rxMask = 0, rateIdx = 0;
     PeerBaState ba = PeerBaState::Idle;
     bool active = false, amsdu = false, llwFallback = false;
 
@@ -304,7 +304,7 @@ struct PeerTxView {
     bool sameState(const PeerTxView &other) const {
         return active == other.active && wcid == other.wcid && channel == other.channel &&
             bw == other.bw && ba == other.ba && window == other.window && amsdu == other.amsdu &&
-            rxMask == other.rxMask && llwFallback == other.llwFallback &&
+            rxMask == other.rxMask && rateIdx == other.rateIdx && llwFallback == other.llwFallback &&
             !memcmp(mac, other.mac, sizeof(mac));
     }
 };
@@ -411,6 +411,7 @@ struct AnnouncementCompletions {
         tx.wcid = peerWcid;
         tx.channel = peerChannel;
         tx.bw = peerBw;
+        tx.rateIdx = txRateIdx;
         tx.lastAckUS = peerLastDataAckUS;
         memcpy(tx.mac, peerMac, sizeof(tx.mac));
         tx.ba = peerBaState;

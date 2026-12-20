@@ -2213,10 +2213,10 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
         const auto &s = counts.second;
         char status[224];
         snprintf(status, sizeof(status),
-            "enabled=%u second=%u active=%u ch=%u bw=%u ba=%s win=%u rxMask=0x%x fallback=%u add=%u remove=%u errors=%u",
+            "enabled=%u second=%u active=%u ch=%u bw=%u ba=%s win=%u rxMask=0x%x fallback=%u add=%u remove=%u errors=%u rateIdx=%u",
             unsigned(counts.dualWcid), unsigned(s.wcid), unsigned(s.active), unsigned(s.channel), unsigned(s.bw),
             baStates[unsigned(s.ba)], unsigned(s.window), unsigned(s.rxMask), unsigned(s.llwFallback),
-            counts.secondAdds, counts.secondRemoves, counts.secondErrors);
+            counts.secondAdds, counts.secondRemoves, counts.secondErrors, unsigned(s.rateIdx));
         setProperty("MtkAwdlDualWcid", status);
     }
     setProperty("MtkAwdlPeerBaState", baStates[unsigned(counts.peerBaState)]);
@@ -3208,10 +3208,10 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     if (secondReady)
         dataActivity.note(second.mac, second.lastAckUS);
     uint32_t inFlight = haveCounts ? counts.dataInFlight : 0;
-    const uint8_t rateIdx = haveCounts ? counts.txRateIdx : 0;
     // The timing peer determines the radio window. Each packet below uses
     // its destination's own BA window within that shared airtime budget.
     const auto &timing = secondReady && second.matches(timingPeer) ? second : primary;
+    const uint8_t rateIdx = haveCounts ? timing.rateIdx : 0;
     const bool peerOnActiveChannel = haveCounts && timing.active && timing.channel == activeChannel;
     const bool activeBa = peerOnActiveChannel &&
         timing.ba == MtkAwdl::PeerBaState::Active &&
@@ -3224,7 +3224,6 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         wideBa ? (timing.bw == 80 ? 180ULL : 120ULL) :
         activeBa ? (amsduBa ? 55ULL : 75ULL) :
         (rateIdx == 0) ? 2500ULL : (rateIdx <= 2) ? 1200ULL : (rateIdx <= 5) ? 600ULL : 350ULL;
-    const uint32_t maxInFlight = (rateIdx >= 6) ? 16u : 8u;
     const uint64_t baseEarlyUS = fast80Ba ? (amsduBa ? 1800ULL : 1200ULL) : 6000ULL;
     const uint64_t resumeLateUS = fast80Ba ? 600ULL : kDataResumeLateUS;
 
@@ -3357,15 +3356,16 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         const auto kind = group ? MtkAwdl::TxKind::GroupData :
             baEligible ? MtkAwdl::TxKind::DataBaEligible : MtkAwdl::TxKind::Data;
         const bool aggregate = !slot.lowLatency && qos && station.ba == MtkAwdl::PeerBaState::Active &&
-            (!counts.peerFixedBa || rateIdx >= 6);
+            (!counts.peerFixedBa || station.rateIdx >= 6);
         const bool wide = (!visiting || counts.offchanNormalSwitch) &&
-            (!counts.peerFixedBa || rateIdx >= 7) && station.bw > 20;
+            (!counts.peerFixedBa || station.rateIdx >= 7) && station.bw > 20;
         const bool fast = wide && station.bw == 80 && !counts.peerFixedBa;
         const bool amsdu = station.amsdu && !counts.peerFixedBa;
         const unsigned baseAggWindow = min(fast ? 128u : wide ? 64u : 48u,
             unsigned(station.window) * (fast ? 2u : 1u)) * (amsdu ? 2u : 1u);
         const unsigned maxAggregateInFlight = (visiting && counts.visitTxUntil <= loopNow + 10000ULL) ?
             min(16u, baseAggWindow) : baseAggWindow;
+        const uint32_t maxInFlight = station.rateIdx >= 6 ? 16u : 8u;
         const auto inFlightLimit = probing ? ItlAWDL::PeerDataProbe::maxInFlight :
             (aggregate ? maxAggregateInFlight : maxInFlight);
         if (haveCounts && inFlight >= inFlightLimit)

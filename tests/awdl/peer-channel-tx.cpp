@@ -335,6 +335,35 @@ static void independentStations() {
     assert(!s.dataQueued && radio.lastFrame[24] == 0);
     assert(!memcmp(s.timingPeer,other,6));
 
+    // At fixed rates only the destination's HT/VHT rate permits aggregation.
+    // The timing peer can be at the opposite end of the rate ladder.
+    co.peerFixedBa = true;
+    co.second.window = 64;
+    co.dataInFlight = 16;
+    co.txRateIdx = 11;
+    s.enqueue();
+    s.serviceData(&radio,nowUS);
+    assert(s.dataQueued == 1);
+    co.dataInFlight = 7;
+    s.serviceData(&radio,nowUS);
+    assert(!s.dataQueued);
+    co.dataInFlight = 16;
+    co.txRateIdx = 0;
+    co.second.rateIdx = 11;
+    s.enqueue();
+    s.serviceData(&radio,nowUS);
+    assert(!s.dataQueued);
+
+    // Outside BA, the faster secondary can still use the 16-packet limit.
+    co.second.ba = MtkAwdl::PeerBaState::Idle;
+    s.enqueue();
+    s.serviceData(&radio,nowUS);
+    assert(s.dataQueued == 1);
+    co.dataInFlight = 15;
+    s.serviceData(&radio,nowUS);
+    assert(!s.dataQueued);
+    co.peerFixedBa = false;
+
     // A cached secondary must never be selected on an away visit.
     co.second.channel = radio.physical = 149;
     co.dataInFlight = 0;

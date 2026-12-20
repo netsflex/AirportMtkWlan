@@ -11006,7 +11006,7 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 					    (onHomeTx || (peer.channel == txChan &&
 					                  sc->sc_offchan.normalSwitch && mt->mt_awdl_away >= 36));
 					const bool widePeer = activePeerChan &&
-					    counts.peerBw == 80 && sc->sc_capa.num_streams >= 2;
+					    peer.width.mhz() == 80 && sc->sc_capa.num_streams >= 2;
 					const bool awayBoundaryFail = mt->mt_awdl_away && status != 0 &&
 					    (sc->sc_offchan.phase != Phase::Away || sc->sc_offchan.away != mt->mt_awdl_away ||
 					     sc->sc_offchan.cancelled || mwx_now_us() >= sc->sc_offchan.txUntil());
@@ -15608,6 +15608,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 		memcpy(view.mac, other.mac, sizeof(view.mac));
 		view.channel = curChan;
 		view.bw = other.width.mhz();
+		view.rateIdx = other.rate.idx;
 		view.lastAckUS = other.lastAckOnChannel(curChan);
 		view.ba = other.ba.state;
 		view.window = other.ba.window;

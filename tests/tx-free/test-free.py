@@ -33,6 +33,7 @@ struct mwx_softc {
   bool active; uint8_t channel; uint64_t lastDataAckUS; uint8_t mac[6];
   struct {uint8_t channel; uint64_t timeUS;} homeAck, awayAck;
   uint32_t generation;
+  struct { uint8_t value; uint8_t mhz() const { return value; } } width;
  } sc_awdl_peer, sc_awdl_second;
  struct {int mt_count;mwx_txwi mt_data[16];} sc_txwi;
  MtkAwdl::AnnouncementCompletions sc_awdl_completions;
@@ -224,13 +225,13 @@ int main(int argc,char**argv){
 
  // A delayed ACK on the previous channel cannot sustain the current peer.
  auto ack = [](mwx_softc &device, const uint8_t *mac, uint32_t epoch, uint8_t away = 0,
-               unsigned status = 0, uint32_t visit = 0, bool dedicated = false) {
+               unsigned status = 0, uint32_t visit = 0, bool dedicated = false, bool second = false) {
   auto tx = packet(24), completion = packet(12);
   memcpy(mtod(tx,uint8_t*)+4,mac,6);
   auto txFree=mtod(completion,uint32_t*);
   txFree[0]=1u<<16;
   txFree[2]=(7u<<16) | (status<<13);
-  device.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,epoch,0,dedicated,false,tx,away,visit};
+  device.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,epoch,0,dedicated,false,tx,away,visit,second};
   mwx_mac_tx_free(&device,completion);
  };
  const auto beforeAwayAck = sc.sc_offchan.dataAck, beforeAwayFail = sc.sc_offchan.dataFailed;
@@ -318,6 +319,15 @@ int main(int argc,char**argv){
  assert(rate_acks == beforeOk && rate_fails == beforeFail);
  assert(llwCounts.llwSent == sentBefore+1 && llwCounts.llwFailed == failedBefore+1);
  }
+ // An 80 MHz secondary can outlive a failed primary station replacement.
+ sc.sc_awdl_peer.active = false;
+ sc.sc_awdl_completions.peerBw = 20;
+ sc.sc_capa.num_streams = 2;
+ sc.sc_awdl_second.active = true;
+ sc.sc_awdl_second.width.value = 80;
+ memcpy(sc.sc_awdl_second.mac,other,6);
+ ack(sc,other,10,0,0,0,true,true);
+ assert(feedbackWide && !feedbackMcs && sc.sc_awdl_second.lastDataAckUS == nowUS);
  puts("PASS: AWDL completion attribution & rate feedback, short headers,64 valid mixed PAIR/MSDU events,63 truncated PAIR lists; extracted firmware TX-free parser ASan/UBSan.");
 }
 '''
