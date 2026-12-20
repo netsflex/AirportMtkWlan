@@ -23,7 +23,7 @@ ioreg -r -c AirportItlwm -l -w0 -d 1 | awk -F '"' '
     }
     END {
         if (!found) {
-            print "Timing unavailable. Check the loaded build and -mtkllw, then wait for a health poll."
+            print "Timing unavailable. Check the loaded build and -mtkllw amtk_llw_timing=1, then wait for a health poll."
             exit 1
         }
     }'

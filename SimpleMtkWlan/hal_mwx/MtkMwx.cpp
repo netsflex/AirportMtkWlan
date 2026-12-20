@@ -1514,9 +1514,10 @@ mwx_init_hw(struct ifnet *ifp)
 	sc->sc_offchan_filter_bits = 0;
 	if (!sc->sc_offchan_initialized) {
 #if __IO80211_TARGET == __MAC_26_0
-		int llw = 0;
+		int llw = 0, timing = 0;
 		sc->sc_llw_timing.enabled = sc->sc_hwtype == MWX_HW_MT7922 &&
-		    PE_parse_boot_argn("-mtkllw", &llw, sizeof(llw));
+		    PE_parse_boot_argn("-mtkllw", &llw, sizeof(llw)) &&
+		    PE_parse_boot_argn("amtk_llw_timing", &timing, sizeof(timing)) && timing == 1;
 		sc->sc_llw_timing.published = UINT32_MAX;
 #endif
 		int standalone = 1;

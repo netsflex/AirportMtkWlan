@@ -30,11 +30,25 @@ Keep a bootable copy of the previous EFI. Choose one configuration per boot.
 | Omit `-mtkllw` | Leave the companion off and keep the normal infrastructure WCID range. |
 | `-mtkllw amtk_awdl_dual=0` | Enable LLW and keep a single AWDL station. Use this to isolate the effect of the second WCID. |
 | `-mtkllw` | Reserve WCID 13 on the MT7922 Tahoe AWDL build. Peer control on build `25G342` can install the second station when the requirements are met. |
+| `-mtkllw amtk_llw_timing=1` | Also collect per-packet receive timing and TID 7 negotiation history. Leave the timing option off for normal use. |
 
 The second station shares the home channel. Only the timing owner can
 schedule visits. During a visit, secondary TX is unavailable. A shared
 BSS retune waits for confirmed secondary removal. A rejected delete
 defers another retune attempt until the retry interval expires.
+
+Closing the LLW companion retires its binding and queued media. Independent
+AWDL service registrations remain valid. A deferred Block Ack response
+cannot replace a newer request for the same station and TID.
+
+## Standalone scanning
+
+When Wi-Fi is on without an infrastructure association, a hardware scan
+can interrupt standalone AWDL. The radio can leave the home channel long
+enough to drop the data link. Universal Control may pause even when the
+TCP connection survives. The integration branch retains the original
+scan path. It excludes the batched scan and remain-on-channel experiments.
+Neither experiment demonstrated uninterrupted reception.
 
 ## Hardware observations
 

@@ -4,6 +4,9 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
+driver = (root / "SimpleMtkWlan/hal_mwx/MtkMwx.cpp").read_text()
+begin = driver.index("int llw = 0, timing = 0;")
+config = driver[begin:driver.index("#endif", begin)]
 body = r"""
 #include <HAL/MtkLLWRxTiming.hpp>
 #include <cassert>
@@ -11,7 +14,30 @@ body = r"""
 #include <string>
 #include <algorithm>
 
+bool enabled(bool mt7922, bool llwArg, int timingArg) {
+    constexpr int MWX_HW_MT7922 = 1;
+    struct Mock {
+        int sc_hwtype;
+        MtkAwdl::LLWRxTiming sc_llw_timing;
+    } mock{int(mt7922), {}};
+    auto *sc = &mock;
+    const auto PE_parse_boot_argn = [&](const std::string &key, int *out, size_t size) {
+        assert(size == sizeof(int));
+        if (key == "-mtkllw") return llwArg;
+        assert(key == "amtk_llw_timing");
+        if (timingArg == -1) return false;
+        *out = timingArg;
+        return true;
+    };
+    """ + config + r"""
+    return sc->sc_llw_timing.enabled;
+}
+
 int main() {
+    assert(!enabled(false, true, 1));
+    assert(!enabled(true, false, 1));
+    for (int arg : {-1, 0, 2}) assert(!enabled(true, true, arg));
+    assert(enabled(true, true, 1));
     using Trace = MtkAwdl::LLWRxTiming;
     static_assert(sizeof(Trace) < 8192, "Keep timing storage bounded");
     Trace t{};

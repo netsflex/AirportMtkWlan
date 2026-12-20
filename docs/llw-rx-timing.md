@@ -1,6 +1,8 @@
 # LLW receive timing
 
-The Tahoe AWDL build collects timing on MT7922 when `-mtkllw` is present.
+The Tahoe AWDL build collects receive timing on MT7922 with
+`-mtkllw amtk_llw_timing=1`. Omit `amtk_llw_timing=1` for normal use.
+TID 7 receive handoff runs independently of this diagnostic.
 The negotiated Block Ack (BA) window size and gap timeout are unchanged.
 No capture process is required. Start the microphone, allow a few seconds
 for publication and run `sh tools/llw-rx-timing.sh` from the checkout.

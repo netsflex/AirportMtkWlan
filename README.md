@@ -175,13 +175,15 @@ Accepts either `<string>` or `<data>` (`mtk-*` and `nmx-*` prefixes both work):
 | `-mtknoawdl` | off | Keeps `awdl0` disabled when running the Full Suite kext |
 | `-mtkawdl=1` | off | Opt-in Sequoia 15.8.3 (`24H241`) native `awdl0` / AirDrop (`PR #61`) |
 | `-mtkllw` | off | Opt-in `llw0` companion interface for Continuity Camera wireless mic (`PR #60`) |
+| `amtk_llw_timing=1` | off | Collect [LLW receive timing](docs/llw-rx-timing.md) with `-mtkllw` on MT7922 Tahoe AWDL builds. |
 | `amtk_awdl_dual=0` | dual enabled with `-mtkllw` on MT7922 Tahoe AWDL builds | Keep LLW and use a single AWDL station. See [concurrent peers](docs/llw0-camera.md#concurrent-peers). |
 | `-mtkawdlforce` | off | Arms `awdl0` on unverified Tahoe minor builds if vtable checks pass |
 | `amtk_awdl_he=0\|1` | `1` (MT7922) / `0` (MT7921) | Enables single-channel HE80 negotiation with automatic VHT fallback |
 | `amtk_awdl_amsdu=0\|1` | `1` (MT7922) / `0` (MT7921) | Enables `3839 B` HW TX A-MSDU inside AWDL A-MPDU frames |
 | `amtk_awdl_ba=0\|1`, `amtk_awdl_rx_ba=0\|1` | `1` | Controls AWDL TX and RX Block Ack sessions on the active stations |
 | `amtk_awdl_bw=20\|40\|80` | `80` | Caps AWDL channel bandwidth (MHz) |
-| `amtk_awdl_ndp=0`, `amtk_awdl_rate=0`, `amtk_awdl_ht=0`, `amtk_awdl_standalone=0` | off | Diagnostic isolation toggles for NDP routing, fixed 6/54 Mbps TX, and standalone ch 6 |
+| `amtk_awdl_standalone=0` | standalone enabled | Disable AWDL operation while Wi-Fi is on and unassociated. |
+| `amtk_awdl_ndp=0`, `amtk_awdl_rate=0`, `amtk_awdl_ht=0` | off | Diagnostic isolation toggles for NDP routing and fixed 6/54 Mbps TX. |
 
 </details>
 

@@ -3880,7 +3880,7 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         int mixed = 0;
         PE_parse_boot_argn("amtk_llw_mixed",&mixed,sizeof(mixed));
         llwMixed = mixed == 1;
-        setProperty("MtkLLWBuild", "dual-wcid-v1");
+        setProperty("MtkLLWBuild", GIT_COMMIT);
         llwLock = IOLockAlloc();
         if (llwLock)
             llwCall = thread_call_allocate_with_options(llwWorker, this, THREAD_CALL_PRIORITY_KERNEL,
