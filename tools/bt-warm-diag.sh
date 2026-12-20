@@ -22,50 +22,46 @@ ioreg -w0 -r -c AirportItlwm -l 2>/dev/null \
     | grep -E '"MtkBt(Recovery|UsbController|UsbPort|UsbLocation|SubsysReset|CoexProfileActive)" =' \
     || echo "(no Wi-Fi recovery status)"
 
-hr "BT firmware kext log (MtkBtFwLog)"
-ioreg -w0 -r -c IOUSBHostDevice -l 2>/dev/null \
-    | python3 -c 'import sys,re
-d=sys.stdin.read()
-m=re.search(r"\"MtkBtFwLog\" = \"(.*?)\"(?=\s*[,}])", d, re.S)
-print(m.group(1).replace("\\n","\n").replace("\\t","\t").replace("\\\"","\"") if m else "(MtkBtFwLog not present — device never probed AirportMtkBtFw)")'
-
-hr "BT patcher log (MtkBtPatcherLog)"
-ioreg -w0 -r -l 2>/dev/null \
-    | python3 -c 'import sys,re
-d=sys.stdin.read()
-m=re.search(r"\"MtkBtPatcherLog\" = \"(.*?)\"(?=\s*[,}])", d, re.S)
-print(m.group(1).replace("\\n","\n").replace("\\t","\t").replace("\\\"","\"") if m else "(MtkBtPatcherLog not present)")'
-
-hr "WiFi driver BT reset log (MtkDebugLog BT lines)"
-ioreg -w0 -r -c AirportItlwm -l 2>/dev/null \
-    | python3 -c 'import sys,re
-d=sys.stdin.read()
-m=re.search(r"\"MtkDebugLog\" = \"(.*?)\"(?=\s*[,}])", d, re.S)
-if not m:
-    print("(MtkDebugLog not present)"); raise SystemExit
-for line in m.group(1).replace("\\n","\n").split("\n"):
-    low=line.lower()
-    if any(k in low for k in ["bt","reset","subsys","pinmux","btsys","mtkbt"]):
-        print(line)'
-
-hr "USB ports with attached devices or enumeration failures"
 python3 - <<'PY'
 import plistlib
 import subprocess
 from collections import Counter
+from xml.parsers.expat import ExpatError
 
-def registry(name):
+def registry(name, depth=2):
     try:
         return plistlib.loads(subprocess.check_output(
-            ["ioreg", "-a", "-r", "-c", name, "-l", "-d", "2"]))
-    except (OSError, subprocess.CalledProcessError, plistlib.InvalidFileException):
+            ["ioreg", "-a", "-r", "-c", name, "-l", "-d", str(depth)]))
+    except (OSError, subprocess.CalledProcessError, plistlib.InvalidFileException, ExpatError):
         print("Could not read " + name)
         return []
 
+def show_log(entries, key, title, words=()):
+    print("\n===== %s (%s) =====" % (title, key))
+    found = False
+    for entry in entries:
+        log = entry.get(key)
+        if not isinstance(log, str):
+            continue
+        found = True
+        for line in log.splitlines():
+            if not words or any(word in line.lower() for word in words):
+                print(line)
+    if not found:
+        print("(%s not present)" % key)
+
+usb_devices = registry("IOUSBHostDevice", 1)
+pci_devices = registry("IOPCIDevice")
+show_log(usb_devices, "MtkBtFwLog", "BT firmware kext log")
+show_log(usb_devices, "MtkBtPatcherLog", "BT patcher log")
+show_log(pci_devices, "MtkDebugLog", "Wi-Fi driver BT reset log",
+         ("bt", "reset", "subsys", "pinmux"))
+
+print("\n===== USB ports with attached devices or enumeration failures =====")
 # Join direct PCI -> host -> port edges by registry ID within this boot.
 # A hub port cannot inherit the mapping of its upstream root port.
 paths = {}
-for pci in registry("IOPCIDevice"):
+for pci in pci_devices:
     path = pci.get("acpi-path")
     if (isinstance(path, str) and path.startswith("IOACPIPlane:/") and
             len("IOACPIPlane:/") < len(path) <= 255 and all("!" <= c <= "~" for c in path)):

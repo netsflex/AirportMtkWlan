@@ -154,10 +154,10 @@ private:
 
     bool readDeviceId(u32 reg, u32 *value);
     bool regRead(u32 reg, u32 *value);
-    bool uhwRegRead(u32 reg, u32 *value);
+    bool uhwRegRead(u32 reg, u32 *value, u32 timeout = HCI_INIT_TIMEOUT);
     bool uhwRegWrite(u32 reg, u32 value);
     bool subsystemReset(u32 devId);
-    bool resetDone();
+    bool waitForReset();
     bool enableBluetoothProtocol(bool enable);
     bool verifyHciController();
 

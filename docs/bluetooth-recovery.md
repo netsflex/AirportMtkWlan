@@ -18,6 +18,10 @@ identify a Bluetooth port or imply that the Bluetooth firmware driver is in use.
   a recognized chip. Unknown devices, missing firmware and protocol errors
   do not trigger recovery. Use `-mtkbtfwresetoff` to suppress both the
   firmware driver's BTSYS reset and its asynchronous USB reset.
+- Register transfers must complete all four bytes. After a BTSYS reset,
+  the firmware driver polls for completion for up to one second and stops
+  on the first failed read. A failed poll leaves the reserved asynchronous
+  USB recovery available.
 - The firmware driver reserves a recovery attempt on the USB parent at the
   device's location. It retains the original device for the asynchronous
   reset and skips a busy, detached or superseded device. A replacement probe

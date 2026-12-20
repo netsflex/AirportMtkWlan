@@ -613,13 +613,13 @@ bool BtMtk::regRead(u32 reg, u32 *value)
     return true;
 }
 
-bool BtMtk::uhwRegRead(u32 reg, u32 *value)
+bool BtMtk::uhwRegRead(u32 reg, u32 *value, u32 timeout)
 {
     if (!value) {
         return false;
     }
     IOReturn ret = m_pUSBDeviceController->controlRequest(0xDE, 0x01, reg >> 16, reg & 0xffff,
-                                                         value, sizeof(*value), HCI_INIT_TIMEOUT);
+                                                         value, sizeof(*value), timeout);
     if (ret != kIOReturnSuccess) {
         XYLog("Failed to read uhw reg 0x%08x: %s %d\n",
               reg, m_pUSBDeviceController->stringFromReturn(ret), ret);
@@ -644,13 +644,36 @@ bool BtMtk::uhwRegWrite(u32 reg, u32 value)
     return true;
 }
 
-bool BtMtk::resetDone()
+bool BtMtk::waitForReset()
 {
-    u32 value = 0;
-    if (!uhwRegRead(MTK_BT_MISC, &value)) {
-        return false;
+    // Reset can detach the device. Stop on the first failed transfer and
+    // include time spent in USB requests in the polling budget.
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+    for (unsigned i = 0; i < 50; ++i) {
+        uint64_t now = 0, remaining = 0;
+        clock_get_uptime(&now);
+        if (now >= deadline)
+            break;
+        absolutetime_to_nanoseconds(deadline - now, &remaining);
+        const u32 ms = static_cast<u32>(remaining / kMillisecondScale);
+        if (!ms) // A zero USB timeout waits indefinitely.
+            break;
+        u32 value = 0;
+        if (!uhwRegRead(MTK_BT_MISC, &value, ms < 100 ? ms : 100))
+            return false;
+        clock_get_uptime(&now);
+        if (now >= deadline)
+            break;
+        if (value & MTK_BT_RST_DONE)
+            return true;
+        absolutetime_to_nanoseconds(deadline - now, &remaining);
+        if (remaining < 20 * kMillisecondScale)
+            break;
+        IOSleep(20);
     }
-    return (value & MTK_BT_RST_DONE) != 0;
+    XYLog("Timed out waiting for BT subsystem reset completion\n");
+    return false;
 }
 
 bool BtMtk::subsystemReset(u32 devId)
@@ -708,17 +731,8 @@ bool BtMtk::subsystemReset(u32 devId)
         }
     }
 
-    bool didReset = false;
-    for (int i = 0; i < 50; i++) {
-        if (resetDone()) {
-            didReset = true;
-            break;
-        }
-        IOSleep(20);
-    }
-    if (!didReset) {
-        XYLog("Timed out waiting for BT subsystem reset completion\n");
-    }
+    if (!waitForReset())
+        return false;
 
     if (devId == 0x7922 && !uhwRegWrite(MTK_UDMA_INT_STA_BT, 0x000000FF)) {
         return false;
@@ -729,7 +743,7 @@ bool BtMtk::subsystemReset(u32 devId)
         return false;
     }
 
-    return didReset && value == devId;
+    return value == devId;
 }
 
 OSData *BtMtk::firmwareConvertion(OSData *originalFirmware)

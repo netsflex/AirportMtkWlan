@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ioreg = directory / "ioreg"
     ioreg.write_text("""#!/bin/sh
 case "$4" in
-    IOPCIDevice|AppleUSBHostController|AppleUSBHostPort) cat "$4" ;;
+    IOUSBHostDevice|IOPCIDevice|AppleUSBHostController|AppleUSBHostPort) cat "$4" ;;
     AirportItlwm) echo '"MtkBtUsbPort" = 11' ;;
 esac
 """)
@@ -27,8 +27,12 @@ esac
     for cmd in ("uptime", "sysctl", "kmutil", "nvram"):
         (directory / cmd).symlink_to(ioreg)
 
+    snapshot(directory, "IOUSBHostDevice", [
+        {"MtkBtFwLog": "firmware started\nreply=\"ok\"\n", "sibling": "private value"},
+        {"MtkBtPatcherLog": "patcher started\n", "MtkDebugLog": "private BT log"}])
     snapshot(directory, "IOPCIDevice", [
-        {"acpi-path": p, "IORegistryEntryChildren": [{"IORegistryEntryID": i}]}
+        {"acpi-path": p, "IORegistryEntryChildren": [{"IORegistryEntryID": i}],
+         "MtkDebugLog": "BT reset %d\nprivate Wi-Fi log\n" % i, "sibling": "private reset"}
         for i, p in ((1, path), (2, other))])
     direct = {"IORegistryEntryID": 3, "port": bytes.fromhex("0b000000")}
     failed = dict(direct, IORegistryEntryID=4, locationID=0x80b00000 - 2**32,
@@ -49,6 +53,9 @@ esac
             ["bash", script], cwd=directory, text=True,
             env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
         assert '"MtkBtUsbPort" = 11' in output
+        assert 'firmware started\nreply="ok"' in output and "patcher started" in output
+        assert "BT reset 1" in output and "BT reset 2" in output
+        assert "private" not in output
         assert "port=%08x " % location in output
         assert "0489:e0d8 FirmwareLoaded=True" in output
         assert "port=80b00000 addressFailures=2" in output
