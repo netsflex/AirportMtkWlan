@@ -111,15 +111,13 @@ struct mwx_softc {
     int sc_hwtype=MWX_HW_MT7922;
     mwx_awdl_completions_stub sc_awdl_completions{};
     MwxOffchannel::State sc_offchan{};
-    MwxAwdlPeer::Slot sc_awdl_peer{};
+    MwxAwdlPeer::Slot sc_awdl_peer{}, sc_awdl_second{};
+    MwxAwdlPeer::StationConfig sc_awdl_station_config = MwxAwdlPeer::defaultStationConfig();
+    bool sc_awdl_dual = false;
+    uint16_t sc_awdl_llw_sample_wcid = 0;
+    uint32_t sc_awdl_llw_sample_generation = 0;
     struct { int num_streams = 2; } sc_capa;
     struct { int fixedMcs = 11; } sc_awdl_he;
-    uint8_t sc_awdl_rate_idx = 0;
-    uint16_t sc_awdl_rate_hold = 0;
-    uint16_t sc_awdl_rate_acks = 0;
-    uint8_t sc_awdl_rate_fails = 0;
-    uint8_t sc_awdl_rate_consec_fails = 0;
-    uint16_t sc_awdl_rate_window = 0;
     uint8_t sc_awdl_tx_channel = 161;
     MwxAwdlPeer::ChannelWidth sc_awdl_width{};
     uint32_t sc_awdl_channel_epoch = 7;
@@ -134,11 +132,13 @@ struct mwx_softc {
 tx = mwx_src.split("int\nmwx_tx(", 1)[1]
 dedicated = tx[tx.index("const bool onHome"):tx.index("const bool qosTidZero")]
 rate = tx[tx.index("const MwxAwdlPeer::ChannelWidth width"):tx.index("const uint32_t mode")]
+selectors = mwx_src[mwx_src.index("static inline MwxAwdlPeer::Slot &\nmwx_awdl_slot("):
+                    mwx_src.index("\n}", mwx_src.index("static inline bool\nmwx_awdl_use_second(")) + 2]
 descriptor = """
 static unsigned mbuf_len(unsigned n) { return n; }
-static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsigned tid = 0) {
+static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsigned tid = 0, bool useOther = false) {
     struct { uint8_t mt_awdl_away; } record{sc->sc_offchan.away}, *mt = &record;
-    auto &peer = sc->sc_awdl_peer;
+    auto &destination = useOther ? sc->sc_awdl_second : sc->sc_awdl_peer;
     constexpr bool unicast = true, baAction = false;
     struct {uint32_t txwi[8];} desc{}, *txp=&desc;
     uint8_t header[512]{};
@@ -151,7 +151,7 @@ static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsign
     header[24] = tid;
     const uint8_t snap[] = {0xaa,0xaa,3,0,0,0,0x86,0xdd};
     memcpy(header + (fc == 8 ? 24 : 26), snap, 8);
-    memcpy(header + 4, peer.mac, 6);
+    memcpy(header + 4, destination.mac, 6);
 """ + dedicated + rate + "lastTxd5=txp->txwi[5]; return MwxAwdlPeer::fixedDataRate(rateVal, width); }"
 
 tests = r"""
@@ -167,12 +167,32 @@ static inline uint32_t expected_vht(uint16_t nssIdx, uint16_t mcs)
 
 int main()
 {
+    mwx_softc dual{};
+    dual.sc_awdl_dual = true;
+    dual.sc_awdl_width = {CMD_CBW_80MHZ, 155};
+    dual.sc_awdl_tx_channel = 157;
+    dual.sc_offchan.sessionMode = MtkAwdl::SessionMode::HomeSession;
+    dual.sc_awdl_peer.bssMayExist = dual.sc_awdl_peer.active = true;
+    dual.sc_awdl_peer.channel = 157;
+    dual.sc_awdl_peer.width = dual.sc_awdl_width;
+    dual.sc_awdl_second = dual.sc_awdl_peer;
+    dual.sc_awdl_second.mac[0] = 2;
+    dual.sc_awdl_second.generation = 9;
+    dual.sc_awdl_peer.rate.idx = 15;
+    dual.sc_awdl_second.rate.idx = 11;
+    assert(dataTxd6(&dual, 300, 8, 0, true) ==
+        MwxAwdlPeer::fixedDataRate(expected_vht(1,9), dual.sc_awdl_width));
+    dataTxd6(&dual, 140, 0x88, 7, true);
+    assert(dual.sc_awdl_llw_sample_wcid == 13 && dual.sc_awdl_llw_sample_generation == 9);
+    for (unsigned i = 0; i < 3; ++i)
+        mwx_awdl_rate_feedback(&dual, true, true, 0, false, true);
+    assert(dual.sc_awdl_second.rate.idx == 10 && dual.sc_awdl_peer.rate.idx == 15);
     mwx_softc visit{};
     visit.sc_awdl_tx_channel = 157;
     visit.sc_awdl_peer.active = true;
     visit.sc_awdl_peer.channel = 157;
     visit.sc_awdl_peer.width = {CMD_CBW_80MHZ, 155};
-    visit.sc_awdl_rate_idx = 15;
+    visit.sc_awdl_peer.rate.idx = 15;
     visit.sc_offchan.phase = Phase::Away;
     visit.sc_offchan.away = 149;
     const auto narrow = MwxAwdlPeer::ChannelWidth{};
@@ -209,9 +229,9 @@ int main()
     visit.sc_offchan.away = 6;
     assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_ofdm(12), narrow));
     mwx_awdl_rate_feedback(&visit, false, false, 0, true);
-    assert(visit.sc_awdl_rate_idx == 5);
+    assert(visit.sc_awdl_peer.rate.idx == 5);
     for (int n = 0; n < 3; ++n) mwx_awdl_rate_feedback(&visit, true, false, 0, true);
-    assert(visit.sc_awdl_rate_idx == 4);
+    assert(visit.sc_awdl_peer.rate.idx == 4);
     assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_ofdm(8), narrow));
 
     mwx_softc sc{};
@@ -232,9 +252,9 @@ int main()
         assert(mwx_awdl_rate_val(&sc, true) == rungs[i]);
         for (int a = 0; a < 7; ++a)
             mwx_awdl_rate_feedback(&sc, false);
-        assert(sc.sc_awdl_rate_idx == i);
+        assert(sc.sc_awdl_peer.rate.idx == i);
         mwx_awdl_rate_feedback(&sc, false);
-        assert(sc.sc_awdl_rate_idx == i + 1);
+        assert(sc.sc_awdl_peer.rate.idx == i + 1);
         assert(sc.sc_awdl_completions.txRateIdx == i + 1);
     }
     assert(mwx_awdl_rate_val(&sc, true) == rungs[10]);
@@ -242,16 +262,16 @@ int main()
     auto wide = sc;
     for (int a = 0; a < 8; ++a)
         mwx_awdl_rate_feedback(&wide, false, true);
-    assert(wide.sc_awdl_rate_idx == 11);
+    assert(wide.sc_awdl_peer.rate.idx == 11);
     assert(mwx_awdl_rate_val(&wide, true, true) == expected_vht(1, 9));
     assert(mwx_awdl_rate_val(&wide, true, false) == expected_vht(1, 8));
     mwx_awdl_rate_feedback(&wide, false, false);
-    assert(wide.sc_awdl_rate_idx == 10);
+    assert(wide.sc_awdl_peer.rate.idx == 10);
 
     for (bool wideBw : {false,true}) {
         auto he = sc;
         const unsigned lastVht = wideBw ? 11 : 10;
-        he.sc_awdl_rate_idx = lastVht;
+        he.sc_awdl_peer.rate.idx = lastVht;
         for (unsigned i = 8; i <= 11; ++i) {
             for (int ack = 0; ack < 8; ++ack) mwx_awdl_rate_feedback(&he, false, wideBw, 11);
             assert(mwx_awdl_rate_val(&he,true,wideBw,11) ==
@@ -259,7 +279,7 @@ int main()
         }
         assert((mwx_awdl_rate_val(&he,true,wideBw,9) & 63) == 9);
         for (unsigned i = 0; i < 12; ++i) mwx_awdl_rate_feedback(&he,true,wideBw,11);
-        assert(he.sc_awdl_rate_idx == lastVht);
+        assert(he.sc_awdl_peer.rate.idx == lastVht);
         assert(mwx_awdl_rate_val(&he,true,wideBw,11) == expected_vht(1,wideBw ? 9 : 8));
     }
     // 2.4 GHz (useHt=false) must cap at 54 Mbps OFDM even if idx==10.
@@ -283,32 +303,32 @@ int main()
     // Isolated 1-2 misses must NOT drop the rung (prevents edge-jitter death spiral).
     mwx_awdl_rate_feedback(&sc, true);
     mwx_awdl_rate_feedback(&sc, true);
-    assert(sc.sc_awdl_rate_idx == 10);
+    assert(sc.sc_awdl_peer.rate.idx == 10);
 
     // 3rd consecutive failure steps down immediately and arms 16-ack holdback.
     mwx_awdl_rate_feedback(&sc, true);
-    assert(sc.sc_awdl_rate_idx == 9 && sc.sc_awdl_rate_hold == 16);
+    assert(sc.sc_awdl_peer.rate.idx == 9 && sc.sc_awdl_peer.rate.hold == 16);
 
     // Subsequent ACKs decrement holdback first without climbing prematurely.
     for (int a = 0; a < 16; ++a)
         mwx_awdl_rate_feedback(&sc, false);
-    assert(sc.sc_awdl_rate_idx == 9 && sc.sc_awdl_rate_hold == 0);
+    assert(sc.sc_awdl_peer.rate.idx == 9 && sc.sc_awdl_peer.rate.hold == 0);
 
     // >=4 failures within a 16-frame window (>=25% loss) also steps down.
-    sc.sc_awdl_rate_window = 0;
-    sc.sc_awdl_rate_fails = 0;
+    sc.sc_awdl_peer.rate.window = 0;
+    sc.sc_awdl_peer.rate.fails = 0;
     for (int k = 0; k < 3; ++k) {
         mwx_awdl_rate_feedback(&sc, true);
         mwx_awdl_rate_feedback(&sc, false);
     }
-    assert(sc.sc_awdl_rate_idx == 9);
+    assert(sc.sc_awdl_peer.rate.idx == 9);
     mwx_awdl_rate_feedback(&sc, true);
-    assert(sc.sc_awdl_rate_idx == 8 && sc.sc_awdl_rate_hold == 16);
+    assert(sc.sc_awdl_peer.rate.idx == 8 && sc.sc_awdl_peer.rate.hold == 16);
 
     // Bounded exponential backoff caps at 64 after repeated drops (never 4096 death spiral).
     for (int step = 0; step < 30; ++step)
         mwx_awdl_rate_feedback(&sc, true);
-    assert(sc.sc_awdl_rate_idx == 0 && sc.sc_awdl_rate_hold == 64);
+    assert(sc.sc_awdl_peer.rate.idx == 0 && sc.sc_awdl_peer.rate.hold == 64);
     assert(sc.sc_awdl_completions.txRateIdx == 0);
 
     // Null guard.
@@ -322,7 +342,7 @@ int main()
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-rate-") as tmp:
     cpp = Path(tmp) / "test-awdl-rate.cpp"
     exe = Path(tmp) / "test-awdl-rate"
-    cpp.write_text("\n".join([harness, fn_rate_val, fn_rate_fb, descriptor, tests]))
+    cpp.write_text("\n".join([harness, selectors, fn_rate_val, fn_rate_fb, descriptor, tests]))
     subprocess.run(
         ["clang++", "-std=c++14", "-fsanitize=address,undefined", "-g", "-I", str(root / "include"), "-I", str(root / "SimpleMtkWlan/hal_mwx"), str(cpp), "-o", str(exe)],
         check=True,

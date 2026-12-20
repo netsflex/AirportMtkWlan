@@ -58,6 +58,8 @@ struct State {
     bool suppressHomeBusyBlock;
     uint8_t ownerMac[6], lastAwayMac[6];
     bool hasOwner, guardServicePeers;
+    uint8_t llwPeer[6];
+    uint32_t llwGeneration;
     uint64_t homeSince, lastHomeData, homeBusyUntil, retryAfter, discoveryRetryAfter;
     uint64_t infraWindowStartUS, infraBusyUntil;
     uint32_t infraWindowBytes;

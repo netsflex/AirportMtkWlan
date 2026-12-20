@@ -58,7 +58,11 @@ struct mwx_softc {
     uint8_t sc_awdl_standalone_chan = 0, sc_awdl_radio_primary = 0;
     struct { uint8_t code, center; } sc_awdl_radio_width{};
     int sc_nswq = 0, sc_offchan_task = 0;
-    struct { struct { struct { unsigned inFlight; } tx; } llw; } sc_awdl_peer{};
+    struct Station {
+        unsigned generation, inFlight;
+        struct { unsigned inFlight; } ba;
+        struct { struct { unsigned inFlight; } tx; } llw;
+    } sc_awdl_peer{}, sc_awdl_second{};
     uint32_t sc_offchan_filter_bits = 0;
     uint16_t sc_offchan_late_mask = 0;
     struct { int mcu_done; } sc_mcu_wait[16]{};
@@ -80,6 +84,9 @@ struct mwx_softc {
         std::fill_n(sc_offchan.slots,16,149);
     }
 };
+static mwx_softc::Station &mwx_awdl_slot(mwx_softc *sc, bool second) {
+    return second ? sc->sc_awdl_second : sc->sc_awdl_peer;
+}
 struct Command { int cmd, seq; uint8_t bytes[76]; };
 struct Simulation {
     uint64_t now = 1000000, moveUS = 457;
@@ -208,11 +215,35 @@ static void visitAccounting() {
             assert(!old.mt_awdl_visit && !v.awayMgmtInFlight && !sc.sc_awdl_completions.dataInFlight);
         }
     }
-    assign(&sc,&old,MwxAwdlTx::Data);
-    old.mt_llw7=true;
-    sc.sc_awdl_peer.llw.tx.inFlight=1;
-    release(&sc,&old);
-    assert(!old.mt_llw7 && !sc.sc_awdl_peer.llw.tx.inFlight);
+    // TX-free can arrive after a visit or station replacement. Always
+    // release the radio budget and only debit the original generation.
+    for (bool second : {false,true}) {
+        for (bool stale : {false,true}) {
+            for (bool voice : {false,true}) {
+                v.phase = Phase::Home;
+                assign(&sc,&old,MwxAwdlTx::Data);
+                old.mt_awdl_peer = true;
+                old.mt_awdl_second = second;
+                old.mt_llw7 = voice;
+                old.mt_awdl_aggregate = !voice;
+                old.mt_awdl_generation = 5;
+                auto &station = mwx_awdl_slot(&sc,second);
+                auto &other = mwx_awdl_slot(&sc,!second);
+                station.generation = stale ? 6 : 5;
+                other.generation = 5;
+                station.inFlight = station.llw.tx.inFlight = station.ba.inFlight = 1;
+                other.inFlight = other.llw.tx.inFlight = other.ba.inFlight = 1;
+                v.phase = Phase::Away;
+                release(&sc,&old);
+                assert(!sc.sc_awdl_completions.dataInFlight);
+                assert(!old.mt_llw7 && !old.mt_awdl_peer && !old.mt_awdl_second && !old.mt_awdl_aggregate);
+                assert(station.inFlight == unsigned(stale));
+                assert(station.llw.tx.inFlight == unsigned(stale || !voice));
+                assert(station.ba.inFlight == unsigned(stale || voice));
+                assert(other.inFlight == 1 && other.llw.tx.inFlight == 1 && other.ba.inFlight == 1);
+            }
+        }
+    }
     assign(&sc, &old, MwxAwdlTx::BaAction);
     v.clearManagement();
     Txwi current{};

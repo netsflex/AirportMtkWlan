@@ -18,7 +18,7 @@ struct mbuf {unsigned char* raw;size_t len,off;};
 #define __MAC_26_0 260000
 #include <HAL/MtkAwdlAnnouncement.hpp>
 enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI };
-struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit;};
+struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit; bool mt_awdl_second; uint32_t mt_awdl_generation;};
 #include "MtkMwxOffchannel.hpp"
 using MwxOffchannel::Phase;
 void wakeup(void*) {}
@@ -32,12 +32,16 @@ struct mwx_softc {
  struct {
   bool active; uint8_t channel; uint64_t lastDataAckUS; uint8_t mac[6];
   struct {uint8_t channel; uint64_t timeUS;} homeAck, awayAck;
- } sc_awdl_peer;
+  uint32_t generation;
+ } sc_awdl_peer, sc_awdl_second;
  struct {int mt_count;mwx_txwi mt_data[16];} sc_txwi;
  MtkAwdl::AnnouncementCompletions sc_awdl_completions;
  uint32_t sc_awdl_channel_epoch;
  uint8_t sc_awdl_tx_channel;
 };
+static auto &mwx_awdl_slot(mwx_softc *sc, bool second) {
+ return second ? sc->sc_awdl_second : sc->sc_awdl_peer;
+}
 void mwx_dma_tx_cleanup(mwx_softc*,int*){}
 mbuf* m_pullup(mbuf*m,size_t){return m;}
 size_t mbuf_len(mbuf*m){return m->len-m->off;}
@@ -59,7 +63,8 @@ void mtkAwdlTxCompleted(void *) { ++awdlWakes; }
 unsigned rate_acks = 0, rate_fails = 0;
 bool feedbackWide, feedbackOfdmOnly;
 uint8_t feedbackMcs;
-void mwx_awdl_rate_feedback(mwx_softc*, bool failed, bool wide, uint8_t mcs, bool ofdmOnly) {
+void mwx_awdl_rate_feedback(mwx_softc*, bool failed, bool wide, uint8_t mcs, bool ofdmOnly, bool second) {
+ (void)second;
  feedbackWide = wide; feedbackMcs = mcs; feedbackOfdmOnly = ofdmOnly;
  if (failed) ++rate_fails; else ++rate_acks;
 }

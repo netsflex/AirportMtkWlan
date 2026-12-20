@@ -69,6 +69,8 @@ struct IOTimerEventSource {
 };
 struct MtkAWDLInterface : IO80211AWDLProtocol {
     bool peerControlEnabled = false;
+    uint64_t requestedMac = 2;
+    bool canShareHome(const uint8_t *, uint64_t, bool) const;
     MtkAwdl::ServicePeers servicePeers;
     bool inactive = false;
     bool isInactive() const { return inactive; }
@@ -199,6 +201,7 @@ static void visitIntent() {
     i.servicePeers.bind(camera,true);
     assert(submit() && i.controller.intent.guardServicePeers);
     assert(i.controller.intent.ownerMac[5] == 2 && i.timingPeer[5] == 2);
+    assert(!i.controller.intent.llwGeneration);
     i.servicePeers.reset();
     assert(submit() && !i.controller.intent.guardServicePeers);
     // Secondary social ch 44 sparse Low-Power trickle (S44-04: 149x4, 44x1, 6x1) with drx1s=0

@@ -207,7 +207,8 @@ private:
     bool llwMixed = false;
     MtkAwdl::LLWTxAudit llwAudit;
     MtkAwdl::LLWFlows llwFlows;
-    uint16_t llwSequence = 0;
+    uint16_t llwSequence = 0, llwSecondSequence = 0;
+    uint32_t llwSecondTid7 = 0;
     unsigned llwQueued = 0;
     uint32_t llwRadio = 0, llwApple = 0, llwTid7 = 0, llwSkipped = 0;
     uint32_t llwSnapRx = 0, llwAppleRx = 0, llwUnmatched = 0, llwHT = 0;

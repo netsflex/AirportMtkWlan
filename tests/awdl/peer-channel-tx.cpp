@@ -13,7 +13,10 @@ static uint64_t nowUS = 20000000;
 static const uint8_t dst[] = {2,2,3,4,5,6};
 
 struct AirportItlwm {
-    void serviceAwdlSlots(const uint8_t *, const MtkAwdl::VisitIntent * = nullptr) {}
+    MtkAwdl::VisitIntent intent{};
+    void serviceAwdlSlots(const uint8_t *, const MtkAwdl::VisitIntent *plan = nullptr) {
+        intent = plan ? *plan : MtkAwdl::VisitIntent{};
+    }
     MtkAwdl::AnnouncementCompletions counts{};
     uint8_t physical = 157;
     unsigned submitUS = 0, flushes = 0;
@@ -72,7 +75,8 @@ struct MtkAWDLInterface {
     uint64_t urgentUntil{}, nextNdpSyncUS = 1, requestedMac = 4;
     uint32_t offchanMdnsToggle = 0;
     uint16_t announcementSequence{};
-    uint16_t llwSequence{};
+    uint16_t llwSequence{}, llwSecondSequence{};
+    unsigned llwSecondTid7{};
     unsigned llwQueued{}, llwRadio{}, llwApple{}, llwTid7{}, llwSkipped{};
     bool llwMixed = false;
     MtkAwdl::LLWTxAudit llwAudit;
@@ -150,7 +154,7 @@ struct MtkLLWInterface : OSObject {
 };
 #include "pump.inc"
 
-static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid) {
+static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid, bool dual = false) {
     const uint8_t other[6] = {6,6,6,6,6,6};
     uint8_t slots[16];
     memset(slots, channel, sizeof(slots));
@@ -159,7 +163,7 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
     MtkLLWInterface llw;
     llw.parent = &s;
     s.activeChannel = s.infraChannel = radio.physical = channel;
-    radio.allowAwayQos = cameraWcid;
+    radio.allowAwayQos = cameraWcid || dual;
     auto &co = s.lastCompletions;
     co.peerWcidActive = true;
     co.peerChannel = channel;
@@ -176,7 +180,21 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
     for (unsigned i=0; i<8; ++i) s.observedPeers[0].noteDataRx(nowUS-80000+i*1000);
     s.submitVisitPlan(&radio,slots,false,nowUS);
     assert(s.currentSessionPlan.matchesOwner(dst));
+    assert(!radio.intent.llwGeneration);
     s.servicePeers.bind(dst,true);
+    if (dual) {
+        co.dualWcid = co.second.active = true;
+        co.second.channel = channel;
+        co.second.bw = co.peerBw = 80;
+        co.second.rxMask = 0x81;
+        memcpy(co.second.mac, cameraWcid ? other : dst, 6);
+        if (!cameraWcid) {
+            memcpy(co.peerMac, other, 6);
+            co.peerBaState = MtkAwdl::PeerBaState::Failed;
+            co.peerBaRxActiveTidMask = 0;
+            co.llwBa.fallback = true;
+        }
+    }
     IOSkywalkPacket packet, *ptr = &packet;
     auto *eth = packet.bytes;
     memcpy(eth,dst,6);
@@ -192,6 +210,8 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
         }
         s.servicePeers.noteDelivery(dst,channel,nowUS);
         s.submitVisitPlan(&radio,slots,false,nowUS);
+        assert(radio.intent.llwGeneration == s.servicePeers.binding.generation);
+        assert(!memcmp(radio.intent.llwPeer, dst, 6));
         if (s.currentSessionPlan.matchesOwner(other)) {
             ++shared;
             assert(!memcmp(s.timingPeer,other,6));
@@ -199,15 +219,18 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
         }
         if (i) submit();
         co.peerLastDataAckUS = nowUS;
+        if (dual) co.second.lastAckUS = nowUS;
         radio.counts = co;
         s.serviceData(&radio,nowUS);
         assert(!s.dataQueued && radio.sent.size()==i+1);
         assert(!memcmp(radio.lastFrame.data()+4,dst,6));
-        if (cameraWcid || !shared) assert(radio.lastFrame[24]==7);
+        if (cameraWcid || dual || !shared) assert(radio.lastFrame[24]==7);
         else assert(radio.lastFrame[0]==0x08);
         nowUS+=20000;
     }
     assert(shared && s.llwSharedTx==shared && !s.llwSkipped && !llw.txDrop);
+    assert(s.llwSecondTid7 == (dual && !cameraWcid ? 600u : 0u));
+    assert(s.llwTid7 == (dual || cameraWcid ? 600u : 600u - shared));
     assert(llw.buffers.returned==600 && !s.visitRequests);
     assert(s.currentSessionPlan.matchesOwner(other) && !memcmp(s.timingPeer,other,6));
     // Sharing ends if the radio leaves home between submission and dispatch.
@@ -231,13 +254,107 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
     assert(llw.rejects.owner==1 && !s.dataQueued);
 }
 
+static void independentStations() {
+    const uint8_t other[6] = {6,6,6,6,6,6};
+    AirportItlwm radio;
+    MtkAWDLInterface s;
+    auto &co = radio.counts;
+    co.dualWcid = co.peerWcidActive = co.second.active = true;
+    co.second.channel = co.peerChannel = 157;
+    co.second.bw = co.peerBw = 80;
+    co.second.rxMask = co.peerBaRxActiveTidMask = 0x81;
+    co.second.lastAckUS = co.peerLastDataAckUS = nowUS;
+    memcpy(co.peerMac, other, 6);
+    memcpy(co.second.mac, dst, 6);
+    s.currentSessionPlan = MtkAwdl::buildSessionPlan(s.buildRadioProfile(),true,false,0,false);
+    s.llwSequence = 4095;
+    s.llwSecondSequence = 30;
+    auto send = [&](const uint8_t *peer, int sequence) {
+        s.enqueue();
+        auto &p = s.dataFrames[s.dataHead];
+        p.length = 62;
+        p.lowLatency = true;
+        ++s.llwQueued;
+        memcpy(p.bytes, peer, 6);
+        p.bytes[19] = p.bytes[59] = 8;
+        p.bytes[20] = 17;
+        p.bytes[22] = p.bytes[38] = 0xfd;
+        p.bytes[54] = 10; p.bytes[56] = 11;
+        s.dataActivity.note(peer,nowUS);
+        s.serviceData(&radio,nowUS);
+        assert(!s.dataQueued && !s.llwQueued && !s.llwSkipped);
+        const auto *frame = radio.lastFrame.data();
+        assert(!memcmp(frame+4,peer,6));
+        if (sequence < 0) assert(frame[0] == 0x08);
+        else assert(frame[0] == 0x88 && frame[24] == 7 &&
+                    (ItlAWDL::read16(frame+22) >> 4) == sequence);
+    };
+    send(dst,30);
+    send(other,4095);
+    co.second.llwFallback = true;
+    send(dst,-1);
+    send(other,0);
+    co.second.llwFallback = false;
+    co.second.rxMask = 0;
+    send(dst,-1);
+    co.second.rxMask = 1;
+    co.second.channel = 149;
+    send(dst,-1);
+    co.second.channel = 157;
+    co.second.bw = 20;
+    send(dst,-1);
+    co.second.bw = 80;
+    co.dualWcid = false;
+    send(dst,-1);
+    co.dualWcid = true;
+    co.second.active = false;
+    send(dst,-1);
+    co.second.active = true;
+    s.currentSessionPlan.policy.mode = MtkAwdl::SessionMode::OffChannelSession;
+    send(dst,-1);
+    send(other,1);
+    s.currentSessionPlan.policy.mode = MtkAwdl::SessionMode::HomeSession;
+    send(dst,31);
+    assert(s.llwSecondTid7 == 2 && s.llwTid7 == 5);
+
+    // At 80 MHz the second station's BA window is 2 * 4. A larger
+    // agreement on the timing peer must not let this packet bypass it.
+    s.currentSessionPlan.hasOwner = true;
+    memcpy(s.currentSessionPlan.ownerMac, other, 6);
+    s.bindTimingPeer(other,nowUS);
+    co.second.ba = co.peerBaState = MtkAwdl::PeerBaState::Active;
+    co.peerBaWinSize = 64;
+    co.peerBaAmsdu = true;
+    co.second.window = 4;
+    co.dataInFlight = 8;
+    s.enqueue();
+    s.serviceData(&radio,nowUS);
+    assert(s.dataQueued == 1);
+    co.dataInFlight = 7;
+    s.serviceData(&radio,nowUS);
+    assert(!s.dataQueued && radio.lastFrame[24] == 0);
+    assert(!memcmp(s.timingPeer,other,6));
+
+    // A cached secondary must never be selected on an away visit.
+    co.second.channel = radio.physical = 149;
+    co.dataInFlight = 0;
+    co.visitTxUntil = nowUS + 100000;
+    s.currentSessionPlan.hasOwner = false;
+    s.radioChanged(&radio);
+    assert(s.visiting);
+    send(dst,-1);
+}
+
 int main() {
     for (auto ch : {149,157}) {
         concurrentHomePeers(ch,1,true);
         concurrentHomePeers(ch,9,true);
         concurrentHomePeers(ch,9,false);
+        concurrentHomePeers(ch,9,true,true);
+        concurrentHomePeers(ch,9,false,true);
     }
     nowUS=20000000;
+    independentStations();
     for (bool mixed : {false,true}) {
         AirportItlwm camera;
         MtkAWDLInterface stream;

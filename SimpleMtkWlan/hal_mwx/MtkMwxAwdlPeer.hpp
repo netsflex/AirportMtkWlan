@@ -7,6 +7,7 @@
 namespace MwxAwdlPeer {
 
 constexpr uint16_t wcid = MWX_WTBL_STA - 1;
+constexpr uint16_t secondWcid = wcid - 1;
 constexpr uint16_t bmcWcid = MWX_WTBL_RESERVED - 1;
 constexpr uint8_t bssIndex = HW_BSSID_1;
 // Connac2 uses the local STA role for an inactive client BSS and the
@@ -14,19 +15,22 @@ constexpr uint8_t bssIndex = HW_BSSID_1;
 constexpr uint32_t bssConnectionType = STA_TYPE_STA | NETWORK_INFRA;
 constexpr uint32_t peerConnectionType = STA_TYPE_AP | NETWORK_INFRA;
 
-static_assert(wcid > 1 && wcid < bmcWcid && bmcWcid < MWX_WTBL_RESERVED,
-    "AWDL peer and BSS WCIDs must occupy separate reserved entries");
+static_assert(secondWcid > 1 && secondWcid < wcid && wcid < bmcWcid && bmcWcid < MWX_WTBL_RESERVED,
+    "AWDL stations and BSS must occupy separate WCIDs");
 static_assert(bssIndex < MWX_MAX_INTERFACES, "AWDL BSS index exceeds firmware range");
 
-constexpr uint16_t infraNodeWcid(uint32_t ordinal) {
-    return 1 + ordinal % (wcid - 1);
+// Every node allocation touches the WTBL, even before association. Reserve
+// both indices for the lifetime of a dual-station device, including scans.
+constexpr uint16_t infraNodeWcid(uint32_t ordinal, bool dual = false) {
+    return 1 + ordinal % ((dual ? secondWcid : wcid) - 1);
 }
 
 constexpr bool slotConflict(uint8_t infraBss, uint8_t infraOmac,
-                            uint16_t infraVifWcid, uint16_t infraApWcid) {
+                            uint16_t infraVifWcid, uint16_t infraApWcid, bool dual = false) {
     return infraBss == bssIndex || infraOmac == HW_BSSID_1 ||
         infraVifWcid == wcid || infraVifWcid == bmcWcid ||
-        infraApWcid == wcid || infraApWcid == bmcWcid;
+        infraApWcid == wcid || infraApWcid == bmcWcid ||
+        (dual && (infraVifWcid == secondWcid || infraApWcid == secondWcid));
 }
 
 enum class FailStep : uint8_t {
@@ -118,7 +122,7 @@ struct StationConfig {
     bool matchingSco = false;
     bool twoStage = false;
     bool bssConnected = false;  // UNI_BSS_INFO_BASIC conn_state=0 + bcn=100 + dtim=1 + STA_REC_BASIC aid=1
-    bool apRole = false;        // AP-role BSS (STA_TYPE_AP) + STA-role peer (STA_TYPE_STA), conn_state=0, aid=1
+    bool apRole = false;        // Shared AP-role BSS with an independent AID for each station.
     uint8_t raFixed = 0;        // 0=auto, 1=UNI MCS7, 2=UNI MCS8, 3=UNI MCS9, 4=EXT MCS9
     bool txAmsdu = false;       // Hardware TX A-MSDU in A-MPDU (3839 B, STA_REC_HW_AMSDU + ADDBA A-MSDU)
 
@@ -233,9 +237,21 @@ inline void append(uint8_t *&out, const Record &record) {
 
 enum class StationUpdate : uint8_t { Create, Associate, Remove };
 
+inline sta_req_hdr stationHeader(uint16_t stationWcid, uint16_t tlvs = 1) {
+    sta_req_hdr header = {};
+    header.bss_idx = bssIndex;
+    header.wlan_idx_lo = stationWcid & 0xff;
+    header.wlan_idx_hi = stationWcid >> 8;
+    header.tlv_num = htole16(tlvs);
+    header.is_tlv_append = 1;
+    header.muar_idx = HW_BSSID_1;
+    return header;
+}
+
 inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_t *mac,
                                   uint8_t channel, bool twoStreams, StationUpdate update,
-                                  ChannelWidth width, StationConfig config, const HeStation *he = nullptr) {
+                                  ChannelWidth width, StationConfig config, const HeStation *he = nullptr,
+                                  uint16_t stationWcid = wcid) {
     const bool enable = update != StationUpdate::Remove;
     const bool create = update == StationUpdate::Create;
     const bool associate = update == StationUpdate::Associate;
@@ -245,13 +261,8 @@ inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_
     const bool fullStation = enable && !(create && config.twoStage);
     const bool wtblPhy = create && !config.twoStage;
     auto *out = buffer;
-    sta_req_hdr header = {};
-    header.bss_idx = bssIndex;
-    header.wlan_idx_lo = wcid & 0xff;
-    header.wlan_idx_hi = wcid >> 8;
-    header.tlv_num = htole16(1 + (fullStation ? 4 + unsigned(vht) + unsigned(config.txAmsdu != 0) + (he ? 2 : 0) : 0) + unsigned(!associate));
-    header.is_tlv_append = 1;
-    header.muar_idx = HW_BSSID_1;
+    const auto header = stationHeader(stationWcid, 1 + unsigned(!associate) +
+        (fullStation ? 4 + unsigned(vht) + unsigned(config.txAmsdu != 0) + (he ? 2 : 0) : 0));
     append(out, header);
 
     sta_rec_basic basic = {htole16(STA_REC_BASIC), htole16(sizeof(basic))};
@@ -259,7 +270,7 @@ inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_
     basic.conn_state = enable ? CONN_STATE_PORT_SECURE : CONN_STATE_DISCONNECT;
     basic.qos = enable;
     if (enable && (config.bssConnected || config.apRole) && (!create || !config.twoStage))
-        basic.aid = htole16(1);
+        basic.aid = htole16(config.apRole && stationWcid == secondWcid ? 2 : 1);
     memcpy(basic.peer_addr, mac, sizeof(basic.peer_addr));
     basic.extra_info = htole16(EXTRA_INFO_VER | (create ? EXTRA_INFO_NEW : 0));
     append(out, basic);
@@ -593,17 +604,6 @@ inline uint32_t txSequenceFlags(uint32_t txd3, uint16_t sequence, bool hardwareS
     return hardwareSequence ? txd3 : txd3 | MT_TXD3_SN_VALID | (uint32_t(sequence & 0xfff) << 16);
 }
 
-inline sta_req_hdr baRequestHeader() {
-    sta_req_hdr header = {};
-    header.bss_idx = bssIndex;
-    header.wlan_idx_lo = wcid & 0xff;
-    header.wlan_idx_hi = wcid >> 8;
-    header.tlv_num = htole16(1);
-    header.is_tlv_append = 1;
-    header.muar_idx = HW_BSSID_1;
-    return header;
-}
-
 struct WtblBaRequest {
     sta_req_hdr header;
     sta_rec_wtbl wtbl;
@@ -611,9 +611,10 @@ struct WtblBaRequest {
 } __packed;
 
 inline WtblBaRequest makeWtblBa(uint16_t ssn, uint16_t window, bool enable,
-                                uint8_t tid = 0, const uint8_t *recipientPeer = nullptr) {
+                                uint8_t tid = 0, const uint8_t *recipientPeer = nullptr,
+                                uint16_t stationWcid = wcid) {
     WtblBaRequest request = {};
-    request.header = baRequestHeader();
+    request.header = stationHeader(stationWcid);
     request.wtbl.tag = htole16(STA_REC_WTBL);
     request.wtbl.len = htole16(sizeof(request.wtbl) + sizeof(request.ba));
     request.wtbl.wlan_idx_lo = request.header.wlan_idx_lo;
@@ -644,9 +645,10 @@ struct StaBaRequest {
 } __packed;
 
 inline StaBaRequest makeStaBa(uint16_t ssn, uint16_t window, bool enable,
-                              uint8_t tid = 0, bool recipient = false, bool amsdu = false) {
+                              uint8_t tid = 0, bool recipient = false, bool amsdu = false,
+                              uint16_t stationWcid = wcid) {
     StaBaRequest request = {};
-    request.header = baRequestHeader();
+    request.header = stationHeader(stationWcid);
     request.ba.tag = htole16(STA_REC_BA);
     request.ba.len = htole16(sizeof(request.ba));
     request.ba.tid = tid;
@@ -689,9 +691,10 @@ struct RaFixedRequest {
     } __packed ra;
 } __packed;
 
-inline RaFixedRequest makeRaFixedRequest(uint8_t channel, bool twoStreams, ChannelWidth width, uint8_t raFixed) {
+inline RaFixedRequest makeRaFixedRequest(uint8_t channel, bool twoStreams, ChannelWidth width,
+                                          uint8_t raFixed, uint16_t stationWcid = wcid) {
     RaFixedRequest req = {};
-    req.header = baRequestHeader();
+    req.header = stationHeader(stationWcid);
     req.ra.tag = htole16(staRecRaUpdateTag);
     req.ra.len = htole16(sizeof(req.ra));
     req.ra.field = htole32(rateParamFixed);
@@ -764,12 +767,17 @@ struct LlwRxHandoff {
 };
 
 struct Slot {
+    struct {
+        uint8_t idx, fails, consec_fails;
+        uint16_t acks, window, hold;
+    } rate;
     uint8_t mac[IEEE80211_ADDR_LEN];
     uint8_t channel;
     ChannelWidth width;
     bool bssMayExist;
     bool staMayExist;
     bool active;
+    uint32_t generation;
     uint32_t inFlight;
     TxBa ba;
     LlwBa llw;
@@ -844,7 +852,7 @@ struct Slot {
     // MCU commands may time out after applying the update. Keep ownership until
     // a confirmed delete or a firmware reload, including on partial setup.
     template <typename Firmware>
-    Failure remove(Firmware &firmware) {
+    Failure removeStation(Firmware &firmware) {
         active = false;
         ba.stop(PeerBaState::Idle);
         llw.tx.stop(PeerBaState::Idle);
@@ -872,6 +880,16 @@ struct Slot {
             if (error) return {FailStep::StaRemove, error};
             staMayExist = false;
         }
+        // The primary slot retains the radio configuration until the last
+        // station leaves. The secondary slot never owns the BSS.
+        if (!bssMayExist) channel = 0;
+        return {};
+    }
+
+    template <typename Firmware>
+    Failure remove(Firmware &firmware) {
+        const auto cleanup = removeStation(firmware);
+        if (cleanup) return cleanup;
         if (bssMayExist) {
             const auto error = firmware.bss(mac, channel, false);
             if (error) return {FailStep::BssRemove, error};
@@ -881,12 +899,40 @@ struct Slot {
         return {};
     }
 
+    // Both stations share one AP-role BSS. A station-only transaction may
+    // never retune that BSS or clear the other station's agreements.
+    template <typename Firmware>
+    Failure replaceStation(Firmware &firmware, const uint8_t *destination,
+                           uint8_t newChannel, ChannelWidth newWidth) {
+        if (newChannel && ((bssMayExist && (channel != newChannel || width != newWidth)) ||
+                           !firmware.canInstall(newChannel)))
+            return {FailStep::GuardConflict, EBUSY};
+        const auto cleanup = removeStation(firmware);
+        if (cleanup || !newChannel || !firmware.canInstall(newChannel))
+            return cleanup;
+        prepareStation(destination, newChannel, newWidth);
+        return addStation(firmware);
+    }
+
     template <typename Firmware>
     Failure replace(Firmware &firmware, const uint8_t *destination, uint8_t newChannel, ChannelWidth newWidth = {}) {
         const auto cleanup = remove(firmware);
         if (cleanup || !newChannel || !firmware.canInstall(newChannel))
             return cleanup;
 
+        prepareStation(destination, newChannel, newWidth);
+        bssMayExist = true;
+        const auto bssError = firmware.bss(mac, channel, true);
+        if (bssError) return {FailStep::BssAdd, bssError};
+        if (!firmware.canInstall(channel)) return {};
+        const auto rlmError = firmware.rlm(channel, width);
+        if (rlmError) return {FailStep::BssRlm, rlmError};
+        if (!firmware.canInstall(channel)) return {};
+        return addStation(firmware);
+    }
+
+private:
+    void prepareStation(const uint8_t *destination, uint8_t newChannel, ChannelWidth newWidth) {
         ba = {};
         llw = {};
         for (auto &session : rxBa)
@@ -896,13 +942,12 @@ struct Slot {
         channel = newChannel;
         width = newWidth;
         memcpy(mac, destination, sizeof(mac));
-        bssMayExist = true;
-        const auto bssError = firmware.bss(mac, channel, true);
-        if (bssError) return {FailStep::BssAdd, bssError};
-        if (!firmware.canInstall(channel)) return {};
-        const auto rlmError = firmware.rlm(channel, width);
-        if (rlmError) return {FailStep::BssRlm, rlmError};
-        if (!firmware.canInstall(channel)) return {};
+    }
+
+    template <typename Firmware>
+    Failure addStation(Firmware &firmware) {
+        // A completion can still belong to the previous occupant of this WCID.
+        if (!++generation) ++generation;
         staMayExist = true;
         const auto staError = firmware.station(mac, channel, StationUpdate::Create, width);
         if (staError) return {FailStep::StaAdd, staError};

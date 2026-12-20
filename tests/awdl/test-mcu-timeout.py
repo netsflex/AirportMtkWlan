@@ -1,4 +1,4 @@
-"""向实际 MCU 等待、peer 安装和 BA 事务注入超时。"""
+"""Inject timeouts and ownership changes into the MCU, station and BA paths."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,12 +17,11 @@ methods = [
     "\n".join(line for line in he_flags if line.startswith("#define IEEE80211_HE_") and "CAP" in line),
     section("static inline uint8_t\nyy_he_bits(", "static void\nmwx_yy_sta_he_tlv("),
     section("static uint8_t\nmwx_mcu_next_seq(", "int\nmwx_mcu_send_mbuf("),
-    section("static constexpr uint64_t awdlPeerRetryUS", "static uint32_t\tmwx_awdl_send_command"),
+    section("static inline MwxAwdlPeer::Slot &\nmwx_awdl_slot(", "static uint32_t\tmwx_awdl_send_command"),
     section("int\nmwx_mcu_wait_resp_int(", "int\nmwx_mcu_wait_resp_msg("),
     section("static uint32_t\nmwx_awdl_send_command(", "#endif"),
     section("static bool\nmwx_awdl_peer_radio_ready(", "static void\nmwx_awdl_peer_unlock("),
-    section("static void\nmwx_awdl_observe_he(", "static void\nmwx_awdl_request_peer("),
-    section("static void\nmwx_awdl_peer_task(", "static int\nmwx_awdl_peer_shutdown("),
+    section("static void\nmwx_awdl_observe_he(", "static void\nmwx_awdl_ba_error("),
 ]
 with tempfile.TemporaryDirectory(dir=root / "build", prefix="awdl-timeout-") as tmp:
     out = Path(tmp)

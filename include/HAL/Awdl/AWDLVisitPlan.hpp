@@ -201,6 +201,8 @@ struct VisitIntent {
     uint8_t ownerMac[6] = {};
     bool hasOwner = false;
     bool guardServicePeers = false;
+    uint8_t llwPeer[6] = {};
+    uint32_t llwGeneration = 0;
 };
 
 inline bool discoveryBoostActive(const uint8_t (&slots)[16], uint8_t infraChannel, bool twoGHz,

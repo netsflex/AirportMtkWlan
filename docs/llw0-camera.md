@@ -38,7 +38,17 @@ On a permitted 5 GHz home channel in `HomeOnly` or `HomeSession`, a second peer 
 - A validated native unicast MI request can precede registration. It still needs recent home-channel evidence. A cache entry by itself is insufficient.
 - Evidence expires after 1.5 seconds. Channel transitions, off-channel visits and restricted channels cannot use the sharing exception. Shared traffic cannot request a visit or rebind the timing peer.
 
-The dedicated WCID and BA agreements belong to one hardware peer. Shared LLW traffic uses TID 7 only when the hardware peer matches and QoS is available. While service tracking is active, the firmware worker rechecks replacement eligibility before DELBA and verifies ownership between installation steps.
+Shared LLW traffic uses TID 7 only when the destination has an eligible hardware station and QoS is available. While service tracking is active, the firmware worker rechecks replacement eligibility before DELBA and verifies ownership between installation steps.
+
+### Experimental dual WCID on MT7922
+
+On Tahoe, `-mtkllw` enables a second station on MT7922 by default in this build. Add `amtk_awdl_dual=0` to keep the single-station path, including the original infrastructure allocation range. Other chips and configurations without LLW keep that range.
+
+The first peer uses WCID 14. A live LLW binding and a second eligible peer on the same 5 GHz home channel can use WCID 13. Both share the AP-role AWDL BSS, channel width and center frequency. Infrastructure nodes use indices 1 through 12 while dual WCID is enabled. The second station uses VHT and does not inherit the first peer's HE capabilities. The driver tracks Block Ack agreements, sequence numbers, RX reordering and TX completions separately.
+
+The timing owner still controls visits. The secondary cannot schedule a visit or transmit on the away channel. Retuning the shared BSS first requires confirmed secondary removal. If that fails, the driver defers the retune. A rejected second station leaves the first station usable. Idle cleanup allows a remaining peer to return to the original path after LLW ends.
+
+`MtkAwdlDualWcid` reports the feature switch, secondary TX eligibility, channel, bandwidth, BA state and cumulative station operations. A rising `add` count records a completed install. `active=0` during a visit may reflect scheduling. Check `remove` and `errors` before inferring teardown. `MtkLLWAudio.secondTid7` counts LLW frames submitted on the secondary. It can stay at zero when the LLW peer holds WCID 14. These counters do not establish media delivery.
 
 ### Single-station baseline
 
@@ -49,7 +59,7 @@ The host test in `tests/awdl/test-peer-channel-tx.py` models 600 LLW submissions
 ## Verification
 
 ```sh
-ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Peers|Rejects|Skips|Ba7|Negotiation)|Awdl(PeerControlEnabled|PeerCache|UnicastMI))" ='
+ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Peers|Rejects|Skips|Ba7|Negotiation)|Awdl(DualWcid|PeerControlEnabled|PeerCache|UnicastMI))" ='
 netstat -ibn | grep -E '^(llw0|awdl0) .*<Link'
 ```
 
