@@ -13886,9 +13886,8 @@ mwx_awdl_request_peer(struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
 	const uint64_t nowUS = mwx_now_us();
 	if (sc->sc_offchan.phase == Phase::Away && nowUS + 15000ULL > sc->sc_offchan.visitEnd)
 		return;
-	// A rejected secondary must not prevent the original station path
-	// from serving the owner after the old peer's protection expires.
-	const bool fallback = sc->sc_awdl_second_retry_us && sc->sc_offchan.matchesOwner(mac) &&
+	// Allow single-station fallback only while secondary setup is backed off.
+	const bool fallback = nowUS < sc->sc_awdl_second_retry_us && sc->sc_offchan.matchesOwner(mac) &&
 	    firmware.canReplace(channel, nowUS) && !sc->sc_awdl_second.hasRecentTraffic(nowUS);
 	const bool second = mwx_awdl_dual_candidate(sc, mac, channel) && !fallback;
 	if (second) {
@@ -13980,9 +13979,11 @@ mwx_awdl_second_idle(struct mwx_softc *sc, uint64_t now)
 	const auto &v = sc->sc_offchan;
 	const bool bound = v.llwGeneration && (slot.matchesPeer(v.llwPeer) ||
 	    (sc->sc_awdl_peer.matchesPeer(v.llwPeer) && v.matchesOwner(slot.mac)));
+	// A pending RX agreement cannot progress while the secondary is unscheduled.
+	const bool canService = mwx_awdl_use_second(sc, slot.mac, slot.channel);
 	if (!slot.staMayExist || v.phase != Phase::Home || sc->sc_offchan_bgscan ||
 	    slot.inFlight || now < sc->sc_awdl_second_retry_us ||
-	    (slot.active && (bound || slot.hasRecentTraffic(now)))) {
+	    (slot.active && (bound || slot.hasRecentTraffic(now, canService)))) {
 		sc->sc_awdl_second_idle_us = 0;
 		return false;
 	}
@@ -14075,7 +14076,9 @@ mwx_awdl_peer_task(void *arg)
 		const bool keepSecond = sc->sc_awdl_second.active && mwx_awdl_second_home(sc, channel) &&
 		    !sc->sc_awdl_second.matchesPeer(mac) && !(peerWidth != sc->sc_awdl_second.width);
 		if (!keepSecond && sc->sc_awdl_second.staMayExist) {
-			if (mwx_awdl_remove_second(sc, channel) || (channel && !firmware.canInstall(channel))) {
+			// A rejected delete must not trigger an MCU retry on every packet.
+			if ((channel && mwx_now_us() < sc->sc_awdl_second_retry_us) ||
+			    mwx_awdl_remove_second(sc, channel) || (channel && !firmware.canInstall(channel))) {
 				cancelPending();
 				mwx_awdl_peer_unlock(sc);
 				return kIOReturnSuccess;

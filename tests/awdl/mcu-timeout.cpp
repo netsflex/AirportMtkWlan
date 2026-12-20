@@ -659,6 +659,45 @@ static void testDualRetirement() {
     assert(sc.sc_awdl_peer.matches(secondMac, 157));
 }
 
+static void testDualIdlePendingBa() {
+    constexpr auto grace = MwxAwdlPeer::Slot::stickyGraceUS;
+    for (bool reply : {false, true}) {
+        DualFixture f(true);
+        auto &sc = f.sc;
+        f.install();
+        auto &v = sc.sc_offchan;
+        auto &rx = sc.sc_awdl_second.rxBa[7];
+        rx.pending = !reply;
+        rx.active = rx.responsePending = reply;
+        v.llwGeneration = 0;
+        // A serviceable agreement and recent traffic both protect the slot.
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        v.sessionMode = MtkAwdl::SessionMode::Discovery;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace;
+        sc.sc_awdl_second.lastDataRxUS = now;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace - 1;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        ++now;
+        assert(mwx_awdl_second_idle(&sc, now));
+        // Recheck the binding if it returns before the queued work runs.
+        v.llwGeneration = 18;
+        mwx_awdl_peer_task(&sc);
+        assert(sc.sc_awdl_second.active && !sent);
+        v.llwGeneration = 0;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace;
+        mwx_awdl_peer_task(&sc);
+        assert(!sc.sc_awdl_second.staMayExist && !rx.pending && !rx.responsePending);
+        assert(sc.sc_awdl_peer.ba.active() && sent == 1);
+    }
+}
+
 static void testDualFallback() {
     DualFixture f(true);
     auto &sc = f.sc;
@@ -673,6 +712,52 @@ static void testDualFallback() {
     mwx_awdl_peer_task(&sc);
     assert(sc.sc_awdl_peer.matches(secondMac, 157) && !sc.sc_awdl_second.active);
     rejectAt = 0;
+
+    // At the deadline the owner can retry the secondary without evicting LLW.
+    DualFixture retry(true);
+    auto &next = retry.sc;
+    retry.queue();
+    rejectAt = 1;
+    mwx_awdl_peer_task(&next);
+    assert(sent == 2 && !next.sc_awdl_second.staMayExist);
+    rejectAt = 0;
+    now += awdlPeerRetryUS;
+    retry.queue();
+    mwx_awdl_peer_task(&next);
+    assert(next.sc_awdl_second.matches(secondMac, 157) && next.sc_awdl_peer.ba.active());
+    assert(next.sc_awdl_peer.matchesPeer(next.sc_offchan.llwPeer));
+    assert(!next.sc_awdl_completions.peerWcidEvicts && sent == 4);
+}
+
+static void testDualDeleteBackoff() {
+    for (bool shutdown : {false, true}) {
+        DualFixture f;
+        auto &sc = f.sc;
+        f.install();
+        sc.sc_awdl_width = {CMD_CBW_40MHZ, 159};
+        auto retune = [&]() {
+            mwx_awdl_request_peer(&sc, sc.sc_awdl_peer.mac, 157);
+            mwx_awdl_peer_task(&sc);
+        };
+        rejectAt = 1;
+        retune();
+        assert(sent == 1 && sc.sc_awdl_second.staMayExist && !mwx_awdl_retry_pending(&sc));
+        rejectAt = 0;
+        now += awdlPeerRetryUS - 1;
+        retune();
+        assert(sent == 1 && sc.sc_awdl_second.staMayExist && !sc.sc_awdl_peer_busy);
+        assert(sc.sc_awdl_peer.ba.active() && sc.sc_awdl_peer.width.mhz() == 80);
+        if (shutdown) {
+            assert(!mwx_awdl_peer_shutdown(&sc, true, true, 1));
+            assert(!sc.sc_awdl_dev_active && !sc.sc_awdl_peer.bssMayExist);
+        } else {
+            ++now;
+            retune();
+            assert(sc.sc_awdl_peer.ba.active() && sc.sc_awdl_peer.width.mhz() == 40);
+        }
+        assert(!sc.sc_awdl_second.staMayExist && sent == 4);
+        assert(requests[1][1] == MwxAwdlPeer::secondWcid);
+    }
 }
 
 static void testDualShutdown() {
@@ -701,7 +786,9 @@ int main() {
     testDualFailure();
     testDualShutdown();
     testDualRetirement();
+    testDualIdlePendingBa();
     testDualFallback();
+    testDualDeleteBackoff();
     testStalePeerRequest();
     testOffchannelPeerInstallAndPendingRxBa();
     testBssHeTimeout();

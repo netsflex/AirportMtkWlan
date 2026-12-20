@@ -830,12 +830,12 @@ struct Slot {
              (homeChannel && currentChannel == homeChannel && width.code == homeWidthCode));
     }
 
-    bool hasRecentTraffic(uint64_t nowUS) const {
+    bool hasRecentTraffic(uint64_t nowUS, bool protectPendingRx = true) const {
         if (!active)
             return false;
         uint64_t lastData = lastDataAckUS > lastDataRxUS ? lastDataAckUS : lastDataRxUS;
         for (const auto &session : rxBa) {
-            if (session.pending || session.responsePending)
+            if (protectPendingRx && (session.pending || session.responsePending))
                 return true;
             if (session.active && session.setupUS > lastData)
                 lastData = session.setupUS;
