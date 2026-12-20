@@ -72,7 +72,7 @@ struct mwx_softc {
         uint8_t mac[6];
         uint8_t channel;
         bool valid;
-    } sc_awdl_pending_rx_ba{}, sc_awdl_second_pending_rx_ba[MwxAwdlPeer::rxBaTids]{};
+    } sc_awdl_pending_rx_ba[MwxAwdlPeer::rxBaTids]{}, sc_awdl_second_pending_rx_ba[MwxAwdlPeer::rxBaTids]{};
     struct ieee80211_node { uint8_t ni_macaddr[6]{}; };
     struct { unsigned ic_state = 4, ic_caps = 0; ieee80211_node *ic_bss = nullptr; struct { uint16_t tx_mcs_80 = 0xfffa; } ic_he_mcs_nss_supp; struct { unsigned if_flags = IFF_RUNNING; } ic_if; } sc_ic;
     struct { uint8_t num_streams = 2, antenna_mask = 3; } sc_capa;
@@ -314,14 +314,15 @@ static void testOffchannelPeerInstallAndPendingRxBa() {
     now = 10000;
     sc.sc_offchan.visitEnd = now + 80000;
     sc.sc_awdl_peer_requested_channel = 149;
-    sc.sc_awdl_pending_rx_ba = {{7, 0, 42, 64, true, false}, {}, 149, true};
-    memcpy(sc.sc_awdl_pending_rx_ba.mac, sc.sc_awdl_peer_requested, 6);
+    auto &bulk = sc.sc_awdl_pending_rx_ba[0];
+    bulk = {{7, 0, 42, 64, true, false}, {}, 149, true};
+    memcpy(bulk.mac, sc.sc_awdl_peer_requested, 6);
     failAt = rejectAt = sent = 0; requests.clear();
     mwx_awdl_peer_task(&sc);
     assert(sc.sc_awdl_peer.active && sc.sc_awdl_peer.channel == 149);
     assert(sc.sc_awdl_peer.width.code == CMD_CBW_20MHZ && sc.sc_awdl_peer.width.mhz() == 20);
     assert(sc.sc_awdl_completions.peerBw == 20);
-    assert(!sc.sc_awdl_pending_rx_ba.valid);
+    assert(!bulk.valid);
     assert(sc.sc_awdl_peer.rxBa[0].pending && sc.sc_awdl_peer.rxBa[0].pendingRequest.ssn == 42);
     assert(sc.sc_awdl_ba_task == 0 && !resets && !ctl.count);
 
@@ -334,9 +335,22 @@ static void testOffchannelPeerInstallAndPendingRxBa() {
     dual.sc_offchan.enabled = true;
     dual.sc_offchan.phase = Phase::Home;
     dual.sc_awdl_peer_requested_channel = 157;
+    for (uint8_t tid : {0, 6, 7}) {
+        auto &req = dual.sc_awdl_pending_rx_ba[tid];
+        req = {{9, tid, uint16_t(70 + tid), 64, true, false}, {}, 157, true};
+        memcpy(req.mac, dual.sc_awdl_peer_requested, 6);
+        if (tid == 6) req.mac[1] ^= 1;
+    }
     sent = 0; requests.clear();
     mwx_awdl_peer_task(&dual);
     assert(dual.sc_awdl_peer.active && dual.sc_awdl_peer.width.code == CMD_CBW_80MHZ && dual.sc_awdl_he.requested);
+    assert(dual.sc_awdl_ba_task == 1 && !dual.sc_awdl_peer.rxBa[6].pending);
+    for (uint8_t tid : {0, 7}) {
+        auto &rx = dual.sc_awdl_peer.rxBa[tid];
+        assert(rx.pending && rx.pendingRequest.ssn == 70 + tid);
+        rx.pending = false;
+    }
+    for (const auto &req : dual.sc_awdl_pending_rx_ba) assert(!req.valid);
     dual.sc_awdl_peer.ba.state = MtkAwdl::PeerBaState::Active;
     dual.sc_offchan.phase = Phase::Away;
     dual.sc_offchan.away = 149;
@@ -366,15 +380,18 @@ static void testStalePeerRequest() {
     peer.active=peer.staMayExist=peer.bssMayExist=true;
     memcpy(peer.mac,other,6);
     peer.rxBa[7].active=true;
-    auto &pending=sc.sc_awdl_pending_rx_ba;
+    auto &pending=sc.sc_awdl_pending_rx_ba[0];
     pending.valid=true;
     pending.channel=157;
     memcpy(pending.mac,sc.sc_awdl_peer_requested,6);
+    sc.sc_awdl_pending_rx_ba[7] = pending;
+    sc.sc_awdl_pending_rx_ba[7].request.tid = 7;
     const auto delba=delbaSent;
     // The original peer became owner after the replacement request.
     sc.sc_offchan.setOwner(other);
     mwx_awdl_peer_task(&sc);
     assert(!pending.valid && !sent && delbaSent==delba && peer.matchesPeer(other));
+    assert(!sc.sc_awdl_pending_rx_ba[7].valid);
     // The original peer resumed receiving while the request was waiting.
     sc.sc_offchan.setOwner(sc.sc_awdl_peer_requested);
     sc.sc_awdl_peer_requested_channel=157;

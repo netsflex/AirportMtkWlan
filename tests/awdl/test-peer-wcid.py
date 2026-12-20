@@ -161,7 +161,7 @@ struct mwx_softc {
         uint8_t mac[6];
         uint8_t channel;
         bool valid;
-    } sc_awdl_pending_rx_ba, sc_awdl_second_pending_rx_ba[rxBaTids];
+    } sc_awdl_pending_rx_ba[rxBaTids], sc_awdl_second_pending_rx_ba[rxBaTids];
     int sc_nswq, sc_awdl_ba_task;
 };
 static bool peerRequestAllowed = false;
@@ -709,7 +709,7 @@ static void testAwayBaDecline()
     rxBaCommands.clear();
     assert(mwx_awdl_ba_rx(&sc, &packet, 149));
     assert(rxBaCommands == std::vector<int>{4} && c.peerBaRxAwayDeclines == declinesBefore + 1);
-    assert(!sc.sc_awdl_pending_rx_ba.valid);
+    assert(!sc.sc_awdl_pending_rx_ba[0].valid);
     sc.sc_awdl_peer.active = true;
     sc.sc_awdl_peer.channel = 149;
     memcpy(sc.sc_awdl_peer.mac, nextMac, 6);
@@ -727,8 +727,8 @@ static void testAwayBaDecline()
     const auto prevDeclines = c.peerBaRxAwayDeclines;
     buildBaRequest(frame, nextMac, firstMac, 33, 512);
     assert(mwx_awdl_ba_rx(&sc, &packet, 149));
-    assert(c.peerBaRxAwayDeclines == prevDeclines && sc.sc_awdl_pending_rx_ba.valid);
-    assert(sc.sc_awdl_pending_rx_ba.channel == 149 && sc.sc_awdl_pending_rx_ba.request.ssn == 512);
+    assert(c.peerBaRxAwayDeclines == prevDeclines && sc.sc_awdl_pending_rx_ba[0].valid);
+    assert(sc.sc_awdl_pending_rx_ba[0].channel == 149 && sc.sc_awdl_pending_rx_ba[0].request.ssn == 512);
     peerRequestAllowed = false;
 
     sc.sc_awdl_peer.active = true;
@@ -1718,11 +1718,25 @@ static void testDualStationRx()
     buildBaRequest(req, b.mac, firstMac, 2, 300, false, 0);
     assert(mwx_awdl_ba_rx(&sc, &p, 149));
     peerRequestAllowed = false;
-    assert(!sc.sc_awdl_pending_rx_ba.valid);
+    for (const auto &entry : sc.sc_awdl_pending_rx_ba) assert(!entry.valid);
     const auto &pending = sc.sc_awdl_second_pending_rx_ba;
     assert(pending[0].valid && pending[0].request.ssn == 300);
     assert(pending[7].valid && pending[7].request.ssn == 100 && !memcmp(pending[7].mac, b.mac, 6));
     for (auto &entry : sc.sc_awdl_second_pending_rx_ba) entry = {};
+    // The same interleaving must survive when LLW arrives first on WCID 14.
+    sc.sc_awdl_second_request_generation = 0;
+    peerRequestAllowed = true;
+    for (uint8_t tid : {7, 0, 7}) {
+        buildBaRequest(req, b.mac, firstMac, tid + 1, 200 + tid, false, tid);
+        assert(mwx_awdl_ba_rx(&sc, &p, 149));
+    }
+    peerRequestAllowed = false;
+    for (uint8_t tid : {0, 7}) {
+        const auto &entry = sc.sc_awdl_pending_rx_ba[tid];
+        assert(entry.valid && entry.request.ssn == 200 + tid && !memcmp(entry.mac, b.mac, 6));
+        assert(!sc.sc_awdl_second_pending_rx_ba[tid].valid);
+    }
+    for (auto &entry : sc.sc_awdl_pending_rx_ba) entry = {};
     sc.sc_awdl_peer_requested_channel = sc.sc_awdl_second_request_generation = 0;
     b.active = b.staMayExist = true;
     sc.sc_offchan.phase = Phase::Away;

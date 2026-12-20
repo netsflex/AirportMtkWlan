@@ -622,7 +622,8 @@ struct mwx_softc {
 		uint8_t mac[ETHER_ADDR_LEN];
 		uint8_t channel;
 		bool valid;
-	} sc_awdl_pending_rx_ba, sc_awdl_second_pending_rx_ba[MwxAwdlPeer::rxBaTids];
+	} sc_awdl_pending_rx_ba[MwxAwdlPeer::rxBaTids],
+	  sc_awdl_second_pending_rx_ba[MwxAwdlPeer::rxBaTids];
 	struct {
 		uint32_t total, chanMismatch, fragOrShort, peerFiltered, parseFail, noSync;
 		uint32_t tlv17Seen, tlv17BadIe, heFound;
@@ -1507,7 +1508,7 @@ mwx_init_hw(struct ifnet *ifp)
 	sc->sc_awdl_second_request_generation = 0;
 	for (auto &pending : sc->sc_awdl_second_pending_rx_ba) pending = {};
 	sc->sc_awdl_llw_sample_wcid = 0;
-	sc->sc_awdl_pending_rx_ba = {};
+	for (auto &pending : sc->sc_awdl_pending_rx_ba) pending = {};
 	sc->sc_awdl_peer_requested_channel = 0;
 	sc->sc_offchan_filter_bits = 0;
 	if (!sc->sc_offchan_initialized) {
@@ -7916,6 +7917,7 @@ mwx_init_hardware(struct mwx_softc *sc)
 	sc->sc_awdl_second_request_generation = 0;
 	for (auto &pending : sc->sc_awdl_second_pending_rx_ba) pending = {};
 	sc->sc_awdl_llw_sample_wcid = 0;
+	for (auto &pending : sc->sc_awdl_pending_rx_ba) pending = {};
 	sc->sc_awdl_he = {sc->sc_awdl_he.enabled};
 	sc->sc_awdl_peer_requested_channel = 0;
 	sc->sc_awdl_dev_active = false;
@@ -13640,8 +13642,8 @@ mwx_awdl_peer_error(struct mwx_softc *sc, MwxAwdlPeer::Failure failure)
 	sc->sc_awdl_peer_retry_us = mwx_now_us() + awdlPeerRetryUS;
 	const auto previous = sc->sc_awdl_peer_last_failure;
 	if (previous.step != failure.step || previous.code != failure.code)
-		IOLog("MTK AWDL: peer WCID %u step=%u err=%d\n",
-		    unsigned(MwxAwdlPeer::wcid), unsigned(failure.step), int32_t(failure.code));
+		IOLog("MTK AWDL: peer operation step=%u err=%d\n",
+		    unsigned(failure.step), int32_t(failure.code));
 	sc->sc_awdl_peer_last_failure = failure;
 }
 
@@ -13915,6 +13917,9 @@ mwx_awdl_request_peer(struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
 	}
 	if (sc->sc_awdl_second_request_generation || second)
 		for (auto &pending : sc->sc_awdl_second_pending_rx_ba) pending = {};
+	if (second || sc->sc_awdl_peer_requested_channel != channel ||
+	    !IEEE80211_ADDR_EQ(mac, sc->sc_awdl_peer_requested))
+		for (auto &pending : sc->sc_awdl_pending_rx_ba) pending = {};
 	sc->sc_awdl_second_request_generation = second ? sc->sc_offchan.llwGeneration : 0;
 	memcpy(sc->sc_awdl_peer_requested, mac, IEEE80211_ADDR_LEN);
 	sc->sc_awdl_peer_requested_channel = channel;
@@ -13922,6 +13927,28 @@ mwx_awdl_request_peer(struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
 		wakeup(&sc->sc_offchan);
 	else
 		task_add(sc->sc_nswq, &sc->sc_awdl_peer_task);
+}
+
+// Different TIDs may negotiate while a single station update waits for the MCU.
+static void
+mwx_awdl_flush_pending_rx_ba(struct mwx_softc *sc, bool second, uint8_t channel)
+{
+	auto &slot = mwx_awdl_slot(sc, second);
+	auto &requests = second ? sc->sc_awdl_second_pending_rx_ba : sc->sc_awdl_pending_rx_ba;
+	bool service = false;
+	for (auto &pending : requests) {
+		if (pending.valid && pending.channel == channel &&
+		    pending.request.tid < MwxAwdlPeer::rxBaTids &&
+		    slot.usableOnChannel(pending.mac, channel, sc->sc_offchan.enabled,
+		        sc->sc_awdl_tx_channel, sc->sc_awdl_width.code)) {
+			auto &rx = slot.rxBa[pending.request.tid];
+			rx.pendingRequest = pending.request;
+			rx.pending = service = true;
+		}
+		pending = {};
+	}
+	if (service && sc->sc_offchan.phase != Phase::Away)
+		task_add(sc->sc_nswq, &sc->sc_awdl_ba_task);
 }
 
 // The primary owns the common AP-role BSS. A second station never issues
@@ -13955,18 +13982,7 @@ mwx_awdl_install_second(struct mwx_softc *sc, const uint8_t *mac, uint8_t channe
 	sc->sc_awdl_second_retry_us = sc->sc_awdl_second_idle_us = 0;
 	++sc->sc_awdl_completions.secondAdds;
 	sc->sc_awdl_completions.baTrace.log(mwx_now_us(), "SADD", channel, width.mhz());
-	// TID 0 and TID 7 requests can both arrive during the same MCU wait.
-	bool service = false;
-	for (auto &pending : sc->sc_awdl_second_pending_rx_ba) {
-		if (pending.valid && pending.channel == channel && slot.matchesPeer(pending.mac) &&
-		    pending.request.tid < MwxAwdlPeer::rxBaTids) {
-			auto &rx = slot.rxBa[pending.request.tid];
-			rx.pendingRequest = pending.request;
-			rx.pending = service = true;
-		}
-		pending = {};
-	}
-	if (service) task_add(sc->sc_nswq, &sc->sc_awdl_ba_task);
+	mwx_awdl_flush_pending_rx_ba(sc, true, channel);
 }
 
 // Return an idle companion to the original single-station path. Keep a
@@ -14028,9 +14044,9 @@ mwx_awdl_peer_task(void *arg)
 		}
 		MwxAwdlPeerFirmware firmware{sc};
 		auto cancelPending = [&]() {
-			auto &pending = sc->sc_awdl_pending_rx_ba;
-			if (pending.valid && pending.channel == channel && !memcmp(pending.mac, mac, 6))
-				pending.valid = false;
+			for (auto &pending : sc->sc_awdl_pending_rx_ba)
+				if (pending.valid && pending.channel == channel && !memcmp(pending.mac, mac, 6))
+					pending = {};
 		};
 		// Recheck before DELBA. The old peer may have resumed while the
 		// request waited on sc_nswq, or the radio owner may have changed.
@@ -14042,20 +14058,6 @@ mwx_awdl_peer_task(void *arg)
 			}
 		}
 		sc->sc_awdl_peer_busy = true;
-		auto flushPendingRxBa = [&]() {
-			auto &pendingRx = sc->sc_awdl_pending_rx_ba;
-			if (pendingRx.valid &&
-			    slot.usableOnChannel(pendingRx.mac, pendingRx.channel, sc->sc_offchan.enabled,
-			        sc->sc_awdl_tx_channel, sc->sc_awdl_width.code) &&
-			    pendingRx.request.tid < MwxAwdlPeer::rxBaTids) {
-				auto &session = slot.rxBa[pendingRx.request.tid];
-				session.pendingRequest = pendingRx.request;
-				session.pending = true;
-				if (sc->sc_offchan.phase != Phase::Away)
-					task_add(sc->sc_nswq, &sc->sc_awdl_ba_task);
-			}
-			pendingRx.valid = false;
-		};
 		const bool onAwayNormal5G = sc->sc_offchan.phase == Phase::Away &&
 		    channel == sc->sc_offchan.away && sc->sc_offchan.normalSwitch && channel >= 36;
 		const auto peerWidth = (channel == sc->sc_awdl_tx_channel) ? sc->sc_awdl_width :
@@ -14066,7 +14068,7 @@ mwx_awdl_peer_task(void *arg)
 		    sc->sc_awdl_tx_channel, sc->sc_awdl_width.code, peerWidth.code)) {
 			if ((slot.channel == sc->sc_awdl_tx_channel && channel == sc->sc_awdl_tx_channel) || onAwayNormal5G)
 				firmware.upgradeHe();
-			flushPendingRxBa();
+			mwx_awdl_flush_pending_rx_ba(sc, false, channel);
 			mwx_awdl_peer_unlock(sc);
 			return kIOReturnSuccess;
 		}
@@ -14098,6 +14100,7 @@ mwx_awdl_peer_task(void *arg)
 				// Mark slot inactive so subsequent traffic goes through clean remove/replace
 				// instead of treating a half-committed BSS/STA pair as usable.
 				slot.active = false;
+				cancelPending();
 				mwx_awdl_peer_unlock(sc);
 				return kIOReturnSuccess;
 			}
@@ -14115,7 +14118,7 @@ mwx_awdl_peer_task(void *arg)
 					if (firmware.canInstall(channel))
 						firmware.upgradeHe();
 				}
-				flushPendingRxBa();
+				mwx_awdl_flush_pending_rx_ba(sc, false, channel);
 				mwx_awdl_peer_unlock(sc);
 				return kIOReturnSuccess;
 			}
@@ -14146,7 +14149,7 @@ mwx_awdl_peer_task(void *arg)
 			sc->sc_awdl_completions.baTrace.log(mwx_now_us(), "PEER", channel, slot.width.mhz());
 			if (channel == sc->sc_awdl_tx_channel || onAwayNormal5G)
 				firmware.upgradeHe();
-			flushPendingRxBa();
+			mwx_awdl_flush_pending_rx_ba(sc, false, channel);
 		}
 		sc->sc_awdl_completions.peerBw = slot.active ? slot.width.mhz() : 20;
 		if (slot.active && sc->sc_awdl_station_config.raFixed) {
@@ -14162,7 +14165,7 @@ mwx_awdl_peer_task(void *arg)
 			mwx_awdl_peer_error(sc, failure);
 		else if (slot.active && !sc->sc_awdl_second.staMayExist)
 			sc->sc_awdl_second_retry_us = 0;
-		if (firmware.candidate && !slot.active)
+		if (!slot.active)
 			cancelPending();
 		if (!slot.active && slot.bssMayExist && !sc->sc_resetting && failure.code != ETIMEDOUT) {
 			if (const auto cleanup = keepSecond ? slot.removeStation(firmware) : slot.remove(firmware))
@@ -14198,7 +14201,7 @@ mwx_awdl_peer_shutdown(struct mwx_softc *sc, bool firmwareReady, bool disableDev
 		sc->sc_awdl_peer_busy = true;
 		sc->sc_awdl_second_request_generation = 0;
 		for (auto &pending : sc->sc_awdl_second_pending_rx_ba) pending = {};
-		sc->sc_awdl_pending_rx_ba = {};
+		for (auto &pending : sc->sc_awdl_pending_rx_ba) pending = {};
 		sc->sc_awdl_peer_requested_channel = 0;
 		auto &slot = sc->sc_awdl_peer;
 		if (slot.active) {
@@ -15093,7 +15096,7 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 			if (request.tid == 7 && sc->sc_llw_timing.enabled)
 				sc->sc_llw_timing.event('P', mwx_now_us(), source, request.ssn, request.window, request.token);
 			auto &pending = mwx_awdl_second_pending(sc, source, channel) ?
-			    sc->sc_awdl_second_pending_rx_ba[request.tid] : sc->sc_awdl_pending_rx_ba;
+			    sc->sc_awdl_second_pending_rx_ba[request.tid] : sc->sc_awdl_pending_rx_ba[request.tid];
 			pending = {request, {}, channel, true};
 			memcpy(pending.mac, source, ETHER_ADDR_LEN);
 			return true;
@@ -15418,7 +15421,7 @@ uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windo
 		sc->sc_awdl_second.stopRxBa();
 		sc->sc_awdl_second_request_generation = 0;
 		for (auto &pending : sc->sc_awdl_second_pending_rx_ba) pending = {};
-		sc->sc_awdl_pending_rx_ba = {};
+		for (auto &pending : sc->sc_awdl_pending_rx_ba) pending = {};
 		MwxAwdlPeerFirmware firmware{sc};
 		MwxAwdlPeerFirmware other{sc};
 		other.second = true;
