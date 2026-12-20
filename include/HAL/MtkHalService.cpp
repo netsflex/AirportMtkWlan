@@ -28,16 +28,24 @@ OSDefineMetaClassAndAbstractStructors(MtkHalService, OSObject)
 bool MtkHalService::
 initWithController(IOEthernetController *controller, IOWorkLoop *workloop, IOCommandGate *commandGate)
 {
+    if (!controller || !workloop || !commandGate || this->controller)
+        return false;
+    inner_attr = lck_attr_alloc_init();
+    inner_gp_attr = lck_grp_attr_alloc_init();
+    if (inner_attr && inner_gp_attr)
+        inner_gp = lck_grp_alloc_init("simplemtkwlan_tsleep", inner_gp_attr);
+    if (inner_gp)
+        inner_lock = lck_mtx_alloc_init(inner_gp, inner_attr);
+    if (!inner_lock) {
+        releaseController();
+        return false;
+    }
     this->controller = controller;
     this->controller->retain();
     this->mainWorkLoop = workloop;
     this->mainWorkLoop->retain();
     this->mainCommandGate = commandGate;
     this->mainCommandGate->retain();
-    this->inner_attr = lck_attr_alloc_init();
-    this->inner_gp_attr = lck_grp_attr_alloc_init();
-    this->inner_gp = lck_grp_alloc_init("simplemtkwlan_tsleep", this->inner_gp_attr);
-    this->inner_lock = lck_mtx_alloc_init(this->inner_gp, this->inner_attr);
     return true;
 }
 

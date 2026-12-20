@@ -176,6 +176,7 @@ public:
     virtual SInt32 apple80211SkywalkRequest(UInt,int,IO80211SkywalkInterface *,void *,void *) AIRPORT_LEGACY_OVERRIDE;
 
     bool createMediumTables(const IONetworkMedium **primary);
+    void stopControllerTimers();
     void releaseAll();
     /*
      * macOS (Apple80211's _isInfraInterface, used by airportd and the installer)
@@ -289,7 +290,6 @@ public:
     IOInterruptEventSource* fInterrupt;
     IOTimerEventSource *watchdogTimer;
     IOPCIDevice *pciNub;
-    IONetworkStats *fpNetStats;
     AirportItlwmEthernetInterface *bsdInterface;
     #ifdef AIRPORT_WCL
     IO80211InfraInterface *fNetIf;
