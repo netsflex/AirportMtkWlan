@@ -45,28 +45,29 @@ struct ServicePeers {
         return peer ? peer->generation : 0;
     }
 
+    // AWDL registrations outlive the companion. Retire only the old
+    // binding's generation and delivery evidence.
+    bool retireBinding() {
+        if (!binding.generation) return false;
+        const auto next = nextGeneration();
+        for (auto &s : services) {
+            if (!s.peer.matches(binding.mac)) continue;
+            s.peer.generation = next;
+            s.peer.rxUS = 0;
+            s.peer.rxChannel = 0;
+        }
+        binding = {};
+        return true;
+    }
+
     // A late disable for the previous peer must not tear down its successor.
     bool bind(const uint8_t *mac, bool enabled) {
         const bool valid = electionAddress(mac);
-        if (!enabled) {
-            if (!binding.generation || (valid && !binding.matches(mac))) return false;
-        } else if (!valid || binding.matches(mac)) {
-            return false;
-        }
-        if (binding.generation) {
-            const auto next = nextGeneration();
-            for (auto &s : services) {
-                if (!s.peer.matches(binding.mac)) continue;
-                s.peer.generation = next;
-                s.peer.rxUS = 0;
-                s.peer.rxChannel = 0;
-            }
-        }
-        binding = {};
-        if (enabled) {
-            memcpy(binding.mac, mac, 6);
-            binding.generation = nextGeneration();
-        }
+        if (!enabled) return (!valid || binding.matches(mac)) && retireBinding();
+        if (!valid || binding.matches(mac)) return false;
+        retireBinding();
+        memcpy(binding.mac, mac, 6);
+        binding.generation = nextGeneration();
         return true;
     }
 

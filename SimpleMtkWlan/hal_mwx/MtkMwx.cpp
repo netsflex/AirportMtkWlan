@@ -14453,7 +14453,8 @@ mwx_awdl_rx_ba_service(struct mwx_softc *sc, const MwxAwdlPeerFirmware &firmware
 	const int sendErr = mwx_awdl_ba_send(sc, node, response, sizeof(response), visitChannel);
 	if (sendErr == 0 && !status) {
 		++sc->sc_awdl_completions.peerBaRxRespSent;
-	} else if (sendErr == EBUSY && !status && !(tid == 7 && ba.pending)) {
+	} else if (sendErr == EBUSY && !status && !ba.pending) {
+		// A newer ADDBA may already own the slot after the MCU wait.
 		ba.pendingRequest = request;
 		ba.responsePending = true;
 		sc->sc_awdl_completions.baTrace.log(mwx_now_us(), "RDEFER", ba.tid, curChan);

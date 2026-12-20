@@ -22,6 +22,10 @@ with tempfile.TemporaryDirectory(dir=root / "build") as tmp:
         bodies.append(source[start:source.index("\n}\n", start) + 3])
     start = llw.index("UInt32 MtkLLWInterface::submit(")
     bodies.append(llw[start:llw.index("\n}\n", start) + 3])
+    # Run the gated detach cleanup without the Skywalk child and its queues.
+    start = llw.index("unsigned kept =", llw.index("void MtkAWDLInterface::llwWorker("))
+    end = llw.index("for (auto *q : child->queues)", start)
+    bodies.append("void MtkAWDLInterface::detachLLW() { auto *self = this;\n" + llw[start:end] + "}")
     (out / "pump.inc").write_text("\n".join(bodies))
     exe = out / "peer-channel-tx"
     subprocess.run(["clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror",

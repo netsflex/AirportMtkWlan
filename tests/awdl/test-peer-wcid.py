@@ -1677,6 +1677,41 @@ static void testLlwRxHandoff()
     enqueue = false;
 }
 
+static void checkBusyBaResponse(const mwx_softc &base, bool second, uint8_t tid, bool reenter)
+{
+    using namespace MtkAwdl;
+    auto sc = base;
+    MwxAwdlPeerFirmware firmware{};
+    firmware.second = second;
+    auto &peer = mwx_awdl_slot(&sc, second);
+    auto &ba = peer.rxBa[tid];
+    auto request = [&](uint8_t token, uint16_t ssn) {
+        uint8_t frame[baRequestLength];
+        buildBaRequest(frame, peer.mac, firstMac, token, ssn, false, tid);
+        Packet p{frame, sizeof(frame)};
+        assert(mwx_awdl_ba_rx(&sc, &p, 149) && ba.pending);
+    };
+    request(1, 200);
+    // The MCU wait releases the gate before the first response can be sent.
+    if (reenter) duringSetup = [&](RxBa &) { request(2, 300); };
+    txError = EBUSY;
+    mwx_awdl_rx_ba_service(&sc, firmware, tid);
+    duringSetup = nullptr;
+    txError = 0;
+    const uint8_t token = reenter ? 2 : 1;
+    const uint16_t ssn = reenter ? 300 : 200;
+    assert(ba.pendingRequest.token == token && ba.pendingRequest.ssn == ssn);
+    assert(ba.pending == reenter && ba.responsePending == !reenter);
+
+    rxBaCommands.clear();
+    mwx_awdl_rx_ba_service(&sc, firmware, tid);
+    assert(rxBaCommands == (reenter ? std::vector<int>{2, 1, 3} : std::vector<int>{3}));
+    assert(ba.active && !ba.pending && !ba.responsePending && ba.token == token && ba.ssn == ssn);
+    assert((second ? sc.sc_awdl_second_reorder : sc.sc_awdl_reorder)[tid].head == ssn);
+    assert(!memcmp(txBytes + 4, peer.mac, 6) && txBytes[26] == token);
+    assert(!mwx_awdl_slot(&sc, !second).rxBa[tid].active);
+}
+
 static void testDualStationRx()
 {
     using namespace MtkAwdl;
@@ -1749,6 +1784,10 @@ static void testDualStationRx()
     assert(!mwx_awdl_rx_second(&sc, b.mac, 149));
     sc.sc_awdl_width = a.width;
     assert(mwx_awdl_use_second(&sc, b.mac, 149));
+    for (bool second : {false, true})
+        for (uint8_t tid : {0, 6, 7})
+            for (bool reenter : {false, true})
+                checkBusyBaResponse(sc, second, tid, reenter);
 
     const unsigned startFreed = freed;
     uint8_t frames[16][48]{};

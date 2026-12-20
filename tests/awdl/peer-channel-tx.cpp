@@ -83,6 +83,8 @@ struct MtkAWDLInterface {
     MtkAwdl::LLWFlows llwFlows{};
     MtkAwdl::ServicePeers servicePeers;
     unsigned llwSharedTx{}, llwRetired{};
+    void detachLLW();
+    void resetLLWRxHandoff() {}
     bool peerControlEnabled = true, hardwareMacActive = true;
     uint64_t appliedHardwareMac = 4;
     bool canShareHome(const uint8_t *, uint64_t, bool) const;
@@ -252,6 +254,36 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
     s.servicePeers.noteDelivery(dst,channel,nowUS);
     submit();
     assert(llw.rejects.owner==1 && !s.dataQueued);
+
+    // Companion removal must leave independent AWDL registrations and the
+    // remaining packet order intact, even across the end of the ring.
+    auto &peers = s.servicePeers;
+    peers.traffic(dst,"audio",5,true);
+    peers.traffic(other,"input",5,true);
+    peers.noteDelivery(other,channel,nowUS);
+    const auto oldBinding = peers.generation(dst);
+    const auto control = peers.generation(other);
+    s.dataHead = s.dataCapacity - 2;
+    s.enqueue();
+    s.enqueue();
+    s.dataFrames[s.dataHead + 1].lowLatency = true;
+    ++s.llwQueued;
+    s.enqueue();
+    memcpy(s.dataFrames[0].bytes,other,6);
+    s.detachLLW();
+    assert(!s.llwQueued && s.dataQueued == 2 && s.llwAudit.detached == 1);
+    assert(!memcmp(s.dataFrames[s.dataHead].bytes,dst,6));
+    assert(!memcmp(s.dataFrames[s.dataHead + 1].bytes,other,6));
+    assert(!peers.binding.generation && peers.active == 2);
+    assert(peers.generation(dst) && peers.generation(dst) != oldBinding && !peers.find(dst)->rxUS);
+    assert(peers.generation(other) == control && peers.find(other)->rxUS == nowUS);
+    assert(!peers.retireBinding() && peers.active == 2);
+    s.submitVisitPlan(&radio,slots,false,nowUS);
+    assert(!radio.intent.llwGeneration && radio.intent.guardServicePeers);
+    peers.traffic(dst,"audio",5,false);
+    peers.traffic(other,"input",5,false);
+    s.submitVisitPlan(&radio,slots,false,nowUS);
+    assert(!radio.intent.guardServicePeers);
 }
 
 static void independentStations() {

@@ -214,7 +214,7 @@ void MtkAWDLInterface::llwWorker(void *context, void *)
                 self->llwAudit.detached += self->llwQueued;
                 self->llwQueued = 0;
                 self->llwFlows.clear();
-                self->servicePeers.reset();
+                self->servicePeers.retireBinding();
                 self->resetLLWRxHandoff();
                 for (auto *q : child->queues) if (q) q->disable();
                 *static_cast<MtkLLWInterface **>(arg) = child;
