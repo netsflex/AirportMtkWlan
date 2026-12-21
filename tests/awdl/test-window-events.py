@@ -1,4 +1,4 @@
-"""验证 Tahoe 窗口事件的布局、时钟和终止配对。"""
+"""Check Tahoe window event layout, timing and paired completion."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -11,7 +11,8 @@ shared = ui.index("bool MtkAWDLInterface::canShareHome(")
 (root / "build").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root / "build", prefix="aw-start-") as tmp:
     out = Path(tmp)
-    visits = ui[ui.index("void MtkAWDLInterface::submitVisitPlan("):ui.index("void MtkAWDLInterface::syncIPv6State(")]
+    end_visit = ui.index("\n}\n", ui.index("bool MtkAWDLInterface::serviceVisitPlan(")) + 3
+    visits = ui[ui.index("void MtkAWDLInterface::submitVisitPlan("):end_visit]
     (out / "callbacks.inc").write_text(ui[begin:end] + visits + ui[shared:ui.index("\n}\n", shared) + 3])
     exe = out / "window-events"
     subprocess.run(["clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",

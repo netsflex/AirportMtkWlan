@@ -10,6 +10,7 @@ for signature in ("bool MtkAWDLInterface::canShareHome(",
                   "void MtkAWDLInterface::servicePeerControl(",
                   "IOReturn MtkAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(",
                   "void MtkAWDLInterface::resetPeerControl(",
+                  "void MtkAWDLInterface::clearLLWTraffic(",
                   "IOReturn MtkAWDLInterface::setLLW_PARAMS(",
                   "IOReturn MtkAWDLInterface::setPEER_CACHE_CONTROL(",
                   "IOReturn MtkAWDLInterface::setAWDL_OOB_REQUEST("):

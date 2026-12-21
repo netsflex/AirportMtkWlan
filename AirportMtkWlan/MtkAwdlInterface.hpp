@@ -5,6 +5,7 @@
 #include "MtkAwdlConfiguration.hpp"
 #include "MtkAwdlNeighbors.hpp"
 #include <HAL/MtkAwdlAnnouncement.hpp>
+#include <HAL/MtkAwdlTxScheduler.hpp>
 #include <HAL/MtkLLWTxAudit.hpp>
 #include <HAL/MtkLLWRxTiming.hpp>
 #include <HAL/MtkAwdlServicePeers.hpp>
@@ -185,7 +186,7 @@ private:
     void resumeTxQueueIfNeeded();
     static void dataPumpFired(OSObject *, IOTimerEventSource *);
     static uint64_t clockUS();
-    enum { dataDoneCapacity = 120, dataCapacity = 1024, rxBatchCapacity = 32 };
+    enum { dataDoneCapacity = 120, dataCapacity = 1024, llwCapacity = 32, rxBatchCapacity = 32 };
     friend class MtkLLWInterface;
     MtkLLWInterface *llw = nullptr; // shared workloop only
     MtkAwdl::LLWSetup llwSetup;
@@ -198,6 +199,7 @@ private:
     uint32_t llwSharedTx = 0, llwRetired = 0;
     void resetLLWRxHandoff();
     void resetPeerControl();
+    void clearLLWTraffic();
     void servicePeerControl(AirportItlwm *, const MtkAwdl::AnnouncementCompletions &);
     uint32_t llwSetupPublished = 0;
     uint64_t llwSetupPollUS = 0;
@@ -225,9 +227,12 @@ private:
         uint16_t length;
         uint8_t heldForChannel;
         bool lowLatency;
+        MtkAwdl::TxLinks links;
         uint8_t bytes[MtkAwdl::ethernetMax];
     };
+    static constexpr size_t dataFrameBytes = sizeof(DataFrame) * (dataCapacity + llwCapacity);
     DataFrame *dataFrames = nullptr;
+    bool ensureDataFrames();
     IOSkywalkPacket *dataDone[dataDoneCapacity] = {};
     IOSkywalkPacket *rxBatch[rxBatchCapacity] = {};
     bool rxBatchUnicast[rxBatchCapacity] = {};
@@ -241,8 +246,13 @@ private:
     uint64_t nextNdpSyncUS = 0;
     unsigned dataDoneCount = 0;
     unsigned dataCompletingCount = 0;
-    unsigned dataHead = 0;
-    unsigned dataQueued = 0;
+    using DataQueue = MtkAwdl::TxQueue<dataCapacity + llwCapacity>;
+    DataQueue txQueue;
+    MtkAwdl::HomeTxScheduler homeTx;
+    bool hasDataRoom() const {
+        return txQueue.count < dataCapacity + (homeTx.active ? llwQueued : 0u);
+    }
+    void publishHomeTx(const MtkAwdl::AnnouncementCompletions &);
     bool ipv6Enabled = false;
     MtkAwdl::DataLinkGrace dataLinkGrace;
     uint32_t dataLinkDowns = 0;

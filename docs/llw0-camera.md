@@ -15,7 +15,7 @@ The peer control path requires an MT7922, build 25G342, the companion worker and
 
 ## Data path
 
-- The AWDL workloop serializes the shared queue. LLW can occupy up to 32 slots. The driver checks the destination at submission and again at the head of the queue. Frames tagged with a retired service generation are discarded. When ordinary AWDL traffic is waiting, an LLW frame at the head of the queue expires after 100 ms.
+- The AWDL workloop serializes queue access. LLW can occupy up to 32 slots. The driver checks the destination on admission and again before transmission. It discards frames tagged with a retired service generation. When ordinary AWDL traffic is waiting, an LLW frame expires after 100 ms in the queue.
 - Eligible LLW UDP packets use the voice queue and TID 7 with separate sequence numbers and Block Ack state. Other packets use non-QoS framing. LLW completions do not train the bulk AWDL rate controller.
 - Ordinary AWDL traffic takes precedence on receive. For Apple-encapsulated UDP replies with an IPv6 address starting with `fd`, the driver can match one of 16 recent LLW flows for up to 30 seconds. A probe reply may change its source port only when the MAC addresses, IPv6 endpoints and local port identify a unique flow.
 - Changing or disabling a binding retires the old peer's flow matches. IO80211 controls service registrations separately. The LLW parameter callback tracks the binding without programming firmware parameters.
@@ -52,13 +52,23 @@ Either station may own the schedule. The other station can initiate TID 0 Block 
 
 The timing owner still controls visits. The secondary cannot schedule a visit or transmit on the away channel. Retuning the shared BSS first requires confirmed secondary removal. If that fails, the driver defers the retune. A rejected second station leaves the first station usable. Idle cleanup allows a remaining peer to return to the original path after LLW ends.
 
-Both stations retain pending RX Block Ack requests per TID during MCU setup. The timing peer determines the available radio window. Each packet uses its destination's rate and agreement to determine the submission limit. Both stations still share the radio and the total in-flight count.
+Both stations retain pending RX Block Ack requests per TID during MCU setup. Each packet uses its destination's rate and agreement to determine the submission limit.
+
+### Independent home-channel transmission
+
+In dual mode 2, two compatible home-channel stations can transmit independently. Each tracks timing evidence, pause timeouts, probe allowance and outstanding data frames. The driver checks the station generation before retiring outstanding frames. Both stations share a hardware submission limit. The drain estimate includes work already submitted to either station at its own rate.
+
+The driver indexes consecutive home-channel unicast frames by destination and traffic class. Byte-based deficit round robin gives each eligible station a 3072-byte quantum. Each station prioritizes up to four LLW frames in a row while ordinary traffic is waiting. A busy TID 0 can yield another opportunity to TID 7. While this policy is active, the 32 LLW slots are available in addition to the 1024 ordinary slots.
+
+Multicast, a held frame or a third destination ends the indexed prefix. The driver preserves arrival order across these boundaries. A station change invalidates the index. Single-station operation and channel visits use the shared FIFO. Set `amtk_awdl_sched=0` to compare that policy with both WCIDs installed.
 
 | Property | Interpretation |
 |---|---|
 | `MtkAwdlDualWcid` | `enabled` indicates reservation. `active` indicates current secondary TX eligibility. Check `add`, `remove` and `errors` for station operations. An away visit can temporarily clear `active`. |
 | `MtkAwdlDualWcid.concurrent`, `ordinaryAdd` | Ordinary admission policy and cumulative successful secondary installs without an LLW binding. |
 | `MtkAwdlSecondAggTxSent` | Successful firmware completions of TID 0 frames submitted with aggregation enabled on WCID 13. Included in `MtkAwdlPeerAggTxSent`. |
+| `MtkAwdlSchedulerEnabled` | Peer control and the scheduler option allow independent scheduling. Actual use also requires dual mode 2 and a compatible pair. |
+| `MtkAwdlScheduler` | `active` indicates a qualified pair. `depth` covers the full queue. Paired values use WCID 14/13 order. `media` counts LLW submissions and `busy` counts busy returns. See the [comparison guide](mt7922-integration.md#comparing-home-channel-transmit-scheduling) for other fields. |
 | `MtkAwdlDualWcid.ba`, `win`, `rateIdx` | Secondary TID 0 TX agreement, window and rate index. The index tracks the driver's rate ladder. |
 | `MtkLLWNegotiation.rxActive`, `MtkAwdlDualWcid.rxMask` | Primary and secondary RX agreement masks. Bit 7 means TID 7. A mask alone cannot identify a device or measure loss. |
 | `MtkLLWAudio.secondTid7` | Cumulative secondary TID 7 submissions. This can stay flat when WCID 14 carries LLW. |
@@ -75,7 +85,7 @@ The host test in `tests/awdl/test-peer-channel-tx.py` models 600 LLW submissions
 ## Verification
 
 ```sh
-ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Peers|Rejects|Skips|Ba7|Negotiation)|Awdl(DualWcid|PeerControlEnabled|PeerCache|UnicastMI))" ='
+ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Peers|Rejects|Skips|Ba7|Negotiation)|Awdl(DualWcid|Scheduler|SchedulerEnabled|PeerControlEnabled|PeerCache|UnicastMI))" ='
 netstat -ibn | grep -E '^(llw0|awdl0) .*<Link'
 ```
 

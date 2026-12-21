@@ -55,14 +55,33 @@ def state(value):
 
 
 def fields(record, key):
-    return dict(item.split("=", 1) for item in record.get(key, "").split() if "=" in item)
+    text = record.get(key)
+    if not isinstance(text, str):
+        return {}
+    return dict(item.split("=", 1) for item in text.split() if "=" in item)
+
+
+def increment(before, after):
+    return after - before if before is not None and after is not None and after >= before else None
+
+
+def scheduler_pair(current, key, previous=None):
+    def values(record):
+        parts = record.get(key, "").split("/")
+        return tuple(map(number, parts)) if len(parts) == 2 else (None, None)
+
+    latest = values(current)
+    if previous is None:
+        return pair(*latest)
+    return pair(*map(increment, values(previous), latest))
 
 
 def monitor():
     print("Mbps TX/RX. Station pairs are primary/secondary. d columns show increments. '-' means unavailable.")
     print("Time awdl0 llw0 ch/infra bound dual/concurrent active txBA rxBA rateIdx "
-          "dEvict dStall dWake dFwFail dDown dAgg dAgg13 dAdd dDel dErr dOrdinaryAdd ordinaryAdd")
-    previous, counters, entry = {}, [], None
+          "dEvict dStall dWake dFwFail dDown dAgg dAgg13 dAdd dDel dErr dOrdinaryAdd ordinaryAdd "
+          "sched dSent dBypass dPause maxWaitUS inFlight")
+    previous, counters, entry, prior_scheduler = {}, [], None, {}
     last = time.monotonic()
     for tick in range(seconds + 1):
         if tick:
@@ -76,13 +95,15 @@ def monitor():
         record = records[0]
         p = {k[len("MtkAwdl"):]: v for k, v in record.items() if k.startswith("MtkAwdl")}
         s = fields(record, "MtkAwdlDualWcid")
+        scheduler = fields(record, "MtkAwdlScheduler")
+        active = scheduler.get("active")
         bound = number(fields(record, "MtkLLWPeers").get("bound"))
         totals = [number(p.get(k)) for k in ("PeerWcidEvicts", "TxQueueStalls", "TxQueueWakeups",
                                               "IPv6FirmwareFailed", "DataLinkDowns",
                                               "PeerAggTxSent", "SecondAggTxSent")]
         totals += [number(s.get(k)) for k in ("add", "remove", "errors", "ordinaryAdd")]
         if not tick or entry != record.get("IORegistryEntryID"):
-            previous, counters = {}, [None] * len(totals)
+            previous, counters, prior_scheduler = {}, [None] * len(totals), {}
         print(stamp, *(rates(previous.get(k), current.get(k), now - last) for k in (b"awdl0", b"llw0")),
               pair(p.get("ActiveChannel"), p.get("InfraChannel")),
               "-" if bound is None else bound, pair(s.get("enabled"), s.get("concurrent")),
@@ -90,9 +111,13 @@ def monitor():
               state(p.get("PeerBaState")) + "/" + state(s.get("ba")),
               pair(p.get("PeerBaRxActiveTidMask"), s.get("rxMask"), "#x"),
               pair(p.get("TxRateIdx"), s.get("rateIdx")),
-              *(y - x if x is not None and y is not None and y >= x else "-"
-                for x, y in zip(counters, totals)), "-" if totals[-1] is None else totals[-1])
+              *(n if n is not None else "-" for n in map(increment, counters, totals)),
+              "-" if totals[-1] is None else totals[-1],
+              active if active in ("0", "1") else "-",
+              *(scheduler_pair(scheduler, k, prior_scheduler) for k in ("sent", "bypass", "pauses")),
+              scheduler_pair(scheduler, "maxWaitUS"), scheduler_pair(scheduler, "inFlight"))
         previous, last, counters, entry = current, now, totals, record.get("IORegistryEntryID")
+        prior_scheduler = scheduler
 
 
 try:

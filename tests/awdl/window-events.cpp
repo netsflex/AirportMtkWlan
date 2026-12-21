@@ -92,7 +92,7 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
         uint64_t peerLastDataAckUS = 0;
     } lastCompletions{};
     struct { uint8_t bytes[6], heldForChannel; uint64_t queuedUS; } dataFrames[1]{};
-    unsigned dataHead = 0, dataQueued = 0;
+    struct { unsigned head = 0, count = 0; } txQueue;
     struct PeerObs {
         uint32_t frames, channel;
         uint8_t address[6];
@@ -183,11 +183,11 @@ static void visitIntent() {
     i.masterIndicationHasAirDropPtr = false;
     i.urgentChannel = i.dataFrames[0].heldForChannel = 149;
     i.dataFrames[0].bytes[5] = 2;
-    i.dataQueued = 1; i.dataFrames[0].queuedUS = fakeNow;
+    i.txQueue.count = 1; i.dataFrames[0].queuedUS = fakeNow;
     i.urgentUntil = fakeNow + MtkAwdl::peerTxHoldUS;
     assert(submit() && !i.controller.intent.discoveryBoost && i.controller.intent.peer.mask == 2);
     assert(i.nextPeerVisitUS == fakeNow + 65536 - MtkAwdl::visitLeadUS);
-    i.dataQueued = 0; i.urgentChannel = 0; ++fakeNow;
+    i.txQueue.count = 0; i.urgentChannel = 0; ++fakeNow;
     assert(submit() && i.controller.intent.peer.mask == 2);
     fakeNow = i.urgentUntil;
     assert(submit() && !i.controller.intent.peer.mask);

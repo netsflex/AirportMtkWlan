@@ -2,6 +2,7 @@
 #include <cassert>
 #include <vector>
 #include <HAL/MtkAwdlAnnouncement.hpp>
+#include <HAL/MtkAwdlTxScheduler.hpp>
 #include <HAL/MtkLLWTxAudit.hpp>
 #include <HAL/MtkAwdlServicePeers.hpp>
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
@@ -22,14 +23,22 @@ struct AirportItlwm {
     unsigned submitUS = 0, flushes = 0;
     int result = kIOReturnSuccess;
     bool allowAwayQos = false;
-    std::vector<uint8_t> sent, lastFrame;
+    uint8_t busyDst = 0;
+    bool busyOrdinaryOnly = false;
+    unsigned busyCalls = 0;
+    std::vector<uint8_t> sent, lastFrame, tids;
     std::vector<MtkAwdl::TxKind> kinds;
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &out) { out = counts; return true; }
     int transmitAwdlAnnouncement(const uint8_t *frame, size_t length, MtkAwdl::TxKind kind, uint8_t channel, bool) {
         if (physical == 149 && !allowAwayQos) assert(frame[0] == 0x08 && (kind == MtkAwdl::TxKind::Data || kind == MtkAwdl::TxKind::GroupData));
         if (physical == 149 && allowAwayQos) assert(frame[0] == 0x88);
         assert(channel == physical);
+        if (busyDst && frame[4] == busyDst && (!busyOrdinaryOnly || frame[24] != 7)) {
+            ++busyCalls;
+            return kIOReturnBusy;
+        }
         if (result != kIOReturnSuccess) return result;
+        tids.push_back(frame[0] == 0x88 ? frame[24] : 0xff);
         lastFrame.assign(frame, frame + length);
         sent.push_back(channel);
         kinds.push_back(kind);
@@ -57,15 +66,20 @@ struct MtkAWDLInterface {
     };
     Observation observedPeers[8]{};
     struct Packet {
+        MtkAwdl::TxLinks links;
         bool lowLatency;
         uint16_t length;
         uint8_t bytes[120], heldForChannel;
         uint64_t queuedUS;
         uint32_t serviceGeneration;
     };
-    enum { dataCapacity = 32, dataDoneCapacity = 4, kDataResumeLateUS = 4000 };
-    Packet storage[dataCapacity]{}, *dataFrames = storage;
-    unsigned dataHead{}, dataQueued{}, dataDoneCount{}, dataAckQueued{}, offchanTxHeld{}, offchanTxFlushed{};
+    enum { dataCapacity = 64, llwCapacity = 32, dataDoneCapacity = 4, kDataResumeLateUS = 4000 };
+    Packet storage[dataCapacity + llwCapacity]{}, *dataFrames = storage;
+    using DataQueue = MtkAwdl::TxQueue<dataCapacity + llwCapacity>;
+    DataQueue txQueue;
+    MtkAwdl::HomeTxScheduler homeTx;
+    #include "capacity.inc"
+    unsigned dataDoneCount{}, dataAckQueued{}, offchanTxHeld{}, offchanTxFlushed{};
     unsigned dataTxQueued{}, dataEct1Cleared{}, dataRejected{}, visitRequests{}, sparseHomePauses{};
     uint8_t activeChannel = 157, infraChannel = 157, urgentChannel{}, timingPeer[6]{};
     bool infraAllowed = true;
@@ -84,6 +98,7 @@ struct MtkAWDLInterface {
     MtkAwdl::ServicePeers servicePeers;
     unsigned llwSharedTx{}, llwRetired{};
     void detachLLW();
+    void clearLLWTraffic();
     void resetLLWRxHandoff() {}
     bool peerControlEnabled = true, hardwareMacActive = true;
     uint64_t appliedHardwareMac = 4;
@@ -110,6 +125,8 @@ struct MtkAWDLInterface {
         return r;
     }
     void setProperty(const char *, unsigned, unsigned) {}
+    void setProperty(const char *, const char *) {}
+    void publishHomeTx(const MtkAwdl::AnnouncementCompletions &);
     void refreshChannel(AirportItlwm *c) { activeChannel = c->physical; visiting = activeChannel != infraChannel; }
     void serviceVisitPlan(AirportItlwm *) { ++visitRequests; }
     void serviceData(AirportItlwm *, uint64_t);
@@ -119,9 +136,17 @@ struct MtkAWDLInterface {
         observedPeers[i] = {{},ch,1,at,0,0,{}};
         memcpy(observedPeers[i].address, dst, 6);
     }
+    Packet &allocate() {
+        auto *p = txQueue.append(dataFrames);
+        assert(p);
+        auto links = p->links;
+        *p = {};
+        p->links = links;
+        return *p;
+    }
     void enqueue() {
-        auto &p = dataFrames[(dataHead + dataQueued++) % dataCapacity];
-        p = {}; p.length = 58; p.queuedUS = nowUS;
+        auto &p = allocate();
+        p.length = 58; p.queuedUS = nowUS;
         memcpy(p.bytes, dst, 6); memcpy(p.bytes + 6, &requestedMac, 6);
         p.bytes[12] = 0x86; p.bytes[13] = 0xdd;
         auto ip = p.bytes + 14;
@@ -224,7 +249,7 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
         if (dual) co.second.lastAckUS = nowUS;
         radio.counts = co;
         s.serviceData(&radio,nowUS);
-        assert(!s.dataQueued && radio.sent.size()==i+1);
+        assert(!s.txQueue.count && radio.sent.size()==i+1);
         assert(!memcmp(radio.lastFrame.data()+4,dst,6));
         if (cameraWcid || dual || !shared) assert(radio.lastFrame[24]==7);
         else assert(radio.lastFrame[0]==0x08);
@@ -239,7 +264,7 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
     submit();
     s.visiting=true;
     s.serviceData(&radio,nowUS);
-    assert(!s.dataQueued && s.llwAudit.owner==1 && radio.sent.size()==600);
+    assert(!s.txQueue.count && s.llwAudit.owner==1 && radio.sent.size()==600);
     s.visiting=false;
     // Retiring and re-enabling the same MAC must not revive a queued frame.
     submit();
@@ -247,33 +272,32 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
     s.servicePeers.bind(dst,true);
     s.currentSessionPlan = {};
     s.serviceData(&radio,nowUS);
-    assert(s.llwRetired==1 && !s.dataQueued && radio.sent.size()==600);
+    assert(s.llwRetired==1 && !s.txQueue.count && radio.sent.size()==600);
     s.currentSessionPlan.hasOwner=true;
     memcpy(s.currentSessionPlan.ownerMac,other,6);
     s.currentSessionPlan.policy.mode=MtkAwdl::SessionMode::OffChannelSession;
     s.servicePeers.noteDelivery(dst,channel,nowUS);
     submit();
-    assert(llw.rejects.owner==1 && !s.dataQueued);
+    assert(llw.rejects.owner==1 && !s.txQueue.count);
 
     // Companion removal must leave independent AWDL registrations and the
-    // remaining packet order intact, even across the end of the ring.
+    // remaining packet order intact when storage is reused.
     auto &peers = s.servicePeers;
     peers.traffic(dst,"audio",5,true);
     peers.traffic(other,"input",5,true);
     peers.noteDelivery(other,channel,nowUS);
     const auto oldBinding = peers.generation(dst);
     const auto control = peers.generation(other);
-    s.dataHead = s.dataCapacity - 2;
     s.enqueue();
     s.enqueue();
-    s.dataFrames[s.dataHead + 1].lowLatency = true;
+    s.dataFrames[s.txQueue.tail].lowLatency = true;
     ++s.llwQueued;
     s.enqueue();
-    memcpy(s.dataFrames[0].bytes,other,6);
+    memcpy(s.dataFrames[s.txQueue.tail].bytes,other,6);
     s.detachLLW();
-    assert(!s.llwQueued && s.dataQueued == 2 && s.llwAudit.detached == 1);
-    assert(!memcmp(s.dataFrames[s.dataHead].bytes,dst,6));
-    assert(!memcmp(s.dataFrames[s.dataHead + 1].bytes,other,6));
+    assert(!s.llwQueued && s.txQueue.count == 2 && s.llwAudit.detached == 1);
+    assert(!memcmp(s.dataFrames[s.txQueue.head].bytes,dst,6));
+    assert(!memcmp(s.dataFrames[s.txQueue.tail].bytes,other,6));
     assert(!peers.binding.generation && peers.active == 2);
     assert(peers.generation(dst) && peers.generation(dst) != oldBinding && !peers.find(dst)->rxUS);
     assert(peers.generation(other) == control && peers.find(other)->rxUS == nowUS);
@@ -374,7 +398,7 @@ static void independentStations() {
     s.llwSecondSequence = 30;
     auto send = [&](const uint8_t *peer, int sequence) {
         s.enqueue();
-        auto &p = s.dataFrames[s.dataHead];
+        auto &p = s.dataFrames[s.txQueue.head];
         p.length = 62;
         p.lowLatency = true;
         ++s.llwQueued;
@@ -385,7 +409,7 @@ static void independentStations() {
         p.bytes[54] = 10; p.bytes[56] = 11;
         s.dataActivity.note(peer,nowUS);
         s.serviceData(&radio,nowUS);
-        assert(!s.dataQueued && !s.llwQueued && !s.llwSkipped);
+        assert(!s.txQueue.count && !s.llwQueued && !s.llwSkipped);
         const auto *frame = radio.lastFrame.data();
         assert(!memcmp(frame+4,peer,6));
         if (sequence < 0) assert(frame[0] == 0x08);
@@ -438,10 +462,10 @@ static void independentStations() {
         memcpy(evidence.address, target, 6);
         auto check = [&](bool eligible) {
             s.enqueue();
-            memcpy(s.dataFrames[s.dataHead].bytes, target, 6);
+            memcpy(s.dataFrames[s.txQueue.head].bytes, target, 6);
             s.dataActivity.note(target, nowUS);
             s.serviceData(&radio, nowUS);
-            assert(!s.dataQueued && radio.kinds.back() ==
+            assert(!s.txQueue.count && radio.kinds.back() ==
                 (eligible ? MtkAwdl::TxKind::DataBaEligible : MtkAwdl::TxKind::Data));
             assert(!memcmp(s.timingPeer, owner, 6) && s.currentSessionPlan.matchesOwner(owner));
         };
@@ -481,12 +505,12 @@ static void independentStations() {
         s.dataActivity.note(owner, nowUS);
         for (const auto *mac : {target, owner, target}) {
             s.enqueue();
-            memcpy(s.dataFrames[(s.dataHead + s.dataQueued - 1) % s.dataCapacity].bytes, mac, 6);
+            memcpy(s.dataFrames[s.txQueue.tail].bytes, mac, 6);
         }
         const auto start = radio.kinds.size();
         radio.submitUS = 10001;
         s.serviceData(&radio, nowUS);
-        assert(!s.dataQueued && radio.kinds.size() == start + 3);
+        assert(!s.txQueue.count && radio.kinds.size() == start + 3);
         assert(radio.kinds[start] == MtkAwdl::TxKind::DataBaEligible);
         assert(radio.kinds[start + 1] == MtkAwdl::TxKind::Data);
         assert(radio.kinds[start + 2] == MtkAwdl::TxKind::Data);
@@ -506,10 +530,10 @@ static void independentStations() {
     co.dataInFlight = 8;
     s.enqueue();
     s.serviceData(&radio,nowUS);
-    assert(s.dataQueued == 1);
+    assert(s.txQueue.count == 1);
     co.dataInFlight = 7;
     s.serviceData(&radio,nowUS);
-    assert(!s.dataQueued && radio.lastFrame[24] == 0);
+    assert(!s.txQueue.count && radio.lastFrame[24] == 0);
     assert(!memcmp(s.timingPeer,other,6));
 
     // At fixed rates only the destination's HT/VHT rate permits aggregation.
@@ -520,25 +544,25 @@ static void independentStations() {
     co.txRateIdx = 11;
     s.enqueue();
     s.serviceData(&radio,nowUS);
-    assert(s.dataQueued == 1);
+    assert(s.txQueue.count == 1);
     co.dataInFlight = 7;
     s.serviceData(&radio,nowUS);
-    assert(!s.dataQueued);
+    assert(!s.txQueue.count);
     co.dataInFlight = 16;
     co.txRateIdx = 0;
     co.second.rateIdx = 11;
     s.enqueue();
     s.serviceData(&radio,nowUS);
-    assert(!s.dataQueued);
+    assert(!s.txQueue.count);
 
     // Outside BA, the faster secondary can still use the 16-packet limit.
     co.second.ba = MtkAwdl::PeerBaState::Idle;
     s.enqueue();
     s.serviceData(&radio,nowUS);
-    assert(s.dataQueued == 1);
+    assert(s.txQueue.count == 1);
     co.dataInFlight = 15;
     s.serviceData(&radio,nowUS);
-    assert(!s.dataQueued);
+    assert(!s.txQueue.count);
     co.peerFixedBa = false;
 
     // A cached secondary must never be selected on an away visit.
@@ -551,7 +575,306 @@ static void independentStations() {
     send(dst,-1);
 }
 
+static void scheduledHomePeers() {
+    const uint8_t other[] = {6,6,6,6,6,6};
+    MtkAWDLInterface s;
+    AirportItlwm radio;
+    auto &co = radio.counts;
+    s.homeTx.enabled = true;
+    co.concurrentWcid = co.dualWcid = co.peerWcidActive = co.second.active = true;
+    co.peerChannel = co.second.channel = 157;
+    co.peerBw = co.second.bw = 80;
+    co.peerBaState = co.second.ba = MtkAwdl::PeerBaState::Active;
+    co.peerBaWinSize = co.second.window = 64;
+    co.txRateIdx = co.second.rateIdx = 11;
+    co.peerGeneration = co.second.generation = 1;
+    memcpy(co.peerMac, dst, 6);
+    memcpy(co.second.mac, other, 6);
+    s.currentSessionPlan = MtkAwdl::buildSessionPlan(s.buildRadioProfile(),true,false,0,false);
+    s.currentSessionPlan.hasOwner = true;
+    memcpy(s.currentSessionPlan.ownerMac, dst, 6);
+    s.bindTimingPeer(dst,nowUS);
+    const auto queue = [&](const uint8_t *peer) {
+        s.enqueue();
+        memcpy(s.dataFrames[s.txQueue.tail].bytes, peer, 6);
+    };
+    const auto pump = [&] {
+        co.peerLastDataAckUS = co.second.lastAckUS = nowUS;
+        s.serviceData(&radio, nowUS);
+    };
+    const auto warm = [&](unsigned i, unsigned awaySlot) {
+        auto &clock = s.homeTx.clocks[i];
+        ItlAWDL::PeerSyncInfo sync{};
+        sync.awPeriodTU = 16;
+        memset(sync.channels, 157, 16);
+        sync.channels[awaySlot] = 6;
+        for (unsigned tu = 1; tu <= 10; ++tu) {
+            sync.downCounterTU = 64 - tu;
+            assert(clock.note(clock.mac, sync, nowUS - 65536 + tu * 1024, 157));
+        }
+        assert(clock.evidence.reliable());
+    };
+
+    // A BA handshake can stall one station. Retry neither its frame nor
+    // its debit until a later pump, and still ring the other doorbell.
+    co.visitsAvailable = true;
+    radio.busyDst = dst[0];
+    queue(dst); queue(other);
+    pump();
+    assert(s.homeTx.active && s.txQueue.count == 1 && radio.sent.size() == 1);
+    assert(radio.lastFrame[4] == other[0] && s.homeTx.stats[1].bypass == 1);
+    assert(radio.busyCalls == 1 && radio.flushes == 1 && s.homeTx.stats[0].busy == 1);
+    radio.busyDst = 0;
+    pump();
+    assert(!s.txQueue.count && radio.lastFrame[4] == dst[0]);
+
+    // Unknown clocks have independent four-frame probe limits. Only
+    // the sender of a fresh RX can refill before the two-ms deadline.
+    co.peerLastDataAckUS = co.second.lastAckUS = 0;
+    for (unsigned i = 0; i < 5; ++i) { queue(dst); queue(other); }
+    s.serviceData(&radio, nowUS);
+    assert(s.txQueue.peers[0].ordinary.depth == 1 && s.txQueue.peers[1].ordinary.depth == 1);
+    nowUS += 1000;
+    assert(s.homeTx.clocks[0].noteRx(dst, nowUS, 157));
+    s.serviceData(&radio, nowUS);
+    assert(s.txQueue.count == 1 && radio.lastFrame[4] == dst[0]);
+    nowUS += 999;
+    s.serviceData(&radio, nowUS);
+    assert(s.txQueue.count == 1);
+    ++nowUS;
+    s.serviceData(&radio, nowUS);
+    assert(!s.txQueue.count && radio.lastFrame[4] == other[0]);
+
+    // The global radio owner remains pinned while its own peer leaves.
+    warm(0, 1); warm(1, 2);
+    nowUS += 2000;
+    queue(dst); queue(other);
+    pump();
+    assert(s.txQueue.count == 1 && s.homeTx.clocks[0].pause.paused);
+    assert(s.homeTx.allPaused(s.txQueue));
+    assert(radio.lastFrame[4] == other[0] && !memcmp(s.timingPeer, dst, 6));
+    nowUS += 65536;
+    queue(other);
+    pump();
+    assert(s.txQueue.count == 1 && s.homeTx.clocks[1].pause.paused);
+    assert(!s.homeTx.clocks[0].pause.paused && radio.lastFrame[4] == dst[0]);
+    ++co.second.generation;
+    s.publishHomeTx(co);
+    pump();
+    assert(!s.txQueue.count && radio.lastFrame[4] == other[0]);
+    assert(!s.homeTx.clocks[1].pause.paused && !s.homeTx.clocks[1].evidence.samples);
+    assert(s.homeTx.clocks[0].evidence.reliable());
+
+    // An empty peer cannot spend its pause timeout while only the
+    // other station is transmitting. A later away slot still blocks it.
+    nowUS += 15 * 65536;
+    queue(other);
+    pump();
+    assert(!s.txQueue.count && !s.homeTx.clocks[0].pause.paused);
+    nowUS += 16 * 65536;
+    // Refresh the anchor to keep the peer clock within its validity interval.
+    auto &clock = s.homeTx.clocks[0];
+    clock.schedule.heardUS = nowUS;
+    queue(dst);
+    pump();
+    assert(s.txQueue.count == 1 && clock.pause.paused && !clock.pause.forcedResumes);
+    nowUS += 65536;
+    pump();
+    assert(!s.txQueue.count);
+
+    // Independent BA limits still share drain time. At 2.2 ms before
+    // the same boundary, 60 + 60 fast frames need more than the guard.
+    ++co.peerGeneration;
+    s.publishHomeTx(co);
+    warm(0, 2); warm(1, 2);
+    nowUS += 65536 - 2200;
+    co.dataInFlight = 120;
+    co.peerDataInFlight = co.second.inFlight = 60;
+    queue(dst); queue(other);
+    pump();
+    assert(s.txQueue.count == 2 && s.homeTx.clocks[0].pause.paused && s.homeTx.clocks[1].pause.paused);
+    assert(s.homeTx.allPaused(s.txQueue));
+    co.dataInFlight = co.peerDataInFlight = co.second.inFlight = 0;
+    nowUS += 70000;
+    pump();
+    assert(!s.txQueue.count);
+
+    // A non-aggregating station must not price a fast peer's 120 frames
+    // at its own rate and miss the entire remaining home window.
+    co.peerDataInFlight = co.dataInFlight = 120;
+    co.second.ba = MtkAwdl::PeerBaState::Idle;
+    co.second.rateIdx = 0;
+    ++co.second.generation;
+    s.publishHomeTx(co);
+    warm(1, 2);
+    queue(other);
+    pump();
+    assert(!s.txQueue.count && radio.lastFrame[4] == other[0]);
+    co.second.ba = MtkAwdl::PeerBaState::Active;
+    co.second.rateIdx = 11;
+    co.dataInFlight = co.peerDataInFlight = 0;
+
+    // A full short BA agreement must not consume the other station's
+    // allowance. The shared radio cap still applies across both.
+    co.second.window = 4;
+    co.dataInFlight = co.second.inFlight = 8;
+    queue(other); queue(dst);
+    pump();
+    assert(s.txQueue.count == 1 && radio.lastFrame[4] == dst[0]);
+    co.second.inFlight = 0;
+    co.dataInFlight = co.peerDataInFlight = 128;
+    pump();
+    assert(s.txQueue.count == 1);
+    --co.dataInFlight; --co.peerDataInFlight;
+    pump();
+    assert(!s.txQueue.count && radio.lastFrame[4] == other[0]);
+    co.second.window = 64;
+    co.dataInFlight = co.peerDataInFlight = 0;
+
+    // Media can enter a full ordinary queue. Its station stops refilling
+    // TID 0 until there is room for the more restrictive TID 7 send.
+    MtkLLWInterface llw;
+    llw.parent = &s;
+    IOSkywalkPacket packet, *ptr = &packet;
+    auto *eth = packet.bytes;
+    memcpy(eth,dst,6);
+    eth[12]=0x86; eth[13]=0xdd; eth[14]=0x60; eth[19]=eth[59]=66;
+    eth[20]=17; eth[21]=64; eth[22]=eth[38]=0xfd; eth[54]=10; eth[56]=11;
+    s.servicePeers.bind(dst,true);
+    auto media = [&] { assert(llw.submit(&llw,nullptr,&ptr,1,nullptr)==1); };
+    for (unsigned i=0; i<s.llwCapacity; ++i) media();
+    assert(s.llwQueued == s.llwCapacity && !llw.txDrop);
+    media();
+    assert(llw.txDrop == 1 && llw.rejects.full == 1);
+    for (unsigned n=1; n<s.dataCapacity; ++n) queue(dst);
+    assert(s.hasDataRoom());
+    queue(dst);
+    assert(!s.hasDataRoom() && s.txQueue.count == s.dataCapacity + s.llwCapacity);
+    s.detachLLW();
+    assert(!s.hasDataRoom() && !s.llwQueued && s.txQueue.count == s.dataCapacity);
+    pump();
+    assert(!s.txQueue.count && s.hasDataRoom());
+    s.servicePeers.bind(dst,true);
+    for (unsigned n=1; n<s.dataCapacity; ++n) queue(dst);
+    queue(other);
+    media();
+    assert(s.txQueue.count == s.dataCapacity + 1 && llw.txDrop == 1);
+    co.dataInFlight = co.peerDataInFlight = 64;
+    pump();
+    assert(s.llwQueued == 1 && s.txQueue.count == s.dataCapacity);
+    assert(radio.lastFrame[4] == other[0]);
+    co.dataInFlight = co.peerDataInFlight = 0;
+    const auto start = radio.sent.size();
+    pump();
+    assert(!s.llwQueued && !s.txQueue.count && radio.tids[start] == 7);
+    assert(s.homeTx.stats[0].media == 1 && radio.tids[start+1] == 0);
+
+    // TID 0 can be busy even after the bounded media burst when only
+    // ordinary BA setup is pending. Allow one further media submission.
+    queue(dst);
+    for (unsigned i = 0; i < 5; ++i) media();
+    radio.busyDst = dst[0];
+    radio.busyOrdinaryOnly = true;
+    const auto beforeBusy = radio.busyCalls;
+    pump();
+    assert(!s.llwQueued && s.txQueue.count == 1 && radio.busyCalls == beforeBusy + 1);
+    assert(s.homeTx.stats[0].media == 6);
+    radio.busyDst = 0;
+    radio.busyOrdinaryOnly = false;
+    pump();
+    assert(!s.txQueue.count);
+
+    // Non-head LLW frames must still pass retirement checks after a rebind.
+    queue(other); media();
+    s.servicePeers.bind(dst,false);
+    s.servicePeers.bind(dst,true);
+    pump();
+    assert(!s.txQueue.count && !s.llwQueued && s.llwRetired == 1);
+    assert(radio.lastFrame[4] == other[0]);
+
+    // A held frame blocks bypass. After the head drains the next pump
+    // reindexes the remaining home frames without losing the FIFO order.
+    queue(dst);
+    s.dataFrames[s.txQueue.head].heldForChannel = 157;
+    queue(other);
+    pump();
+    assert(s.txQueue.count == 1 && radio.lastFrame[4] == dst[0]);
+    pump();
+    assert(!s.txQueue.count && radio.lastFrame[4] == other[0]);
+
+    // A shared hardware outage must leave both destinations queued.
+    radio.result = kIOReturnNotReady;
+    queue(dst); queue(other);
+    pump();
+    assert(s.homeTx.active && s.txQueue.count == 2);
+    assert(!s.homeTx.allPaused(s.txQueue));
+    radio.result = kIOReturnSuccess;
+    // A changed channel preference must invalidate an already indexed
+    // destination. No frame may jump a pending visit.
+    s.hear(0, 149, nowUS);
+    s.currentSessionPlan = {};
+    pump();
+    assert(s.txQueue.count == 2 && s.txQueue.head == s.txQueue.cursor && s.urgentChannel == 149);
+    s.observedPeers[0] = {};
+    s.currentSessionPlan = MtkAwdl::buildSessionPlan(s.buildRadioProfile(),true,false,0,false);
+    s.currentSessionPlan.hasOwner = true;
+    memcpy(s.currentSessionPlan.ownerMac, dst, 6);
+    pump();
+    assert(s.txQueue.count == 1 && radio.lastFrame[4] == dst[0]);
+    pump();
+    assert(!s.txQueue.count);
+
+    // Completion-only changes should retire the last published in-flight sample.
+    nowUS += 100000;
+    co.dataInFlight = co.peerDataInFlight = 1;
+    s.publishHomeTx(co);
+    assert(s.homeTx.publishedFlight[0] == 1 && !s.homeTx.dirty);
+    nowUS += 100000;
+    co.dataInFlight = co.peerDataInFlight = 0;
+    s.publishHomeTx(co);
+    assert(!s.homeTx.publishedFlight[0]);
+
+    // The disabled scheduler and single-station fallback both preserve
+    // the original FIFO even when the head is waiting for BA setup.
+    for (bool dual : {true,false}) {
+        co.second.active = dual;
+        s.homeTx.enabled = !dual;
+        radio.busyDst = dst[0];
+        queue(dst); queue(other);
+        pump();
+        assert(!s.homeTx.active && s.txQueue.count == 2);
+        radio.busyDst = 0;
+        pump();
+        assert(!s.txQueue.count && radio.lastFrame[4] == other[0]);
+    }
+}
+
+static void pacingLimits() {
+    MtkAwdl::PeerTxView peer;
+    peer.ba = MtkAwdl::PeerBaState::Active;
+    peer.bw = 80;
+    peer.rateIdx = 5;
+    peer.amsdu = true;
+    auto policy = [&](bool wide, bool fixed) {
+        return MtkAwdl::TxPacing::forPeer(peer, true, wide, fixed);
+    };
+    // A closed BA window only blocks bulk frames. LLW retains its own limit.
+    auto fast = policy(true, false);
+    assert(!fast.inFlightLimit(true, false) && fast.inFlightLimit(false, false) == 8);
+    peer.window = 64;
+    fast = policy(true, false);
+    assert(fast.inFlightLimit(true, false) == 256 && fast.inFlightLimit(true, true) == 16);
+    assert(policy(false, false).inFlightLimit(true, false) == 96);
+    assert(policy(true, true).inFlightLimit(true, false) == 8);
+    peer.rateIdx = 6;
+    assert(policy(true, true).inFlightLimit(true, false) == 48);
+    peer.rateIdx = 7;
+    assert(policy(true, true).inFlightLimit(true, false) == 64);
+}
+
 int main() {
+    pacingLimits();
+    scheduledHomePeers();
     for (auto ch : {149,157}) {
         ordinaryHomePeers(ch,true);
         ordinaryHomePeers(ch,false);
@@ -576,7 +899,7 @@ int main() {
             stream.hear(0,157,nowUS);
             stream.bindTimingPeer(dst,nowUS);
             stream.enqueue();
-            auto &p = stream.dataFrames[stream.dataHead];
+            auto &p = stream.dataFrames[stream.txQueue.head];
             p.lowLatency = true;
             ++stream.llwQueued;
             p.length = 120;
@@ -602,7 +925,7 @@ int main() {
         stream.hear(0, 157, nowUS);
         stream.bindTimingPeer(dst, nowUS);
         stream.enqueue();
-        stream.dataFrames[0].lowLatency = true;
+        stream.dataFrames[stream.txQueue.head].lowLatency = true;
         ++stream.llwQueued;
         stream.serviceData(&camera, nowUS);
         assert(camera.kinds.size() == 1 && camera.kinds[0] == MtkAwdl::TxKind::Data);
@@ -616,7 +939,7 @@ int main() {
         stream.llwSequence = 4095;
         auto media = [&] {
             stream.enqueue();
-            auto &p = stream.dataFrames[stream.dataHead];
+            auto &p = stream.dataFrames[stream.txQueue.head];
             p.length = 62;
             p.lowLatency = true;
             ++stream.llwQueued;
@@ -633,10 +956,10 @@ int main() {
             assert(stream.announcementSequence == 1 && !stream.llwQueued);
         }
         media();
-        stream.dataFrames[stream.dataHead].queuedUS -= 100000;
+        stream.dataFrames[stream.txQueue.head].queuedUS -= 100000;
         stream.enqueue();
         stream.serviceData(&camera, nowUS);
-        assert(!stream.dataQueued && !stream.llwQueued && camera.sent.size() == 4);
+        assert(!stream.txQueue.count && !stream.llwQueued && camera.sent.size() == 4);
         assert(stream.announcementFrame[0] == 0x88 && stream.announcementFrame[24] == 0);
         assert(stream.announcementSequence == 2 && !MtkAwdl::isLLWData(stream.announcementFrame,86));
         media();
@@ -652,10 +975,10 @@ int main() {
         stream.currentSessionPlan.hasOwner = true;
         stream.currentSessionPlan.ownerMac[0] = 8;
         stream.serviceData(&camera, nowUS);
-        assert(!stream.dataQueued && !stream.llwQueued && camera.sent.size() == 4);
+        assert(!stream.txQueue.count && !stream.llwQueued && camera.sent.size() == 4);
         assert(stream.llwAudit.owner==1 && stream.llwSkipped==3);
         media();
-        stream.dataFrames[stream.dataHead].queuedUS -= 100000;
+        stream.dataFrames[stream.txQueue.head].queuedUS -= 100000;
         stream.enqueue();
         stream.serviceData(&camera,nowUS);
         assert(stream.llwAudit.both==1 && stream.llwSkipped==4);
@@ -669,30 +992,30 @@ int main() {
     iface.hear(0, 149, nowUS);
     iface.hear(1, 157, nowUS - 15000000);
     iface.enqueue(); pump(); pump();
-    assert(iface.dataQueued == 1 && radio.sent.empty() && iface.visitRequests == 1);
+    assert(iface.txQueue.count == 1 && radio.sent.empty() && iface.visitRequests == 1);
     assert(iface.offchanTxHeld == 1 && iface.urgentChannel == 149);
     move(0); assert(!iface.dataPumpPending);
     iface.dataProbe.lastTxUS = nowUS;
     move(149); assert(iface.dataPumpPending && iface.pump.delay == 1);
     pump();
-    assert(!iface.dataQueued && radio.sent.back() == 149 && iface.offchanTxFlushed == 1);
+    assert(!iface.txQueue.count && radio.sent.back() == 149 && iface.offchanTxFlushed == 1);
     nowUS += ItlAWDL::PeerDataProbe::intervalUS;
     iface.hear(1, 157, nowUS);
     move(157); iface.enqueue(); pump();
-    assert(!iface.dataQueued && radio.sent.back() == 157 && iface.offchanTxHeld == 1);
+    assert(!iface.txQueue.count && radio.sent.back() == 157 && iface.offchanTxHeld == 1);
     iface.hear(0, 149, nowUS - 15000000);
     move(149); iface.enqueue(); pump();
-    assert(iface.dataQueued == 1 && iface.offchanTxHeld == 2 && !iface.urgentChannel);
+    assert(iface.txQueue.count == 1 && iface.offchanTxHeld == 2 && !iface.urgentChannel);
     move(157); assert(iface.dataPumpPending); pump();
-    assert(!iface.dataQueued && radio.sent.back() == 157 && iface.offchanTxFlushed == 2);
+    assert(!iface.txQueue.count && radio.sent.back() == 157 && iface.offchanTxFlushed == 2);
     iface.hear(0, 149, nowUS);
     iface.hear(1, 157, nowUS - 15000000);
     iface.enqueue(); pump(); nowUS += 799999; pump();
-    assert(iface.dataQueued == 1);
-    ++nowUS; pump(); assert(!iface.dataQueued && radio.sent.back() == 157);
-    iface.enqueue(); pump(); assert(iface.dataQueued == 1);
+    assert(iface.txQueue.count == 1);
+    ++nowUS; pump(); assert(!iface.txQueue.count && radio.sent.back() == 157);
+    iface.enqueue(); pump(); assert(iface.txQueue.count == 1);
     radio.counts.visitsAvailable = false; nowUS += 20000; pump();
-    assert(!iface.dataQueued && iface.offchanTxFlushed == 2);
+    assert(!iface.txQueue.count && iface.offchanTxFlushed == 2);
     // Freshly queued away traffic can fill the non-aggregated window without a probe tick.
     radio.counts.visitsAvailable = true;
     radio.counts.peerWcidActive = true;
@@ -708,11 +1031,11 @@ int main() {
         const auto before = radio.sent.size();
         for (unsigned i = 0; i <= limit; ++i) iface.enqueue();
         pump();
-        assert(radio.sent.size() == before + limit && iface.dataQueued == 1);
+        assert(radio.sent.size() == before + limit && iface.txQueue.count == 1);
         radio.counts.dataInFlight = limit;
-        pump(); assert(iface.dataQueued == 1);
+        pump(); assert(iface.txQueue.count == 1);
         --radio.counts.dataInFlight;
-        pump(); assert(!iface.dataQueued);
+        pump(); assert(!iface.txQueue.count);
     }
     // The first submission crosses the cutoff. Keep its successor queued across the return.
     radio.counts.dataInFlight = 0;
@@ -722,11 +1045,11 @@ int main() {
     const auto flushes = radio.flushes;
     iface.enqueue(); iface.enqueue(); pump();
     assert(nowUS == radio.counts.visitTxUntil && radio.sent.size() == sent + 1);
-    assert(iface.dataQueued == 1 && radio.flushes == flushes + 1);
+    assert(iface.txQueue.count == 1 && radio.flushes == flushes + 1);
     pump(); ++nowUS; pump(); move(0); pump(); move(157); pump();
-    assert(iface.dataQueued == 1 && radio.sent.size() == sent + 1);
+    assert(iface.txQueue.count == 1 && radio.sent.size() == sent + 1);
     move(149); radio.counts.visitTxUntil = nowUS + 100000; pump();
-    assert(!iface.dataQueued && radio.sent.size() == sent + 2 && radio.sent.back() == 149);
+    assert(!iface.txQueue.count && radio.sent.size() == sent + 2 && radio.sent.back() == 149);
     iface.hear(0, 6, nowUS);
     assert(!MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, false, nowUS));
     assert(MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, true, nowUS) == 6);
@@ -762,7 +1085,7 @@ int main() {
     radio.kinds.clear();
     iface.enqueue();
     pump();
-    assert(!iface.dataQueued && radio.kinds.size() == 1 &&
+    assert(!iface.txQueue.count && radio.kinds.size() == 1 &&
            radio.kinds.back() == MtkAwdl::TxKind::DataBaEligible);
 
     radio.counts.peerBaState = MtkAwdl::PeerBaState::Active;
@@ -770,18 +1093,18 @@ int main() {
     const auto beforeBa = radio.sent.size();
     for (unsigned i = 0; i < 50; ++i) iface.enqueue();
     pump();
-    assert(radio.sent.size() == beforeBa + 48 && iface.dataQueued == 2);
+    assert(radio.sent.size() == beforeBa + 48 && iface.txQueue.count == 2);
     // Taper in-flight limit to 16 in the final 10 ms before visitTxUntil.
-    iface.dataQueued = 0;
+    iface.txQueue.clear();
     radio.counts.visitTxUntil = nowUS + 8000;
     const auto beforeTaper = radio.sent.size();
     for (unsigned i = 0; i < 20; ++i) iface.enqueue();
     pump();
-    assert(radio.sent.size() == beforeTaper + 16 && iface.dataQueued == 4);
+    assert(radio.sent.size() == beforeTaper + 16 && iface.txQueue.count == 4);
 
     // On 2.4 GHz home (ch 1), IPv6 multicast (33:33:...) must be held for observed 5 GHz social
     // peer (ch 149) with urgentChannel=149 so mDNS/NDP resolves instead of failing with NWError -65553.
-    iface.dataQueued = 0;
+    iface.txQueue.clear();
     iface.urgentChannel = 0;
     iface.urgentUntil = 0;
     iface.infraChannel = 1;
@@ -794,8 +1117,8 @@ int main() {
     iface.hear(0, 149, nowUS);
     iface.observedPeers[1] = {};
     {
-        auto &m = iface.dataFrames[(iface.dataHead + iface.dataQueued++) % MtkAWDLInterface::dataCapacity];
-        m = {}; m.length = 58; m.queuedUS = nowUS;
+        auto &m = iface.allocate();
+        m.length = 58; m.queuedUS = nowUS;
         m.bytes[0] = 0x33; m.bytes[1] = 0x33; m.bytes[2] = 0x00; m.bytes[3] = 0x00; m.bytes[4] = 0x00; m.bytes[5] = 0xfb;
         memcpy(m.bytes + 6, &iface.requestedMac, 6);
         m.bytes[12] = 0x86; m.bytes[13] = 0xdd;
@@ -806,12 +1129,12 @@ int main() {
     const auto visBeforeMcast = iface.visitRequests;
     const auto sentBeforeMcast = radio.sent.size();
     pump();
-    assert(iface.dataQueued == 1 && radio.sent.size() == sentBeforeMcast);
+    assert(iface.txQueue.count == 1 && radio.sent.size() == sentBeforeMcast);
     assert(iface.urgentChannel == 149 && iface.visitRequests == visBeforeMcast + 1);
     // When radio enters 149, multicast flushes cleanly on 149.
     move(149);
     pump();
-    assert(!iface.dataQueued && radio.sent.size() == sentBeforeMcast + 1 &&
+    assert(!iface.txQueue.count && radio.sent.size() == sentBeforeMcast + 1 &&
            radio.sent.back() == 149 && radio.kinds.back() == MtkAwdl::TxKind::GroupData);
 
     // On non-social 5 GHz home (157) in Discovery:
@@ -824,10 +1147,10 @@ int main() {
     iface.offchanMdnsToggle = 0;
     iface.urgentChannel = 0;
     iface.urgentUntil = 0;
-    iface.dataQueued = 0;
+    iface.txQueue.clear();
     auto pushMcast = [&](uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5) {
-        auto &m = iface.dataFrames[(iface.dataHead + iface.dataQueued++) % MtkAWDLInterface::dataCapacity];
-        m = {}; m.length = 58; m.queuedUS = nowUS;
+        auto &m = iface.allocate();
+        m.length = 58; m.queuedUS = nowUS;
         m.bytes[0] = 0x33; m.bytes[1] = 0x33; m.bytes[2] = b2; m.bytes[3] = b3; m.bytes[4] = b4; m.bytes[5] = b5;
         memcpy(m.bytes + 6, &iface.requestedMac, 6);
         m.bytes[12] = 0x86; m.bytes[13] = 0xdd;
@@ -839,12 +1162,12 @@ int main() {
     const auto sentBefore5gMdns = radio.sent.size();
     pushMcast(0x00, 0x00, 0x00, 0xfb);
     pump(); // 1st mDNS (odd) -> sent immediately on 157
-    assert(!iface.dataQueued && radio.sent.size() == sentBefore5gMdns + 1 && radio.sent.back() == 157);
+    assert(!iface.txQueue.count && radio.sent.size() == sentBefore5gMdns + 1 && radio.sent.back() == 157);
     pushMcast(0x00, 0x00, 0x00, 0xfb);
     pump(); // 2nd mDNS (even) -> held for 149 with urgentChannel=149
-    assert(iface.dataQueued == 1 && iface.urgentChannel == 149);
+    assert(iface.txQueue.count == 1 && iface.urgentChannel == 149);
     move(149); pump();
-    assert(!iface.dataQueued && radio.sent.back() == 149);
+    assert(!iface.txQueue.count && radio.sent.back() == 149);
     // Solicited-Node NS matching stale peer dst (last 3 bytes 4,5,6) immediately revives NDP sync!
     move(157);
     iface.hear(0, 149, nowUS - 200000000ULL); // stale (200s old)
@@ -856,7 +1179,7 @@ int main() {
 
     // Flushing a held unicast packet on ch 149 keeps heldVisit alive for a 300 ms handoff bridge
     // so serviceVisitPlan() does not flap AWAY -> DISC -> AWAY in the ~4 ms before TX_FREE awayAck.
-    iface.dataQueued = 0;
+    iface.txQueue.clear();
     iface.urgentChannel = 0;
     iface.urgentUntil = 0;
     iface.heldVisit = {};
@@ -874,14 +1197,14 @@ int main() {
     iface.observedPeers[0].sync.opClasses[2] = 128;
     iface.enqueue();
     pump();
-    assert(iface.dataQueued == 1 && iface.urgentChannel == 149);
+    assert(iface.txQueue.count == 1 && iface.urgentChannel == 149);
     memcpy(iface.heldVisit.address, dst, 6);
     iface.heldVisit.channel = 149;
     iface.heldVisit.timeUS = nowUS;
     nowUS += 50000;
     move(149);
     pump();
-    assert(!iface.dataQueued && radio.sent.back() == 149);
+    assert(!iface.txQueue.count && radio.sent.back() == 149);
     // 4 ms after flush (before awayAck arrives): activeVisitPeer must still stay on 149.
     const auto bridgeStart = nowUS;
     assert(iface.heldVisit.matches(dst, 149));
@@ -904,7 +1227,7 @@ int main() {
     iface.hear(1, 157, nowUS);
     iface.enqueue();
     pump();
-    assert(!iface.dataQueued && radio.sent.back() == 157 && iface.heldVisit.timeUS == 0);
+    assert(!iface.txQueue.count && radio.sent.back() == 157 && iface.heldVisit.timeUS == 0);
 
     // Non-owner home packet must NOT spin-block in serviceData() when timingPeer is locked to another owner.
     const uint8_t otherOwner[6] = {0x02, 9, 9, 9, 9, 9};
@@ -915,14 +1238,14 @@ int main() {
     iface.dataActivity.note(dst, nowUS);
     iface.enqueue();
     pump();
-    assert(!iface.dataQueued && radio.sent.back() == 157);
+    assert(!iface.txQueue.count && radio.sent.back() == 157);
     assert(memcmp(iface.timingPeer, otherOwner, 6) == 0);
 
     // Early away-channel arrival (visitTxNotBefore > now) holds TX without dropping frames,
     // schedules dataPump for the remaining wait, releases on boundary or early peer RX,
     // and channelChanged resets any pending long wait back to 1 us.
     iface.currentSessionPlan = {};
-    iface.dataQueued = 0;
+    iface.txQueue.clear();
     iface.observedPeers[0] = {};
     iface.observedPeers[1] = {};
     iface.hear(0, 149, nowUS);
@@ -940,25 +1263,25 @@ int main() {
     const auto sentBeforeEarlyHold = radio.sent.size();
     iface.enqueue();
     pump();
-    assert(iface.dataQueued == 1 && radio.sent.size() == sentBeforeEarlyHold);
+    assert(iface.txQueue.count == 1 && radio.sent.size() == sentBeforeEarlyHold);
     assert(iface.dataPumpPending && iface.pump.delay == 12000);
     nowUS += 11999;
     pump();
-    assert(iface.dataQueued == 1 && radio.sent.size() == sentBeforeEarlyHold);
+    assert(iface.txQueue.count == 1 && radio.sent.size() == sentBeforeEarlyHold);
     assert(iface.dataPumpPending && iface.pump.delay == 100);
     ++nowUS;
     pump();
-    assert(!iface.dataQueued && radio.sent.size() == sentBeforeEarlyHold + 1 && radio.sent.back() == 149);
+    assert(!iface.txQueue.count && radio.sent.size() == sentBeforeEarlyHold + 1 && radio.sent.back() == 149);
     // Early peer RX clears visitTxNotBefore and releases queued TX immediately.
     radio.counts.visitTxNotBefore = nowUS + 12000;
     iface.enqueue();
     pump();
-    assert(iface.dataQueued == 1 && iface.dataPumpPending && iface.pump.delay == 12000);
+    assert(iface.txQueue.count == 1 && iface.dataPumpPending && iface.pump.delay == 12000);
     // Returning home while dataPumpPending holds a 12 ms delay resets timer to 1 us.
     move(157);
     assert(iface.dataPumpPending && iface.pump.delay == 1);
     move(149);
     radio.counts.visitTxNotBefore = 0;
     pump();
-    assert(!iface.dataQueued && radio.sent.back() == 149);
+    assert(!iface.txQueue.count && radio.sent.back() == 149);
 }

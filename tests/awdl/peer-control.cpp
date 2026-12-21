@@ -5,8 +5,10 @@
 #include <vector>
 #include <random>
 #include <HAL/MtkAwdlServicePeers.hpp>
+#include <HAL/MtkAwdlTxScheduler.hpp>
 #include <HAL/MtkAwdlUnicastMI.hpp>
 #include <HAL/MtkLLWSetup.hpp>
+#include <HAL/MtkLLWTxAudit.hpp>
 
 using namespace MtkAwdl;
 struct Mac {
@@ -115,6 +117,11 @@ struct IO80211SkywalkInterface {
     void reportDataPathEvents(unsigned event, void *p, size_t n, bool async);
 };
 struct MtkAWDLInterface : IO80211SkywalkInterface {
+    MtkAwdl::HomeTxScheduler homeTx;
+    MtkAwdl::TxQueue<8> txQueue;
+    struct Frame { TxLinks links; bool lowLatency; } dataFrames[8]{};
+    LLWTxAudit llwAudit;
+    unsigned llwQueued = 0;
     PeerCache peerCache;
     UnicastMI unicastMI;
     LLWSetup llwSetup{};
@@ -163,6 +170,7 @@ struct MtkAWDLInterface : IO80211SkywalkInterface {
     int setPEER_CACHE_CONTROL(apple80211_peer_cache_control *);
     void servicePeerControl(AirportItlwm *, const AnnouncementCompletions &);
     void resetPeerControl();
+    void clearLLWTraffic();
     int cache(unsigned op, const Mac &mac) {
         apple80211_peer_cache_control cmd{1,op,{}};
         memcpy(cmd.peer,mac.bytes,6);
@@ -291,8 +299,18 @@ static void testControl() {
     auto old=++counts.umiIssued;
     // Sync can be disabled and re-enabled between IPv6 state polls.
     flows.entries[1].sent = timeUS;
+    auto &queue = iface.txQueue;
+    const auto *first = queue.append(iface.dataFrames);
+    queue.append(iface.dataFrames)->lowLatency = true;
+    ++iface.llwQueued;
+    const auto *last = queue.append(iface.dataFrames);
+    iface.homeTx.active = true;
+    iface.homeTx.clocks[0].bind(c.bytes, 149, 1);
     iface.cache(0,c); iface.resetPeerControl();
     assert(!flows.entries[1].sent);
+    assert(!iface.llwQueued && iface.llwAudit.flushed == 1 && queue.count == 2);
+    assert(&iface.dataFrames[queue.head] == first && &iface.dataFrames[queue.tail] == last);
+    assert(!iface.homeTx.active && !iface.homeTx.clocks[0].channel);
     assert(!tx.pending && !iface.peerCache.depth && !iface.peerCache.live && !iface.servicePeers.binding.generation);
     iface.request(a); pump();
     counts.umiDone=old; pump(); assert(events.empty());

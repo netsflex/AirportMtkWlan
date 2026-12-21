@@ -30,7 +30,8 @@ Keep a bootable copy of the previous EFI. Choose one configuration per boot.
 | Omit `-mtkllw` | Leave the companion off and keep the normal infrastructure WCID range. |
 | `-mtkllw amtk_awdl_dual=0` | Enable LLW and keep a single AWDL station. Use this to isolate the effect of the second WCID. |
 | `-mtkllw amtk_awdl_dual=1` | Reserve WCID 13 and require a live LLW binding for secondary admission. |
-| `-mtkllw` | Reserve WCID 13 and allow two active home-channel AWDL peers even before an LLW session. Equivalent to `amtk_awdl_dual=2` with `-mtkllw`. |
+| `-mtkllw` | Reserve WCID 13 and allow two active home-channel AWDL peers even before an LLW session. Schedule eligible unicast traffic independently. Equivalent to `amtk_awdl_dual=2 amtk_awdl_sched=1` with `-mtkllw`. |
+| `-mtkllw amtk_awdl_sched=0` | Keep ordinary dual-station admission and use the original shared FIFO and timing policy. |
 | `-mtkllw amtk_llw_timing=1` | Also collect per-packet receive timing and TID 7 negotiation history. Leave the timing option off for normal use. |
 
 The second station shares the home channel. Only the timing owner can
@@ -50,6 +51,30 @@ for both stations combined (`dAgg`) and WCID 13 alone (`dAgg13`). Either
 station may carry the file. Compare the same file and channel in mode 1
 and check cursor responsiveness separately. A stall counter reports
 backpressure and cannot establish packet loss.
+
+## Comparing home-channel transmit scheduling
+
+Use the same two peers, file and connection order with and without
+`amtk_awdl_sched=0`. Keep `-mtkllw` and the default dual mode in both runs.
+Check that both WCIDs are active on the same 5 GHz channel. Record cursor
+responsiveness and transfer time. Repeat with LLW audio active, then check
+single-peer throughput and cross-channel discovery separately.
+
+`sh tools/awdl-concurrent.sh 90` displays the scheduler state in `sched`.
+The following pairs are ordered by WCID 14/13. A dash means the sample or
+delta was unavailable. The scheduler first publishes after a pair qualifies.
+
+| Column | Meaning |
+|---|---|
+| `dSent` | Successful driver submissions during the interval. Use firmware and application counters to verify delivery. |
+| `dBypass` | Submissions ahead of the global FIFO head, including LLW priority within one station. |
+| `dPause` | Transitions into a per-station timing pause. |
+| `maxWaitUS` | Peak enqueue-to-submission delay in microseconds over the interface lifetime for each WCID slot. |
+| `inFlight` | Outstanding dedicated data frames at the most recent snapshot. |
+
+The stations share one DMA ring. If both peers leave the channel together,
+both queues can pause. The scheduler cannot prevent scan interruptions
+or guarantee an application-level latency bound.
 
 ## Standalone scanning
 

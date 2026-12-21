@@ -101,13 +101,17 @@ UInt32 MtkLLWInterface::submit(OSObject *owner, IOSkywalkTxSubmissionQueue *,
         auto *base = p->getPacketBufferCount() == 1 ?
             reinterpret_cast<const uint8_t *>(p->getDataVirtualAddress()) : nullptr;
         // Sharing a home channel does not transfer ownership of the radio.
-        if (self->rejects.accept(a!=nullptr, a && a->ipv6Enabled, a && a->dataFrames,
-            a && a->llwQueued<32, a && a->dataQueued<a->dataCapacity-a->dataDoneCapacity,
+        const bool accepted = self->rejects.accept(a!=nullptr, a && a->ipv6Enabled, a && a->dataFrames,
+            a && a->llwQueued < a->llwCapacity,
+            a && a->txQueue.count < (a->homeTx.active ? a->dataCapacity + a->llwCapacity :
+                                                        a->dataCapacity - a->dataDoneCapacity),
             base,off,len,[a](const uint8_t *dst) {
                 return !a->currentSessionPlan.hasOwner || a->currentSessionPlan.matchesOwner(dst) ||
                     a->canShareHome(dst, a->clockUS(), true);
-            })) {
-            auto &slot = a->dataFrames[(a->dataHead + a->dataQueued++) % a->dataCapacity];
+            });
+        auto *frame = accepted ? a->txQueue.append(a->dataFrames) : nullptr;
+        if (frame) {
+            auto &slot = *frame;
             slot.queuedUS = a->clockUS();
             slot.serviceGeneration = a->servicePeers.generation(base + off);
             slot.lowLatency = true;
@@ -120,13 +124,14 @@ UInt32 MtkLLWInterface::submit(OSObject *owner, IOSkywalkTxSubmissionQueue *,
             memcpy(slot.bytes + 6, &mac, 6);
             self->count(self->tx, "MtkLLWTxQueued");
         } else {
+            if (accepted) ++self->rejects.shared;
             ++self->txDrop;
             self->count(self->dropped, "MtkLLWDrops");
         }
         // This two-queue nexus has no separate TX completion queue.
         pool->deallocatePacket(p);
     }
-    if (a && a->dataQueued) a->scheduleDataPump();
+    if (a && a->txQueue.count) a->scheduleDataPump();
     return n;
 }
 
@@ -201,21 +206,9 @@ void MtkAWDLInterface::llwWorker(void *context, void *)
             if (child) {
                 self->llw = nullptr;
                 child->parent = nullptr;
-                // Remove LLW frames without reordering the remaining AWDL queue.
-                unsigned kept = 0;
-                for (unsigned i = 0; i < self->dataQueued; ++i) {
-                    const auto &slot = self->dataFrames[(self->dataHead + i) % dataCapacity];
-                    if (slot.lowLatency) continue;
-                    if (i != kept)
-                        self->dataFrames[(self->dataHead + kept) % dataCapacity] = slot;
-                    ++kept;
-                }
-                self->dataQueued = kept;
                 self->llwAudit.detached += self->llwQueued;
-                self->llwQueued = 0;
-                self->llwFlows.clear();
+                self->clearLLWTraffic();
                 self->servicePeers.retireBinding();
-                self->resetLLWRxHandoff();
                 for (auto *q : child->queues) if (q) q->disable();
                 *static_cast<MtkLLWInterface **>(arg) = child;
             }
