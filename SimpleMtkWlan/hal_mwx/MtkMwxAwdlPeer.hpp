@@ -766,11 +766,16 @@ struct LlwRxHandoff {
     }
 };
 
-// A valid primary generation identifies work for the secondary even when
-// no companion is bound. Both identities must survive firmware waits.
-struct SecondaryRequest {
+// Station changes belong to the generation and radio visit that queued
+// them. A primary migration without a split assignment has no LLW token.
+struct StationRequest {
     uint32_t primaryGeneration, llwGeneration;
-    explicit operator bool() const { return primaryGeneration != 0; }
+    uint32_t visit = 0;
+    bool secondary = false;
+
+    bool profileMove() const {
+        return primaryGeneration && !secondary && !llwGeneration;
+    }
 };
 
 struct Slot {
@@ -785,6 +790,8 @@ struct Slot {
     bool staMayExist;
     bool active;
     uint32_t generation;
+    // Nonzero only for WCID 13 leased to a cross-band LLW binding.
+    uint32_t visitGeneration;
     // Station teardown drains management and data. Only dedicated data
     // frames consume the per-station share of the radio's data budget.
     uint32_t inFlight;
@@ -794,11 +801,14 @@ struct Slot {
     LlwRxHandoff llwRx;
     RxBa rxBa[rxBaTids];
     uint64_t lastDataAckUS, lastDataRxUS;
+    // Installation or unicast reception on this station's PHY profile.
+    // Traffic heard on the other band must not keep this profile alive.
+    uint64_t profileUS;
     // The same WCID may carry data on both the associated and visit channels.
     struct ChannelAck {
         uint8_t channel;
         uint64_t timeUS;
-    } homeAck, awayAck;
+    } homeAck, awayAck, homeAggregateAck;
 
     void reset() {
         // A warm restart can retain TXWI tokens until their TX-free event.
@@ -812,6 +822,17 @@ struct Slot {
         if (!ch) return 0;
         if (homeAck.channel == ch) return homeAck.timeUS;
         return awayAck.channel == ch ? awayAck.timeUS : 0;
+    }
+
+    void noteDataRx(uint8_t ch, uint64_t now) {
+        lastDataRxUS = now;
+        if (ch == channel) profileUS = now;
+    }
+
+    bool profileRecent(uint64_t now, uint64_t lifetime) const {
+        const auto ack = lastAckOnChannel(channel);
+        const auto last = ack > profileUS ? ack : profileUS;
+        return active && last && now >= last && now - last < lifetime;
     }
 
     void stopRxBa() {
@@ -955,13 +976,14 @@ struct Slot {
 
 private:
     void prepareStation(const uint8_t *destination, uint8_t newChannel, ChannelWidth newWidth) {
+        visitGeneration = 0;
         dataInFlight = 0;
         ba = {};
         llw = {};
         for (auto &session : rxBa)
             session = {};
-        lastDataAckUS = lastDataRxUS = 0;
-        homeAck = awayAck = {};
+        lastDataAckUS = lastDataRxUS = profileUS = 0;
+        homeAck = awayAck = homeAggregateAck = {};
         channel = newChannel;
         width = newWidth;
         memcpy(mac, destination, sizeof(mac));

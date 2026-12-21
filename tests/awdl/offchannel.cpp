@@ -101,7 +101,7 @@ struct Simulation {
 };
 static Simulation sim;
 uint64_t mwx_now_us() { return sim.now; }
-int ieee80211_mhz2ieee(int freq, int) { return freq == 2437 ? 6 : (freq - 5000)/5; }
+int ieee80211_mhz2ieee(int freq, int) { return freq < 5000 ? (freq - 2407)/5 : (freq - 5000)/5; }
 int ieee80211_chan2ieee(Ic *, ieee80211_channel *c) { return ieee80211_mhz2ieee(c->ic_freq,0); }
 void mwx_node_chan_width(Node *, uint8_t *w, uint8_t *c) { *w = CMD_CBW_80MHZ; *c = 155; }
 int mwx_mcu_send_msg(mwx_softc *sc, int cmd, void *bytes, size_t size, int *seq) {
@@ -205,7 +205,7 @@ static void visitAccounting() {
         v.away = 149;
         for (auto tag : {MwxAwdlTx::Sync, MwxAwdlTx::Service, MwxAwdlTx::VerifiedService,
                          MwxAwdlTx::BaAction, MwxAwdlTx::BaRequest, MwxAwdlTx::LlwAction, MwxAwdlTx::Data,
-                         MwxAwdlTx::GroupData, MwxAwdlTx::None}) {
+                         MwxAwdlTx::GroupData, MwxAwdlTx::UnicastMI, MwxAwdlTx::None}) {
             assign(&sc, &old, tag);
             assert(old.mt_awdl_visit == (old.mt_awdl_away ? v.managementVisit : 0));
             bool data = tag == MwxAwdlTx::Data || tag == MwxAwdlTx::GroupData;
@@ -320,6 +320,50 @@ static void schedule() {
     v.slots[0] = 0; assert(!due());
     v.slots[0] = 157; assert(!due());
 }
+static void supplementalVisit() {
+    mwx_softc sc;
+    auto &v = sc.sc_offchan;
+    sim = {};
+    sim.now = 16 * MtkAwdl::visitPeriodUS;
+    sc.sc_ic.ic_channels[1] = {2412, 0};
+    sc.node.ni_chan = &sc.sc_ic.ic_channels[1];
+    v.home = 1;
+    v.sessionMode = MtkAwdl::SessionMode::HomeSession;
+    v.allowHomeData = v.suppressHomeBusyBlock = true;
+    v.minHomeGapMs = 60;
+    v.noteHomeActivity(sim.now);
+    MwxOffchannel::Visit visit{};
+    auto due = [&] { return mwx_offchan_due(&sc, visit); };
+    v.peer = {0, sim.now + 2000000, 65536, 0xc4c4, 149, 0, 80};
+    sim.now += 2 * 65536 - 26000;
+    assert(!due());
+    v.peer.supplemental = true;
+    assert(due() && visit.aligned && visit.channel == 149 && visit.homeMs == 60);
+    assert(visit.dwellMs == 131 && visit.txStartUS == sim.now + 26000);
+    assert(visit.end == visit.txStartUS + 65536);
+    sc.sc_ic.ic_wcl_scan_requested = true;
+    assert(!due());
+    sc.sc_ic.ic_wcl_scan_requested = false;
+    v.paused = true;
+    assert(!due());
+    v.paused = false;
+    v.retryAfter = sim.now + 1;
+    assert(!due());
+    v.retryAfter = 0;
+    v.homeSince = sim.now - 59999;
+    assert(!due());
+    --v.homeSince;
+    assert(due());
+    MwxVisitRadio radio{&sc};
+    v.visit(radio, {1,CMD_CBW_20MHZ,1}, visit);
+    assert(v.serviceVisits == 1 && v.peerVisits == 1 && !v.sweepVisits);
+    assert(v.phase == Phase::Home && v.physical() == 1 && sim.resumes == 1);
+    v.peer.validUntilUS = sim.now;
+    assert(!due() && !v.plan(sim.now).channel);
+    v.peer = {};
+    assert(!due());
+}
+
 static void visit(mwx_softc &sc, uint8_t target, uint64_t remaining = 150000) {
     MwxVisitRadio radio{&sc};
     const auto resumes = sim.resumes;
@@ -747,6 +791,7 @@ int main() {
     standalone();
     visitAccounting();
     schedule();
+    supplementalVisit();
     adaptivePacing();
     sweepCoverage(true);
     sweepCoverage(false);

@@ -9,6 +9,7 @@ namespace MtkAwdl {
 constexpr uint64_t visitPeriodUS = 65536;
 constexpr uint64_t visitLeadUS = 10000;
 constexpr uint64_t visitTxMarginUS = 15000;
+constexpr uint16_t serviceHomeGapMs = 60;
 constexpr uint64_t peerTxHoldUS = 800000;
 // Away-channel sync holdover: an iPhone in Idle/Low Power on ch 149 is often heard
 // every 2.1-3.1 s across off-channel sweeps; crystal drift over 6 s is < 0.15 ms (< 1% AW).
@@ -19,6 +20,47 @@ constexpr uint64_t awayBlindMifPeriodUS = 21000;
 constexpr uint64_t awayAwStartWindowUS = 6000;
 constexpr uint64_t awayRxReplyMinIntervalUS = 32000;
 constexpr uint64_t awayRxReplyPendingWindowUS = 10000;
+
+// Time of counter zero modulo the full 16-bit AW counter wrap. Four AWs
+// form one channel entry. The down counter ends at the next entry boundary.
+inline uint64_t awEpochUS(const ItlAWDL::PeerSyncInfo &sync, uint64_t heardUS)
+{
+    const uint64_t period = uint64_t(sync.awPeriodTU) * 4096;
+    if (!period) return 0;
+    const auto wrap = period * 16384;
+    const auto end = heardUS % wrap + uint64_t(sync.downCounterTU) * 1024;
+    return (end + wrap - (sync.awCounter / 4 + 1) * period) % wrap;
+}
+
+// The native interface advances four 16 TU AWs per event. Other periods
+// remain usable for per-destination radio gates, never as the native clock.
+struct RtgClock {
+    static constexpr uint64_t wrapUS = visitPeriodUS * 16384;
+    uint64_t epochUS = 0, untilUS = 0;
+    uint8_t address[6]{};
+
+    bool active(uint64_t now) const { return now < untilUS; }
+    uint64_t elapsed(uint64_t now) const {
+        return (now % wrapUS + wrapUS - epochUS) % wrapUS;
+    }
+    uint16_t counter(uint64_t now) const {
+        return uint16_t(elapsed(now) / (visitPeriodUS / 4));
+    }
+    uint64_t boundary(uint64_t now) const {
+        return now - elapsed(now) % visitPeriodUS;
+    }
+
+    // Sample the middle of each destination slot to select the source
+    // entry with the most overlap. TX still checks the exact peer interval.
+    static uint16_t project(uint16_t mask, uint64_t source, uint64_t destination) {
+        constexpr auto cycle = visitPeriodUS * 16;
+        const auto src = source % cycle, dst = destination % cycle;
+        // Break half-entry ties symmetrically for the reverse projection.
+        const unsigned shift = unsigned((dst + cycle - src + visitPeriodUS / 2 -
+                                         unsigned(dst < src)) / visitPeriodUS) & 15;
+        return uint16_t((uint32_t(mask) | (uint32_t(mask) << 16)) >> shift);
+    }
+};
 
 struct AwayMifTimingDecision {
     bool sendNow = true;
@@ -137,6 +179,14 @@ struct VisitPeerWindow {
     uint8_t widthMhz = 20;
     uint8_t channels[16] = {};
     uint8_t address[6] = {};
+    bool supplemental = false;
+    uint64_t dataUntilUS = 0;
+
+    bool present(uint8_t ch, uint64_t now) const {
+        if (!mask || !periodUS || ch != channel || now >= validUntilUS) return false;
+        const uint64_t cycle = uint64_t(periodUS) * 16;
+        return mask & (1u << ((now % cycle + cycle - cyclePhaseUS) % cycle / periodUS));
+    }
 
     unsigned slotCount() const {
         unsigned n = 0;
@@ -144,6 +194,26 @@ struct VisitPeerWindow {
         return n;
     }
     bool sparse() const { return slotCount() <= 3; }
+    uint16_t maskAt(const RtgClock &rtg, uint64_t now) const {
+        return rtg.active(now) && periodUS == visitPeriodUS ?
+            RtgClock::project(mask, cyclePhaseUS, rtg.epochUS) : mask;
+    }
+
+    // Limit dense service schedules to half a cycle. Blind probes
+    // use at most one advertised opportunity per group of four.
+    void limitSupplemental(bool probe) {
+        if (!probe && slotCount() <= 8) return;
+        uint16_t selected = 0;
+        for (unsigned i = 0; i < 16; i += 4) {
+            unsigned group = mask & (0xfu << i);
+            selected |= uint16_t(group & (0u - group));
+            if (!probe) {
+                group &= group - 1;
+                selected |= uint16_t(group & (0u - group));
+            }
+        }
+        mask = selected;
+    }
 
     // cyclePhaseUS is the local clock modulo one peer cycle at the start of slot zero.
     VisitRun nextRun(uint64_t now, uint64_t lead = visitLeadUS) const {
@@ -187,6 +257,82 @@ struct VisitPeerWindow {
     }
 };
 
+// Both data owners and service guests use the destination's own AW clock.
+template<class Observation>
+VisitPeerWindow peerWindow(const Observation &p, uint8_t target, uint64_t until)
+{
+    VisitPeerWindow window{};
+    const uint32_t period = uint32_t(p.sync.awPeriodTU) * 4096;
+    if (!period || !target) return {};
+    for (unsigned i = 0; i < 16; ++i) {
+        if (p.sync.channels[i] == target) window.mask |= uint16_t(1u << i);
+        else if (p.sync.channels[i]) window.awayMask |= uint16_t(1u << i);
+    }
+    if (!window.mask) return {};
+    const uint64_t cycle = uint64_t(period) * 16;
+    window.cyclePhaseUS = awEpochUS(p.sync, p.lastScheduleUS) % cycle;
+    window.validUntilUS = until;
+    window.periodUS = period;
+    window.channel = target;
+    window.widthMhz = advertisedChannelWidth(p.sync.channels, p.sync.opClasses, target);
+    memcpy(window.channels, p.sync.channels, sizeof(window.channels));
+    memcpy(window.address, p.address, sizeof(window.address));
+    return window;
+}
+
+template<class Observation, size_t N>
+const Observation *serviceSchedule(const Observation (&peers)[N], const uint8_t *mac, uint64_t now)
+{
+    const Observation *latest = nullptr;
+    for (const auto &p : peers) {
+        if (!p.frames || !p.lastScheduleUS || now < p.lastScheduleUS ||
+            now - p.lastScheduleUS >= awayScheduleFreshUS || memcmp(p.address, mac, 6)) continue;
+        if (!latest || p.lastScheduleUS > latest->lastScheduleUS) latest = &p;
+    }
+    return latest;
+}
+
+// A service can use an existing visit without acquiring its owner's station.
+// Only a fresh schedule from the requested MAC can open additional windows.
+template<class Observation, size_t N>
+VisitPeerWindow serviceWindow(const Observation (&peers)[N], const uint8_t *mac,
+                              const MacRadioProfile &radio, const uint8_t *slots,
+                              uint64_t now, uint8_t existingTarget = 0,
+                              const RtgClock &rtg = {}, bool requireCommon = false)
+{
+    if (!radio.offchanEnabled || radio.isStandalone() || radio.homeIs5GSocial()) return {};
+    const auto *latest = serviceSchedule(peers, mac, now);
+    if (!latest) return {};
+    const auto &sync = latest->sync;
+    // Keep a usable 5 GHz home path when the peer still advertises it.
+    if (radio.is5G() && radio.homeAllowed && sequenceContains(sync.channels, radio.homeChannel))
+        return {};
+    if (radio.is5G() && radio.homeAllowed &&
+        classifyPeer(peers, mac, radio, now).isSameChannel()) return {};
+    const unsigned primary = radio.canVisitSocial(149) ? ItlAWDL::syncChannelSlots(sync, 149) : 0;
+    const unsigned alternate = radio.canVisitSocial(44) ? ItlAWDL::syncChannelSlots(sync, 44) : 0;
+    const uint8_t target = existingTarget ? existingTarget : (primary >= alternate ? 149 : 44);
+    if (!isSocial5G(target) || !radio.canVisitSocial(target)) return {};
+    auto window = peerWindow(*latest, target, latest->lastScheduleUS + awayScheduleFreshUS);
+    // The existing owner's physical visit already limits this transmission.
+    // A native discovery bitmap may omit usable slots within that visit.
+    if (!window.mask || existingTarget) return window;
+    // Prefer common RTG slots. Before registration the native sequence may
+    // still describe discovery, so retain the peer's advertised opportunities.
+    uint16_t common = 0;
+    for (unsigned i = 0; i < 16; ++i)
+        if (slots[i] == target) common |= uint16_t(1u << i);
+    if (rtg.active(now) && window.periodUS == visitPeriodUS)
+        common = RtgClock::project(common, rtg.epochUS, window.cyclePhaseUS);
+    common &= window.mask;
+    if (requireCommon && (!common || !rtg.active(now) || window.periodUS != visitPeriodUS ||
+                          !sequenceContains(sync.channels, radio.homeChannel))) return {};
+    if (common) window.mask = common;
+    window.limitSupplemental(!common);
+    window.supplemental = true;
+    return window;
+}
+
 // A snapshot of two unicast data paths on the same home channel.
 // The older observation limits the lifetime of the whole pair.
 struct HomePair {
@@ -198,6 +344,22 @@ struct HomePair {
         return generation && generation == gen && channel && channel == ch && confirmedUS && now >= confirmedUS &&
             now - confirmedUS < sessionHomeYieldUS &&
             !memcmp(primary, first, 6) && !memcmp(candidate, other, 6);
+    }
+};
+
+// A station assignment outlives individual radio excursions. It grants no
+// airtime: each transmission still needs the corresponding physical window.
+struct CrossBandStations {
+    uint8_t primary[6]{}, channel = 0, home = 0;
+    uint32_t generation = 0;
+    uint64_t untilUS = 0, replyUntilUS = 0;
+
+    bool active(uint8_t currentHome, uint32_t binding, uint64_t now) const {
+        return binding && generation == binding && home == currentHome && now < untilUS;
+    }
+
+    bool matches(const uint8_t *mac, uint8_t ch) const {
+        return channel && channel == ch && !memcmp(primary, mac, 6);
     }
 };
 
@@ -217,6 +379,8 @@ struct VisitIntent {
     bool guardServicePeers = false;
     uint8_t llwPeer[6] = {};
     uint32_t llwGeneration = 0;
+    VisitPeerWindow llwVisit{};
+    CrossBandStations stations{};
     HomePair homePair{};
 };
 
@@ -358,6 +522,7 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile
         if (ack.matches(p.address, target) && ack.timeUS > active) active = ack.timeUS;
         uint64_t until = active ? active + visitPeerFreshUS : 0;
         const bool hasActiveData = until && now < until;
+        const auto dataUntil = hasActiveData && now >= active ? active + visitOwnerStickyUS : 0;
         const bool isStickyOwner = preferredOwner &&
             !memcmp(p.address, preferredOwner, 6) &&
             hasActiveData && now >= active && now - active < visitOwnerStickyUS;
@@ -390,23 +555,12 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile
                     continue;
             }
         }
-        uint16_t mask = 0, awayMask = 0;
-        for (unsigned i = 0; i < 16; ++i) {
-            if (p.sync.channels[i] == target) mask |= uint16_t(1u << i);
-            else if (p.sync.channels[i]) awayMask |= uint16_t(1u << i);
-        }
-        const uint32_t period = uint32_t(p.sync.awPeriodTU) * 4096;
-        if (!mask || !period) continue;
-        const uint64_t end = p.lastScheduleUS + uint64_t(p.sync.downCounterTU) * 1024;
-        const unsigned next = (p.sync.awCounter / 4 + 1) & 15;
-        const uint64_t cycle = uint64_t(period) * 16;
         const auto scheduleEnd = p.lastScheduleUS + sessionPeerEvidenceUS;
-        const uint8_t widthMhz = advertisedChannelWidth(p.sync.channels, p.sync.opClasses, target);
-        best = {(end % cycle + cycle - uint64_t(next) * period) % cycle,
-                until < scheduleEnd ? until : scheduleEnd, period, mask, target, awayMask,
-                widthMhz > cls.preferredWidthMhz ? widthMhz : cls.preferredWidthMhz, {}, {}};
-        memcpy(best.channels, p.sync.channels, sizeof(best.channels));
-        memcpy(best.address, p.address, sizeof(best.address));
+        auto window = peerWindow(p, target, until < scheduleEnd ? until : scheduleEnd);
+        if (!window.mask) continue;
+        window.dataUntilUS = dataUntil;
+        if (window.widthMhz < cls.preferredWidthMhz) window.widthMhz = cls.preferredWidthMhz;
+        best = window;
         latest = active;
         bestScheduleUS = p.lastScheduleUS;
         selectedStickyOwner = isStickyOwner;

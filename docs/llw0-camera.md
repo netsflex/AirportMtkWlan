@@ -15,10 +15,10 @@ The peer control path requires an MT7922, build 25G342, the companion worker and
 
 ## Data path
 
-- The AWDL workloop serializes queue access. LLW can occupy up to 32 slots. The driver checks the destination on admission and again before transmission. It discards frames tagged with a retired service generation. When ordinary AWDL traffic is waiting, an LLW frame expires after 100 ms in the queue.
+- The AWDL workloop serializes queue access. LLW can occupy up to 32 slots across both queues. The driver checks the destination on admission and again before transmission. It discards frames tagged with a retired service generation. In the shared FIFO, LLW frames expire after 100 ms when ordinary AWDL traffic is waiting. Media queued for a specific visit can wait up to 800 ms in a separate FIFO.
 - Eligible LLW UDP packets use the voice queue and TID 7 with separate sequence numbers and Block Ack state. Other packets use non-QoS framing. LLW completions do not train the bulk AWDL rate controller.
 - Ordinary AWDL traffic takes precedence on receive. For Apple-encapsulated UDP replies with an IPv6 address starting with `fd`, the driver can match one of 16 recent LLW flows for up to 30 seconds. A probe reply may change its source port only when the MAC addresses, IPv6 endpoints and local port identify a unique flow.
-- Changing or disabling a binding retires the old peer's flow matches. IO80211 controls service registrations separately. The LLW parameter callback tracks the binding without programming firmware parameters.
+- Changing or disabling a binding retires the old peer's flow matches. Disabling AWDL sync also discards queued LLW frames, including those accepted before binding. Ordinary AWDL frames retain their order while IPv6 stays up. IO80211 controls service registrations separately.
 
 ## Peer control
 
@@ -26,7 +26,27 @@ The logical cache holds 32 peers and up to 64 pending operations. Adding a peer 
 
 A queued or submitted unicast master indication (MI) holds a reference to its peer. For the bound peer, deletion also checks the manager's Ensemble UMI status during the interval before IO80211 submits the MI. This read uses a private, build-specific layout at offset `0x102ac` where 1 means WAIT. The status is shared across the manager and cannot distinguish concurrent services by itself. Verify the layout before extending support to other builds.
 
-The driver validates the manager-owned template and TLV boundaries, then copies the payload under the controller gate. Event `0x45` identifies requests by MAC, so each destination can have one request pending. Up to four destinations may queue requests. A single firmware completion token limits submissions to one at a time. Transmission requires the same 5 GHz home channel. Only a matching successful TX-free completion reports success. The failure deadline is 1.5 seconds from acceptance, including time waiting for the radio. Disabling AWDL sync or tearing down the interface cancels pending operations and clears cached state.
+The driver validates the manager-owned template and TLV boundaries, then copies the payload under the controller gate. Event `0x45` identifies requests by MAC, so each destination can have one request pending. Up to four destinations may queue requests. A single firmware completion token limits submissions to one at a time. Only a matching successful TX-free completion reports success. The failure deadline is 1.5 seconds from acceptance, including time waiting for the radio. Disabling AWDL sync or tearing down the interface cancels pending operations and clears cached state.
+
+Unicast MI can use a permitted 5 GHz home channel or a visit to channel 149 or 44. A request can share a different owner's visit when the destination is reachable on the planned channel. During discovery or a home session, a pending request can schedule a visit before LLW binds or after it unbinds. This requires a fresh schedule from the destination and expires at the original request deadline.
+
+The interface checks the destination's latest schedule and can respond immediately to a frame or data ACK from that peer on the visited channel. Without a fresh schedule, recent activity on that channel is required. The HAL rechecks the transmit window before submission, preserving the return margin.
+
+### Reading unicast MI counters
+
+In `MtkAwdlUnicastMI`, `away`, `awayOK` and `awayNoAck` count off-channel submissions and their TX-free outcomes, even when completion arrives after returning home. These are subsets of `submitted`, `ok` and `noAck`. Subtract `queuedTimeout` from `timeout` to count requests that expired after submission.
+
+When `queuedTimeout` increases, `lastQueuedWait` shows the gates observed for the most recent request that expired before submission. Bits accumulate within that request. Zero means no blocking check was recorded. The mask gives neither the duration nor the order of the waits.
+
+| Bit | Condition |
+|---|---|
+| `0x01` | IPv6, the hardware MAC or a 5 GHz channel was unavailable. |
+| `0x02` | Another request held the firmware completion token. |
+| `0x04` | The request was for a different owner and home-channel sharing was unavailable. |
+| `0x08` | The channel, visit plan or transmit interval excluded the destination. |
+| `0x10` | The visit lacked a fresh peer schedule and recent activity from the destination. |
+| `0x20` | The peer's schedule did not put it at the start of an eligible availability window. |
+| `0x40` | The HAL returned `kIOReturnBusy` or `kIOReturnNotReady`. |
 
 ## Concurrent peers
 
@@ -36,9 +56,29 @@ On a permitted 5 GHz home channel in `HomeOnly` or `HomeSession`, a second peer 
 
 - A recent unicast LLW delivery to Skywalk permits replies to a bound or registered peer on that channel. Before the first delivery, the explicit LLW binding also needs a recent AWDL observation classified as local to that channel.
 - A validated native unicast MI request can precede registration. It still needs recent home-channel evidence. A cache entry by itself is insufficient.
-- Evidence expires after 1.5 seconds. Channel transitions, off-channel visits and restricted channels cannot use the sharing exception. Shared traffic cannot request a visit or rebind the timing peer.
+- Home sharing evidence expires after 1.5 seconds. Channel transitions, off-channel visits and restricted channels cannot use this exception.
 
 Shared LLW traffic uses TID 7 only when the destination has an eligible hardware station and QoS is available. While service tracking is active, the firmware worker rechecks replacement eligibility before DELBA and verifies ownership between installation steps.
+
+On a permitted 2.4 GHz home channel, the bound LLW peer can receive replies for 1.5 seconds after its most recent unicast LLW delivery to Skywalk on that channel. An ordinary AWDL observation or a traffic registration alone cannot open this path. Replies arriving during a visit can wait in the media FIFO. The driver rechecks the binding generation and radio state before sending. When the data owner is on another band, only the assigned companion can use this exception. Its replies use non-QoS LLW frames and leave the ordinary home data gate closed.
+
+### Cross-channel service visits
+
+The data owner retains its station and BA state. When an off-channel data session already exists, LLW can use the overlap between the physical visit and the bound peer's own availability windows. The driver keeps the existing visit channel, width and timing. A disjoint peer schedule can still leave no usable overlap.
+
+During discovery or a home session, the driver uses the latest schedule from the bound peer, valid for up to six seconds. It prefers slots shared with the native channel sequence. With no common slots it tries at most one advertised opportunity per four slots. Dense sequences reserve at least half the slots for home. The driver advertises the mixed sequence in TLV 18 while the binding needs these visits. A pending MI can use an earlier window if there is time to return home before the reserved visit.
+
+On MT7922 with a 2.4 GHz association, a cross-band LLW session can use a fresh 16 TU peer clock. The data owner supplies the reference when available. A bound media peer can supply it during discovery or when the home owner has no schedule. The native availability window events and the synchronization counters in announcements use this reference on both channels. The scheduler maps each destination's slots to the reference by time overlap. Actual transmissions still require the destination's own window and a valid radio interval.
+
+After LLW arrives at home, additional media visits require a mixed schedule advertising home and a 5 GHz social channel, a valid clock and common native slots. The driver can still use overlapping time on an existing data visit. It never extends a visit to complete station setup.
+
+When a home session takes over, a second peer with a recent away data ACK or reception can retain service windows for up to 1.5 seconds after that traffic. Only frames addressed to that peer may leave the ordinary FIFO during its supplemental window. The home station keeps its WCID and BA ownership. A binding starts a six-second probing interval. LLW traffic and pending MI for that binding refresh the interval. Repeated configuration and discovery traffic alone do not renew it.
+
+Supplemental visits allow up to 131 ms of dwell and require at least 60 ms back home between visits. Scan exclusion, power-save handshakes, retry backoff and the return margin still apply. The LLW FIFO checks the binding generation, channel, peer window and HAL transmit interval before each submission. It can submit up to four frames per batch. A waiting frame leaves the ordinary home FIFO free to drain.
+
+Compare deltas in `MtkAwdlUnicastMI` with `MtkAwdlSessionState.service` and `mask` for the planned supplemental channel and slots. `MtkAwdlOffchanStats.serviceVis` counts actual supplemental visits, a subset of `peerVis`. Sharing an existing data visit leaves `serviceVis` unchanged. In `MtkLLWAudio`, check `visitDepth` for queued frames, `awayTx` for off-channel submissions and `awayRx` for off-channel deliveries to Skywalk.
+
+`MtkAwdlRtgWindows` counts native window starts while the shared clock is in use. `planned` counts starts scheduled on 44 or 149, `matched` counts those reporting the scheduled channel and `reported` counts all starts reporting either channel. These are window boundary observations. Use media counters to verify delivery.
 
 ### Experimental dual WCID on MT7922
 
@@ -50,7 +90,19 @@ The experimental default (`amtk_awdl_dual=2`) also admits ordinary AWDL traffic 
 
 Either station may own the schedule. The other station can initiate TID 0 Block Ack negotiation when it has received unicast data and a transmit acknowledgement on the home channel within the previous 20 ms. Use `amtk_awdl_dual=1` for the previous LLW-only admission and negotiation policy.
 
-The timing owner still controls visits. The secondary cannot schedule a visit or transmit on the away channel. Retuning the shared BSS first requires confirmed secondary removal. If that fails, the driver defers the retune. A rejected second station leaves the first station usable. Idle cleanup allows a remaining peer to return to the original path after LLW ends.
+With a 2.4 GHz association and normal channel switching, a distinct bound LLW peer can use WCID 13 during a visit to 149 or 44. WCID 14 must own the AP-role BSS and be parked at home or match the visit channel and width. A station-only update requires at least 10 ms left in both the peer window and the radio transmit interval. The worker checks the visit ID and both generations across MCU waits. It leaves the BSS, channel configuration and the first station's agreements in place.
+
+In dual mode 2, the driver reserves WCID 14 for a distinct ordinary data source while the companion is active. Admission requires at least four recent unicast receptions or a successful aggregated transmission. Only traffic on the selected channel can renew the 1.5-second assignment. A visit also requires a fresh advertised window on an allowed channel. A home burst from either peer cannot displace a live visit. Expiry returns control to the regular session election.
+
+When media starts first, the companion may already hold WCID 14. The worker waits for outstanding transmissions and pending Block Ack work before transferring the primary. It can reuse the AP-role BSS when the channel and width match. A change of owner, binding or physical visit invalidates queued work. WCID 13 remains eligible only inside the companion's own window.
+
+The visiting station carries eligible UDP feedback as non-aggregated QoS data on TID 7 with its own sequence numbers. It can accept a TID 7 receive Block Ack agreement, including the handoff from direct delivery. Transmit aggregation negotiation remains on the home channel. The visiting station can transmit only inside the bound peer's window on the matching channel. An unavailable station leaves the existing non-QoS fallback available.
+
+In dual mode 2 with normal switching and a 2.4 GHz association, a short return home preserves the same peer's 5 GHz station and Block Ack agreements. The 1.5-second interval starts at installation and renews on unicast reception or a confirmed data transmission on the installed channel. A visiting secondary also requires a matching LLW binding. Home frames from this peer can advance its existing receive window, and a peer DELBA still closes the agreement.
+
+A recent aggregated transmission acknowledged on the 2.4 GHz primary protects an active home transfer during short 5 GHz visits. Once the evidence on the installed channel expires, a request on the other band can move the station. The worker rechecks the owner, station generation, radio visit and traffic before replacing it.
+
+Retuning the shared BSS first requires confirmed secondary removal. If that fails, the driver defers the retune. A rejected second station leaves the first station usable. Idle cleanup allows a remaining peer to return to the original path after LLW ends.
 
 Both stations retain pending RX Block Ack requests per TID during MCU setup. Each packet uses its destination's rate and agreement to determine the submission limit.
 
@@ -60,11 +112,13 @@ In dual mode 2, two compatible home-channel stations can transmit independently.
 
 The driver indexes consecutive home-channel unicast frames by destination and traffic class. Byte-based deficit round robin gives each eligible station a 3072-byte quantum. Each station prioritizes up to four LLW frames in a row while ordinary traffic is waiting. A busy TID 0 can yield another opportunity to TID 7. While this policy is active, the 32 LLW slots are available in addition to the 1024 ordinary slots.
 
-Multicast, a held frame or a third destination ends the indexed prefix. The driver preserves arrival order across these boundaries. A station change invalidates the index. Single-station operation and channel visits use the shared FIFO. Set `amtk_awdl_sched=0` to compare that policy with both WCIDs installed.
+Multicast, a held frame or a third destination ends the indexed prefix. The driver preserves arrival order across these boundaries. A station change invalidates the index. Single-station operation and channel visits use the shared FIFO for ordinary data. Set `amtk_awdl_sched=0` to compare that policy with both WCIDs installed.
 
 | Property | Interpretation |
 |---|---|
 | `MtkAwdlDualWcid` | `enabled` indicates reservation. `active` indicates current secondary TX eligibility. Check `add`, `remove` and `errors` for station operations. An away visit can temporarily clear `active`. |
+| `MtkAwdlDualWcid` cross-band fields | `split` is the LLW binding generation for the current assignment. `gen14` and `gen13` are the generations of matching installed stations, including parked stations. Zero means no match. A stable pair should retain both values across radio visits. |
+| `MtkAwdlResidency` | `gen14` and `gen13` identify installed stations even outside a split assignment. Zero means inactive. `ch14` and `ch13` give the installed channels. `rx14` and `rx13` are receive Block Ack masks by TID. These fields do not indicate the current radio channel or permission to transmit. |
 | `MtkAwdlDualWcid.concurrent`, `ordinaryAdd` | Ordinary admission policy and cumulative successful secondary installs without an LLW binding. |
 | `MtkAwdlSecondAggTxSent` | Successful firmware completions of TID 0 frames submitted with aggregation enabled on WCID 13. Included in `MtkAwdlPeerAggTxSent`. |
 | `MtkAwdlSchedulerEnabled` | Peer control and the scheduler option allow independent scheduling. Actual use also requires dual mode 2 and a compatible pair. |
@@ -72,6 +126,7 @@ Multicast, a held frame or a third destination ends the indexed prefix. The driv
 | `MtkAwdlDualWcid.ba`, `win`, `rateIdx` | Secondary TID 0 TX agreement, window and rate index. The index tracks the driver's rate ladder. |
 | `MtkLLWNegotiation.rxActive`, `MtkAwdlDualWcid.rxMask` | Primary and secondary RX agreement masks. Bit 7 means TID 7. A mask alone cannot identify a device or measure loss. |
 | `MtkLLWAudio.secondTid7` | Cumulative secondary TID 7 submissions. This can stay flat when WCID 14 carries LLW. |
+| `MtkLLWRoutes` | `homeReply` counts submissions through the 2.4 GHz reply path. `homeOK` and `homeFail` cover all home LLW completions. `awayTid7Wcid13` and `awayOther` count visit submissions. Compare each with `away13OK` / `away13Fail` or `otherOK` / `otherFail`. Firmware completion alone cannot confirm media delivery. |
 | `MtkLLWBa7` | `state` and `run` describe primary TX negotiation. `sent`, `active` and `agg` accumulate requests, activations and BA-enabled submissions across stations. Compare deltas within one session. |
 
 Firmware completions and the shared reorder drop count cannot establish per-peer delivery. Check the application separately.
@@ -85,14 +140,20 @@ The host test in `tests/awdl/test-peer-channel-tx.py` models 600 LLW submissions
 ## Verification
 
 ```sh
-ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Peers|Rejects|Skips|Ba7|Negotiation)|Awdl(DualWcid|Scheduler|SchedulerEnabled|PeerControlEnabled|PeerCache|UnicastMI))" ='
+ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Peers|Rejects|Skips|Ba7|Negotiation)|Awdl(DualWcid|Residency|Scheduler|SchedulerEnabled|PeerControlEnabled|PeerCache|UnicastMI))" ='
 netstat -ibn | grep -E '^(llw0|awdl0) .*<Link'
 ```
 
 1. In QuickTime, start an audio-only recording with the iPhone microphone. Compare the counters before and during recording, then check playback. Repeat after reconnecting and after switching the iPhone between Macs.
 2. Check that pending peer and MI operations drain. Cached peers can outlive a media session. `lastRegActive` describes only the most recent registration callback. `fwOK` counts firmware completions, while `delivered` counts packets passed to Skywalk.
 3. For regression checks, compare bidirectional AirDrop transfers with LLW enabled and disabled. Verify file hashes and check Universal Control separately. Universal Control can work without increasing the LLW counters.
-4. Keep the media inputs fixed and connect Universal Control from another Mac. Compare `MtkLLWPeers.sharedTx` and `MtkLLWRejects.owner` before, during and after the overlap. The former counts successful shared submissions to the HAL. `retired` tracks discarded frames from earlier service generations. In `MtkAwdlUnicastMI`, `shared` counts non-owner submissions and `queuedTimeout` counts requests that expired before submission. A zero shared count is expected if the scheduler never selected a competing owner.
+4. Keep the media inputs fixed and connect Universal Control from another Mac. Compare `MtkLLWPeers.sharedTx` and `MtkLLWRejects.owner` before, during and after the overlap. The former counts successful shared submissions to the HAL. `retired` tracks discarded frames from earlier service generations. In `MtkAwdlUnicastMI`, `shared` counts non-owner submissions. A zero shared count is expected if the scheduler never selected a competing owner.
+
+## Open issue with periodic media loss
+
+The receiver has reported recurring video sequence gaps during mixed-channel operation, including before a file transfer began and while both WCID generations were stable. In one interval, 37 of 38 comparable events had a preceding gap within 50 ms of the 16-entry schedule period (1.048576 s). Similar symptoms have been reported on the same band. Their timing and cause on that path still need verification.
+
+Track this separately from station replacement. Compare the receiver's gap timestamps with peer availability, actual radio entry and exit, and per-station reception on both same-band and cross-band links. A sequence gap at playout can also reflect late arrival. Firmware TX completions alone cannot establish over-the-air loss.
 
 ## Known issue with RDLink address resolution after a service update
 

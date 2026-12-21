@@ -37,7 +37,7 @@ struct State {
     uint32_t managementVisit, awayMgmtInFlight;
     bool activeVisit, alignedVisit, discoveryBoost, lastSweepBoosted, visitPeerHeard;
     MtkAwdl::VisitPeerWindow peer;
-    uint32_t sweepVisits, peerVisits;
+    uint32_t sweepVisits, peerVisits, serviceVisits;
     uint16_t visitDwellMs;
     // Leave time for the five-millisecond TX drain and a same-band radio move.
     static constexpr uint64_t returnMarginUS = 5000 + MtkAwdl::visitLeadUS;
@@ -60,6 +60,8 @@ struct State {
     bool hasOwner, guardServicePeers;
     uint8_t llwPeer[6];
     uint32_t llwGeneration;
+    MtkAwdl::VisitPeerWindow llwVisit;
+    MtkAwdl::CrossBandStations stations;
     MtkAwdl::HomePair homePair;
     uint64_t homeSince, lastHomeData, homeBusyUntil, retryAfter, discoveryRetryAfter;
     uint64_t infraWindowStartUS, infraBusyUntil;
@@ -144,7 +146,12 @@ struct State {
             applyPlan(request);
     }
     bool peerAligned(uint64_t now) const {
-        return accepts(peer.channel) && peer.mask && now < peer.validUntilUS;
+        return accepts(peer.channel) && peer.mask && peer.periodUS && now < peer.validUntilUS;
+    }
+    bool homeLocked(uint64_t now) const {
+        return sessionMode == MtkAwdl::SessionMode::HomeOnly ||
+            (sessionMode == MtkAwdl::SessionMode::HomeSession &&
+             !(peer.supplemental && peerAligned(now) && MtkAwdl::isSocial5G(peer.channel)));
     }
     uint64_t entryLead(uint8_t target) const {
         return MtkAwdl::visitEntryLead(enterTime.last, home, target);
@@ -153,7 +160,7 @@ struct State {
         if (peerAligned(now)) {
             const bool liveAwayTraffic = phase == Phase::Away && away == peer.channel && lastAwayChannel == away &&
                 lastAwayData && now >= lastAwayData && now - lastAwayData < 200000;
-            const bool stayActive = liveAwayTraffic && peer.sparse();
+            const bool stayActive = !peer.supplemental && liveAwayTraffic && peer.sparse();
             const uint64_t lead = entryLead(peer.channel);
             auto run = peer.nextRun(now, phase == Phase::Away ? 0 : lead);
             // If we arrived on the away channel slightly ahead of the scheduled slot start
@@ -188,9 +195,16 @@ struct State {
             const uint16_t gap = minHomeGapMs ? minHomeGapMs :
                 (sessionMode == MtkAwdl::SessionMode::OffChannelSession ? 60 : 100);
             const uint8_t widthMhz = (peer.channel >= 36 && peer.widthMhz >= 40) ? peer.widthMhz : 20;
-            return {peer.channel, run.endUS, dwellTuned ? dwellMs : uint16_t(maxVisitUS / 1000),
+            uint16_t dwell = dwellTuned ? dwellMs : uint16_t(maxVisitUS / 1000);
+            // A guest may span a pair of extended AWs. Return regularly
+            // even if the destination advertises a full cycle on 5 GHz.
+            if (peer.supplemental && dwell > 2 * MtkAwdl::visitPeriodUS / 1000)
+                dwell = uint16_t(2 * MtkAwdl::visitPeriodUS / 1000);
+            return {peer.channel, run.endUS, dwell,
                     clamp(homeTuned ? homeMs : gap, gap, 2000), true, true, widthMhz, run.slotStartUS};
         }
+        // Expiration must never turn a targeted visit into a blind sweep.
+        if (peer.supplemental) return {};
 
         // Weight discovery by the host plan. Give a less frequent social channel
         // one turn in four without tying any visit to a local EAW boundary.
@@ -270,6 +284,31 @@ struct State {
         return phase == Phase::Away && !cancelled && away && channel == away &&
             sessionMode == MtkAwdl::SessionMode::OffChannelSession;
     }
+    bool assigned(uint64_t now) const {
+        return enabled && syncEnabled && guardServicePeers && normalSwitch && !paused && home && home <= 14 &&
+            stations.active(home, llwGeneration, now) && stations.matches(ownerMac, dataChannel) &&
+            hasOwner && !matchesOwner(llwPeer);
+    }
+    bool companionReply(const uint8_t *mac, uint8_t channel, uint64_t now) const {
+        return phase == Phase::Home && channel == home && assigned(now) &&
+            now < stations.replyUntilUS && !memcmp(mac, llwPeer, 6);
+    }
+    // A companion can only join a physical visit already granted to the
+    // scheduler. It cannot change the owner, the dwell or the return time.
+    bool llwAway(const uint8_t *mac, uint8_t channel, uint64_t now) const {
+        return llwGeneration && guardServicePeers && enabled && syncEnabled &&
+            normalSwitch && !paused && !cancelled && home && home <= 14 &&
+            phase == Phase::Away && managementVisit && now < visitEnd &&
+            channel == away && awayCenter && MtkAwdl::isSocial5G(channel) &&
+            mac && !memcmp(mac, llwPeer, 6) && !memcmp(mac, llwVisit.address, 6) &&
+            llwVisit.present(channel, now);
+    }
+    bool canStartLlwStation(uint64_t now) const {
+        // Leave room for both station commands before either window closes.
+        const uint64_t finish = now + 10000;
+        return canTransmitData(now) && finish <= txUntil() && llwVisit.present(away, now) &&
+            finish <= llwVisit.nextRun(now, 0).endUS;
+    }
     void noteHomeActivity(uint64_t now, bool data = true) {
         if (data) lastHomeData = now;
         const uint64_t until = now + homeBusyGraceUS;
@@ -293,8 +332,7 @@ struct State {
     }
     bool due(uint64_t now, Visit &visit) const {
         if (phase != Phase::Home || !enabled || !syncEnabled || paused || !home || now < retryAfter ||
-            sessionMode == MtkAwdl::SessionMode::HomeOnly ||
-            sessionMode == MtkAwdl::SessionMode::HomeSession)
+            homeLocked(now))
             return false;
         const bool suppressBusy = suppressHomeBusyBlock ||
             sessionMode == MtkAwdl::SessionMode::OffChannelSession;
@@ -371,6 +409,7 @@ struct State {
                 lastSweepBoosted = activeVisit && !alignedVisit;
                 if (alignedVisit) ++peerVisits;
                 else ++sweepVisits;
+                if (alignedVisit && peer.supplemental) ++serviceVisits;
                 awaySince = radio.now();
                 if (visitTxNotBefore <= awaySince) visitTxNotBefore = 0;
                 const uint64_t dwellEnd = awaySince + uint64_t(visitDwellMs) * 1000;

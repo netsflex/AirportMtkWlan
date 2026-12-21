@@ -232,7 +232,7 @@ inline uint8_t advertisedChannelWidth(const uint8_t (&channels)[16],
 enum class SessionMode : uint8_t {
     Discovery = 0,      // At home + low-impact social sweeps (minimal social slots advertised)
     HomeOnly,           // Home is 5G social (149/44) or off-channel disabled -> never leave home
-    HomeSession,        // Active same-channel session on home -> 100% locked to home, all away visits paused
+    HomeSession,        // Home data owner, with optional scheduled service visits
     OffChannelSession   // Active off-channel session -> aligned to off-channel peer, full away slots
 };
 
@@ -274,8 +274,7 @@ struct SessionPolicy {
 
 // Single Source of Truth control-plane contract consumed by all executors:
 // announcement builder (TLV 18), TX gate, off-channel scheduler, WCID 14, and BA admission.
-// Pure Single-Track Strategy B: each session owns strictly one data channel — either home
-// (HomeOnly/HomeSession/Discovery) or away (OffChannelSession with allowHomeData == false).
+// Service windows leave the data owner and station assignment unchanged.
 struct SessionPlan {
     SessionPolicy policy{};
     Tlv18Plan tlv18{};                // Unified 16-slot schedule advertised identically on home & away
@@ -287,6 +286,8 @@ struct SessionPlan {
     bool suppressHomeBusyBlock = false;
     uint8_t ownerMac[6] = {};         // Active session peer MAC (HomeSession / OffChannelSession / active HomeOnly)
     bool hasOwner = false;            // True while an active session owns radio, timingPeer, and WCID 14
+    uint8_t serviceChannel = 0;
+    uint16_t serviceMask = 0;
 
     bool matchesOwner(const uint8_t *mac) const {
         return hasOwner && mac && memcmp(ownerMac, mac, 6) == 0;

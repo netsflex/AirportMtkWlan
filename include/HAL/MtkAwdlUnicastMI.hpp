@@ -10,10 +10,17 @@ struct UnicastMI {
     static constexpr unsigned capacity = 4;
     static constexpr uint64_t completionTimeoutUS = 1500000;
     enum class Phase : uint8_t { Free, Queued, Submitted };
+    // Sample gates per request. Publish only when an unsent request expires.
+    enum Wait : uint8_t {
+        Ready = 0, Radio = 1, Token = 2, Owner = 4, Channel = 8,
+        Evidence = 16, Schedule = 32, HalBusy = 64
+    };
     struct Frame {
         Phase phase;
+        bool away;
         uint8_t mac[6];
         uint16_t length;
+        uint8_t waits;
         uint64_t acceptedUS;
         uint32_t token;
         uint8_t body[masterIndicationMax];
@@ -31,7 +38,8 @@ struct UnicastMI {
     Frame frames[capacity]{};
     unsigned inFlight = capacity, next = 0, pending = 0;
     unsigned submitted = 0, ok = 0, noAck = 0, expired = 0, cancelled = 0;
-    unsigned shared = 0, queuedTimeout = 0;
+    unsigned shared = 0, queuedTimeout = 0, lastQueuedWait = 0;
+    unsigned away = 0, awayOK = 0, awayNoAck = 0;
     unsigned invalid = 0, refused = 0, failed = 0, lastError = 0;
     bool dirty = false;
 
@@ -75,22 +83,26 @@ struct UnicastMI {
         return Result::Busy;
     }
 
-    template<class Eligible>
-    Frame *ready(Eligible eligible) {
-        if (inFlight != capacity) return nullptr;
+    template<class Check>
+    Frame *ready(Check check) {
+        if (inFlight != capacity && pending == 1) return nullptr;
         for (unsigned i = 0; i < capacity; ++i) {
             const unsigned slot = (next + i) % capacity;
             auto &f = frames[slot];
-            if (f.phase == Phase::Queued && eligible(f.mac)) {
-                next = (slot + 1) % capacity;
-                return &f;
-            }
+            if (f.phase != Phase::Queued) continue;
+            const Wait wait = inFlight == capacity ? check(f.mac) : Token;
+            f.waits |= wait;
+            if (wait != Ready) continue;
+            next = (slot + 1) % capacity;
+            return &f;
         }
         return nullptr;
     }
 
-    void sent(Frame &f, uint32_t serial) {
+    void sent(Frame &f, uint32_t serial, bool visiting) {
         f.phase = Phase::Submitted;
+        f.away = visiting;
+        if (visiting) ++away;
         f.token = serial;
         inFlight = unsigned(&f - frames);
         memset(f.body, 0, f.length);
@@ -113,6 +125,10 @@ struct UnicastMI {
             if (counts.umiDone == f.token) {
                 if (counts.umiStatus) ++noAck;
                 else ++ok;
+                if (f.away) {
+                    if (counts.umiStatus) ++awayNoAck;
+                    else ++awayOK;
+                }
                 finish(f, !counts.umiStatus, event);
                 return true;
             }
@@ -120,7 +136,10 @@ struct UnicastMI {
         for (auto &f : frames) {
             if (f.phase == Phase::Free) continue;
             if (now >= f.acceptedUS && now - f.acceptedUS < completionTimeoutUS) continue;
-            if (f.phase == Phase::Queued) ++queuedTimeout;
+            if (f.phase == Phase::Queued) {
+                ++queuedTimeout;
+                lastQueuedWait = f.waits;
+            }
             ++expired;
             finish(f, false, event);
             return true;

@@ -102,10 +102,12 @@ static uint64_t clockUS() { return timeUS; }
 static uint8_t payload[]={24,1,0,9,12,2,0,7,8};
 struct AirportItlwm {
     unsigned calls=0;
+    uint8_t expectedChannel=149, destination=0;
     int result=0;
     int transmitAwdlAnnouncement(const uint8_t *f, size_t n, TxKind kind, uint8_t ch) {
         ++calls;
-        assert(kind==TxKind::UnicastMI && ch==149 && n==40+sizeof(payload));
+        assert(kind==TxKind::UnicastMI && ch==expectedChannel && n==40+sizeof(payload));
+        destination=f[9];
         assert(f[0]==0xd0 && f[10]==6 && f[30]==3 && !memcmp(f+40,payload,sizeof(payload)));
         return result;
     }
@@ -127,7 +129,7 @@ struct MtkAWDLInterface : IO80211SkywalkInterface {
     LLWSetup llwSetup{};
     LLWFlows llwFlows{};
     ServicePeers servicePeers;
-    struct Observation {
+    struct PeerObservation {
         uint8_t address[6]{}, channel{};
         unsigned frames{};
         uint64_t lastFrameUS{}, lastDataRxUS{}, lastScheduleUS{};
@@ -142,6 +144,7 @@ struct MtkAWDLInterface : IO80211SkywalkInterface {
         return r;
     }
     bool canShareHome(const uint8_t *, uint64_t, bool) const;
+    UnicastMI::Wait unicastMIWait(const uint8_t *, uint64_t, const AnnouncementCompletions &) const;
     unsigned handoffResets = 0;
     void resetLLWRxHandoff() { ++handoffResets; }
     struct Loop { bool inGate() const { return true; } } gate, *workLoop=&gate;
@@ -381,6 +384,7 @@ static void testConcurrentServices() {
     timeUS+=UnicastMI::completionTimeoutUS;
     pump();
     assert(radio.calls==2 && iface.unicastMI.queuedTimeout==1 && iface.events.back().result==0xda);
+    assert(iface.unicastMI.lastQueuedWait == UnicastMI::Owner);
 
     traffic(a,"video",true);
     traffic(a,"video",true);
@@ -432,6 +436,387 @@ static void testConcurrentServices() {
     for (unsigned i=0; i<PeerCache::capacity; ++i) assert(peers.find(Mac(i).bytes));
 }
 
+static void testVisitControl() {
+    MtkAWDLInterface iface;
+    AirportItlwm radio;
+    AnnouncementCompletions counts{};
+    counts.offchan = counts.visitsAvailable = true;
+    auto &plan = iface.currentSessionPlan;
+    auto &tx = iface.unicastMI;
+    auto &obs = iface.observedPeers[0];
+    auto pump = [&] { iface.servicePeerControl(&radio, counts); };
+    auto home = [&](uint8_t channel) {
+        iface.visiting = false;
+        iface.activeChannel = iface.infraChannel = channel;
+        counts.visitTxUntil = counts.visitTxNotBefore = 0;
+    };
+    auto visit = [&](uint8_t channel) {
+        iface.visiting = true;
+        iface.activeChannel = channel;
+        counts.visitTxNotBefore = timeUS;
+        counts.visitTxUntil = timeUS + 45000;
+    };
+    auto complete = [&](unsigned status) {
+        counts.umiDone = ++counts.umiIssued;
+        counts.umiStatus = status;
+        pump();
+    };
+    home(1);
+    auto profile = iface.buildRadioProfile();
+    profile.offchanEnabled = true;
+    plan = buildSessionPlan(profile, false, false, 0, false);
+    assert(plan.allowAwayVisits && !plan.hasOwner && plan.dataChannel == 1);
+    assert(!iface.request(b) && !iface.request(a));
+    pump();
+    visit(149);
+    pump();
+    assert(!radio.calls); // No evidence for either destination.
+    memcpy(obs.address, a.bytes, 6);
+    obs.frames = 1;
+    obs.channel = 149;
+    obs.lastFrameUS = timeUS;
+    visit(44); pump();
+    visit(6); pump();
+    visit(149);
+    counts.ch149Allowed = false; pump(); counts.ch149Allowed = true;
+    counts.visitsAvailable = false; pump(); counts.visitsAvailable = true;
+    iface.requestedMac = 8; pump(); iface.requestedMac = 6;
+    counts.visitTxNotBefore = timeUS + 1; pump();
+    counts.visitTxNotBefore = 0;
+    counts.visitTxUntil = timeUS; pump();
+    counts.visitTxUntil = 0; pump();
+    assert(!radio.calls && tx.pending == 2);
+
+    // The unknown head cannot block a known peer. Busy leaves both queued.
+    visit(149);
+    radio.result = kIOReturnBusy; pump();
+    assert(radio.calls == 1 && !tx.away && !tx.submitted);
+    radio.result = kIOReturnNotReady; pump();
+    assert(radio.calls == 2 && !tx.away && tx.pending == 2);
+    radio.result = 0; pump(); pump();
+    assert(radio.calls == 3 && radio.destination == 1 && tx.away == 1);
+    home(1);
+    complete(0);
+    assert(tx.ok == 1 && tx.awayOK == 1 && iface.events.back().id == 1);
+
+    // Sharing a management window must not move the active data owner.
+    memcpy(obs.address, b.bytes, 6);
+    plan = buildSessionPlan(profile, false, true, 149, false, 80, nullptr, a.bytes);
+    obs.lastFrameUS = timeUS - sessionHomeYieldUS;
+    visit(149); pump();
+    assert(plan.matchesOwner(a.bytes) && radio.calls == 3);
+    obs.lastFrameUS = timeUS;
+    plan = buildSessionPlan(profile, false, true, 44, false, 80, nullptr, b.bytes);
+    pump();
+    assert(radio.calls == 3);
+    plan = buildSessionPlan(profile, false, true, 149, false, 80, nullptr, a.bytes);
+    pump();
+    assert(radio.calls == 4 && radio.destination == 2 && tx.away == 2 && tx.shared == 1);
+    assert(plan.matchesOwner(a.bytes));
+    complete(1);
+    assert(tx.awayNoAck == 1 && !tx.pending && iface.events.back().result == 0xda);
+
+    // The latest global schedule can arrive on another channel. Its current
+    // slot is 6, followed by 44. There is no 44 WCID during discovery.
+    plan = buildSessionPlan(profile, false, false, 0, false);
+    obs.channel = 6;
+    obs.lastScheduleUS = timeUS;
+    obs.sync.awPeriodTU = 16;
+    obs.sync.downCounterTU = 16;
+    obs.sync.channels[0] = 6;
+    obs.sync.channels[1] = 44;
+    assert(!iface.request(b));
+    visit(44); pump();
+    assert(radio.calls == 4);
+    timeUS += 16384;
+    counts.ch44Allowed = false; pump(); counts.ch44Allowed = true;
+    radio.expectedChannel = 44;
+    pump();
+    assert(radio.calls == 5 && tx.away == 3);
+    complete(0);
+    timeUS += awayScheduleFreshUS;
+    visit(44);
+    assert(!iface.request(b)); pump();
+    counts.awayAck = {{2,1,2,3,4,1},44,timeUS}; pump();
+    assert(radio.calls == 5);
+    counts.awayAck = {{2,1,2,3,4,2},44,timeUS}; pump();
+    assert(radio.calls == 6 && tx.away == 4);
+    iface.resetPeerControl();
+    complete(0);
+    assert(tx.awayOK == 2 && tx.cancelled == 1 && iface.events.size() == 3);
+
+    // A non-social 5 GHz home must remain usable for local peers while a
+    // known away-only peer waits for the scheduled visit.
+    home(157);
+    profile.homeChannel = 157;
+    plan = buildSessionPlan(profile, false, false, 0, false);
+    obs.channel = 149;
+    obs.lastFrameUS = obs.lastScheduleUS = timeUS;
+    memset(obs.sync.channels, 149, sizeof(obs.sync.channels));
+    assert(!iface.request(b) && !iface.request(c));
+    radio.expectedChannel = 157;
+    pump();
+    assert(radio.calls == 7 && radio.destination == 3);
+    complete(0); pump();
+    assert(radio.calls == 7 && tx.pending == 1);
+    visit(149);
+    radio.expectedChannel = 149;
+    pump(); complete(0);
+    assert(radio.calls == 8 && radio.destination == 2 && tx.awayOK == 3);
+
+    // A newer home schedule supersedes the still-fresh 149 observation.
+    timeUS += 65536;
+    auto &local = iface.observedPeers[1];
+    local = obs;
+    local.channel = 157;
+    local.lastFrameUS = local.lastScheduleUS = timeUS;
+    memset(local.sync.channels, 157, sizeof(local.sync.channels));
+    assert(!iface.request(b));
+    visit(149); pump();
+    assert(radio.calls == 8);
+    home(157);
+    radio.expectedChannel = 157;
+    pump(); complete(0);
+    assert(radio.calls == 9 && radio.destination == 2 && tx.awayOK == 3);
+
+    // A missing or cancelled visit cannot turn stale evidence into success.
+    home(1);
+    assert(!iface.request(a));
+    timeUS += UnicastMI::completionTimeoutUS;
+    visit(149); pump();
+    assert(radio.calls == 9 && tx.queuedTimeout == 1 && iface.events.back().result == 0xda);
+    assert(!tx.lastQueuedWait); // No service tick before the deadline.
+
+    // Track gates for this request only, across several different visits.
+    home(1);
+    profile.homeChannel = 1;
+    plan = buildSessionPlan(profile, false, false, 0, false);
+    assert(!iface.request(a));
+    pump();
+    visit(149); pump();
+    counts.visitTxUntil = timeUS; pump();
+    memcpy(obs.address, a.bytes, 6);
+    obs.lastFrameUS = 0;
+    obs.lastScheduleUS = timeUS;
+    memset(obs.sync.channels, 44, sizeof(obs.sync.channels));
+    visit(149); pump();
+    assert(radio.calls == 9);
+    radio.result = kIOReturnBusy;
+    radio.expectedChannel = 149;
+    obs.lastFrameUS = timeUS;
+    pump();
+    assert(radio.calls == 10 && !tx.lastQueuedWait);
+    timeUS += UnicastMI::completionTimeoutUS;
+    pump();
+    assert(tx.queuedTimeout == 2 && tx.lastQueuedWait == (UnicastMI::Radio | UnicastMI::Evidence |
+           UnicastMI::Channel | UnicastMI::Schedule | UnicastMI::HalBusy));
+
+    // A second destination waits for the token, even with a usable radio.
+    radio.result = 0;
+    visit(149);
+    obs.lastFrameUS = timeUS;
+    assert(!iface.request(a)); pump();
+    assert(radio.calls == 11 && !iface.request(b)); pump();
+    complete(0);
+    timeUS += UnicastMI::completionTimeoutUS;
+    pump();
+    assert(!tx.pending && tx.queuedTimeout == 3 && tx.lastQueuedWait == UnicastMI::Token);
+}
+
+static void testMixedService() {
+    MtkAWDLInterface iface;
+    AirportItlwm radio;
+    AnnouncementCompletions counts{};
+    counts.offchan = counts.visitsAvailable = true;
+    iface.infraChannel = iface.activeChannel = 1;
+    auto profile = iface.buildRadioProfile();
+    profile.offchanEnabled = true;
+    auto &plan = iface.currentSessionPlan;
+    auto &obs = iface.observedPeers[0];
+    auto &tx = iface.unicastMI;
+    auto &peers = iface.servicePeers;
+    const uint8_t slots[16] = {1,1,149,1,1,1,149,149,1,1,149,1,1,1,149,149};
+    memcpy(obs.address, a.bytes, 6);
+    obs.frames = 1;
+    obs.channel = 1;
+    obs.lastFrameUS = obs.lastScheduleUS = timeUS;
+    obs.sync.awPeriodTU = 16;
+    obs.sync.downCounterTU = 64;
+    memcpy(obs.sync.channels, slots, 16);
+    memset(obs.sync.opClasses, 128, 16);
+    auto pump = [&] { iface.servicePeerControl(&radio, counts); };
+    auto schedule = [&] {
+        plan = buildSessionPlan(profile, true, false, 0, false, 20, nullptr, b.bytes);
+        VisitPeerWindow window{};
+        peers.planVisits(plan, window, profile, iface.observedPeers, tx, slots, timeUS);
+        assert(plan.matchesOwner(b.bytes) && plan.allowHomeData && plan.dataChannel == 1);
+        return window;
+    };
+    auto home = [&] {
+        iface.visiting = false;
+        iface.activeChannel = 1;
+        counts.visitTxUntil = counts.visitTxNotBefore = 0;
+    };
+    auto send = [&](unsigned expected) {
+        auto window = schedule();
+        assert(window.supplemental && window.mask == 0xc4c4 && window.channel == 149);
+        assert(plan.allowAwayVisits && plan.suppressHomeBusyBlock && plan.serviceChannel == 149);
+        const auto run = window.nextRun(timeUS, 26000);
+        assert(run.enterUS > timeUS && run.slotStartUS == run.enterUS + 26000);
+        timeUS = run.enterUS;
+        iface.visiting = true;
+        iface.activeChannel = 149;
+        counts.visitTxNotBefore = run.slotStartUS;
+        counts.visitTxUntil = run.endUS - visitTxMarginUS;
+        pump();
+        assert(radio.calls == expected - 1);
+        timeUS = run.slotStartUS;
+        pump();
+        assert(radio.calls == expected && radio.destination == 1 && tx.away == expected);
+        assert(schedule().mask && tx.ok == expected - 1);
+        home();
+        counts.umiDone = ++counts.umiIssued;
+        pump();
+        assert(!tx.pending && tx.shared == expected && tx.awayOK == expected);
+    };
+    // Both cache-only and traffic-only peers leave the home lock intact.
+    peers.traffic(a.bytes, "stream", 6, true);
+    assert(!schedule().mask && !plan.allowAwayVisits);
+    assert(!iface.request(a));
+    send(1);
+    assert(!schedule().mask);
+    iface.bind(a, true);
+    assert(schedule().mask && plan.tlv18.valid && !memcmp(plan.tlv18.channels, slots, 16));
+    assert(peers.routesMedia(a.bytes, timeUS) && !peers.routesMedia(b.bytes, timeUS));
+    iface.bind(a, false);
+    assert(!peers.mediaWindow.mask && !schedule().mask);
+    timeUS += visitPeriodUS;
+    assert(!iface.request(a));
+    send(2);
+    assert(!schedule().mask && tx.queuedTimeout == 0);
+
+    iface.bind(a, true);
+    profile.ch149Allowed = false;
+    assert(!schedule().mask);
+    profile.ch149Allowed = true;
+    assert(schedule().mask);
+    auto &newer = iface.observedPeers[1];
+    // A control request in an earlier slot must preserve the camera's
+    // advertised sequence and leave the data owner on its home channel.
+    newer = obs;
+    memcpy(newer.address, c.bytes, 6);
+    memset(newer.sync.channels, 44, 16);
+    timeUS = obs.lastScheduleUS + 8 * visitPeriodUS;
+    newer.lastScheduleUS = timeUS;
+    assert(!iface.request(c));
+    assert(schedule().channel == 44 && !memcmp(plan.tlv18.channels, slots, 16));
+    assert(peers.mediaWindow.channel == 149 && peers.routesMedia(a.bytes, timeUS));
+    timeUS += 2 * visitPeriodUS;
+    assert(schedule().channel == 149);
+    tx.reset();
+    newer = obs;
+    newer.channel = 149;
+    newer.lastScheduleUS = ++timeUS;
+    memset(newer.sync.channels, 1, 16);
+    assert(!schedule().mask);
+    memset(newer.sync.channels, 44, 16);
+    assert(schedule().channel == 44);
+    memset(newer.sync.channels, 149, 16);
+    assert(serviceWindow(iface.observedPeers, a.bytes, profile, newer.sync.channels, timeUS).mask == 0x3333);
+    auto otherHome = profile;
+    otherHome.homeChannel = 149;
+    assert(!serviceWindow(iface.observedPeers, a.bytes, otherHome, slots, timeUS).mask);
+    otherHome.homeChannel = 157;
+    newer.sync.channels[1] = 157;
+    assert(!serviceWindow(iface.observedPeers, a.bytes, otherHome, slots, timeUS).mask);
+    peers.noteDelivery(a.bytes, profile.homeChannel, timeUS);
+    assert(!schedule().mask);
+    peers.clearEvidence();
+    assert(schedule().mask);
+    timeUS += awayScheduleFreshUS;
+    assert(!schedule().mask && !plan.allowAwayVisits);
+    iface.resetPeerControl();
+}
+
+static void testRtgClock() {
+    for (unsigned i = 0; i < 16; ++i) {
+        for (auto frac : {0, 1, 32767, 32768, 32769, 65535}) {
+            const auto epoch = i * visitPeriodUS + frac;
+            const uint16_t inPeer = RtgClock::project(0x0404, 0, epoch);
+            assert(RtgClock::project(inPeer, epoch, 0) == 0x0404);
+        }
+    }
+    MtkAWDLInterface iface;
+    iface.infraChannel = iface.activeChannel = 1;
+    auto radio = iface.buildRadioProfile();
+    radio.offchanEnabled = true;
+    auto &peers = iface.servicePeers;
+    auto &media = iface.observedPeers[0];
+    auto &owner = iface.observedPeers[1];
+    const uint64_t start = 32 * visitPeriodUS;
+    uint64_t now = start;
+    uint8_t native[16];
+    memset(native, 1, 16);
+    native[5] = native[13] = 149;
+    media.channel = 1;
+    media.frames = 1;
+    media.lastFrameUS = media.lastScheduleUS = now;
+    media.sync.awPeriodTU = 16;
+    media.sync.downCounterTU = 64;
+    media.sync.awCounter = 52;
+    memset(media.sync.channels, 1, 16);
+    for (auto index : {2,5,10,13}) media.sync.channels[index] = 149;
+    memcpy(media.address, a.bytes, 6);
+    owner = media;
+    memcpy(owner.address, b.bytes, 6);
+    owner.sync.awCounter = 0;
+    memcpy(owner.sync.channels, native, 16);
+    peers.bind(a.bytes, true);
+    auto &plan = iface.currentSessionPlan;
+    auto schedule = [&]() {
+        plan = buildSessionPlan(radio, true, false, 0, false, 20, nullptr, b.bytes);
+        VisitPeerWindow window{};
+        peers.planVisits(plan, window, radio, iface.observedPeers, iface.unicastMI, native, now);
+        return window;
+    };
+    auto window = schedule();
+    assert(!memcmp(peers.rtg.address, b.bytes, 6) && peers.rtg.counter(now) == 0);
+    assert(window.mask == 0x0404 && plan.serviceMask == 0x2020);
+    assert(!memcmp(plan.tlv18.channels, native, 16));
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto t = start + i * visitPeriodUS;
+        assert(window.present(149, t) == (native[i] == 149));
+    }
+    // A small RX timestamp error must not advance or repeat an event.
+    now += 900;
+    owner.lastScheduleUS = now;
+    assert(schedule().mask == 0x0404 && peers.rtg.counter(now) == 0 && peers.rtg.epochUS == start);
+    // An idle binding continues to learn peer schedules but does not
+    // leave home. Media can resume without a disable/enable pair.
+    now = start + awayScheduleFreshUS;
+    media.lastScheduleUS = owner.lastScheduleUS = now;
+    assert(!peers.bind(a.bytes, true));
+    assert(!schedule().mask && !plan.allowAwayVisits && !peers.rtg.active(now));
+    peers.noteMedia(c.bytes, now);
+    assert(!schedule().mask);
+    peers.noteMedia(a.bytes, now);
+    assert(schedule().mask && peers.rtg.active(now));
+    owner.sync.awPeriodTU = 32;
+    assert(schedule().mask && !peers.rtg.active(now));
+    peers.retireBinding();
+    assert(!peers.rtg.active(now) && !peers.mediaUntilUS);
+
+    // No earlier request may consume the return margin or a reserved run.
+    VisitPeerWindow other{0, start + 32 * visitPeriodUS, 65536, 1, 44};
+    VisitPeerWindow reserved{0, start + 32 * visitPeriodUS, 65536, 2, 149};
+    assert(!ServicePeers::fitBefore(other, reserved, 1, start));
+    reserved.mask = 4;
+    assert(ServicePeers::fitBefore(other, reserved, 1, start));
+    assert(other.validUntilUS + serviceHomeGapMs * 1000 + visitTxMarginUS ==
+           reserved.nextRun(start, visitEntryLead(0, 1, 149)).enterUS);
+    assert(!ServicePeers::fitBefore(other, reserved, 1, start + 2 * visitPeriodUS));
+}
+
 static void testFrames() {
     UnicastMI tx;
     using Result=UnicastMI::Result;
@@ -453,7 +838,7 @@ static void testFrames() {
         uint8_t tlvs[50]={12,47,0};
         tlvs[24]=4; tlvs[29]=option;
         assert(tx.capture(a.bytes,tlvs,50,tlvs,50,timeUS)==Result::Accepted);
-        auto *frame=tx.ready([](const uint8_t *){return true;});
+        auto *frame=tx.ready([](const uint8_t *){return UnicastMI::Ready;});
         uint8_t out[90];
         assert(frame && !frame->build(b.bytes,timeUS,out,89));
         assert(frame->build(b.bytes,timeUS,out,90)==90 && !memcmp(out+40,tlvs,50));
@@ -465,5 +850,8 @@ int main() {
     testCache();
     testControl();
     testConcurrentServices();
+    testVisitControl();
+    testMixedService();
+    testRtgClock();
     testFrames();
 }

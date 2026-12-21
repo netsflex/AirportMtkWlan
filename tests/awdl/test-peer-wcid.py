@@ -138,9 +138,9 @@ struct mwx_softc {
     ChannelWidth sc_awdl_width;
     Slot sc_awdl_peer, sc_awdl_second;
     StationConfig sc_awdl_station_config = defaultStationConfig();
-    bool sc_awdl_dual = false;
+    bool sc_awdl_dual = false, sc_awdl_concurrent = false;
     uint8_t sc_awdl_peer_requested[6], sc_awdl_peer_requested_channel;
-    MwxAwdlPeer::SecondaryRequest sc_awdl_second_request;
+    MwxAwdlPeer::StationRequest sc_awdl_station_request;
     uint16_t sc_awdl_llw_sample_wcid;
     uint32_t sc_awdl_llw_sample_generation;
     MwxOffchannel::State sc_offchan;
@@ -200,7 +200,7 @@ struct MwxAwdlPeerFirmware {
         if (!txError7) tx.firmwareMayExist=false;
         return txError7;
     }
-    bool canInstall(uint8_t channel) const { return channel == 157 || channel == 149 || channel == 44; }
+    bool canInstall(uint8_t channel) const { return channel == 157 || channel == 149 || channel == 44 || channel == 1; }
     uint32_t clearRxBa(RxBa &ba, const uint8_t *) const {
         rxBaCommands.push_back(2);
         ba.active = ba.firmwareMayExist = false;
@@ -1745,7 +1745,7 @@ static void testDualStationRx()
     Packet p{req, sizeof(req)};
     // An ADDBA while B is queued for installation belongs to its own slot.
     sc.sc_awdl_peer_requested_channel = 149;
-    sc.sc_awdl_second_request = {3, 0};
+    sc.sc_awdl_station_request = {3, 0, 0, true};
     memcpy(sc.sc_awdl_peer_requested, b.mac, 6);
     buildBaRequest(req, b.mac, firstMac, 1, 100, false, 7);
     peerRequestAllowed = true;
@@ -1759,7 +1759,7 @@ static void testDualStationRx()
     assert(pending[7].valid && pending[7].request.ssn == 100 && !memcmp(pending[7].mac, b.mac, 6));
     for (auto &entry : sc.sc_awdl_second_pending_rx_ba) entry = {};
     // The same interleaving must survive when LLW arrives first on WCID 14.
-    sc.sc_awdl_second_request = {};
+    sc.sc_awdl_station_request = {};
     peerRequestAllowed = true;
     for (uint8_t tid : {7, 0, 7}) {
         buildBaRequest(req, b.mac, firstMac, tid + 1, 200 + tid, false, tid);
@@ -1773,7 +1773,7 @@ static void testDualStationRx()
     }
     for (auto &entry : sc.sc_awdl_pending_rx_ba) entry = {};
     sc.sc_awdl_peer_requested_channel = 0;
-    sc.sc_awdl_second_request = {};
+    sc.sc_awdl_station_request = {};
     b.active = b.staMayExist = true;
     sc.sc_offchan.phase = Phase::Away;
     assert(!mwx_awdl_use_second(&sc, b.mac, 149));
@@ -1791,11 +1791,12 @@ static void testDualStationRx()
                 checkBusyBaResponse(sc, second, tid, reenter);
 
     const unsigned startFreed = freed;
-    uint8_t frames[16][48]{};
-    Packet packets[16]{};
+    constexpr unsigned capacity = 17;
+    uint8_t frames[capacity][48]{};
+    Packet packets[capacity]{};
     unsigned used = 0;
-    auto data = [&](const uint8_t *ta, uint16_t sn, unsigned fmt = 0) {
-        assert(used < 16);
+    auto data = [&](const uint8_t *ta, uint16_t sn, unsigned fmt = 0, uint8_t channel = 149) {
+        assert(used < capacity);
         auto &f = frames[used];
         auto &p = packets[used++];
         p = {f, sizeof(f)};
@@ -1806,7 +1807,7 @@ static void testDualStationRx()
         ItlAWDL::write16(f + 22, sn << 4);
         f[24] = 7;
         if (!fmt) {
-            mwx_awdl_rx_data(&sc, &p, 149);
+            mwx_awdl_rx_data(&sc, &p, channel);
             return;
         }
         f[24] |= 0x80;
@@ -1908,7 +1909,123 @@ static void testDualStationRx()
     // A TXS for the other WCID or a stale station generation cannot train B.
     for (uint16_t sn = 90; sn < 94; ++sn) llwSample(&sc, 149, sn, true);
     assert(b.llw.ready(rxBaNowUS) && !a.llw.run && !a.llw.lastUS);
+
+    // Park A on 2.4 GHz. Only the bound B can use the supplemental
+    // interval for its own TID 7 agreement and direct-delivery handoff.
+    auto &v = sc.sc_offchan;
+    sc.sc_awdl_offchan_rx_ba = true;
+    v.sessionMode = SessionMode::HomeSession;
+    v.enabled = v.normalSwitch = v.guardServicePeers = true;
+    v.phase = Phase::Away;
+    v.home = sc.sc_awdl_tx_channel = sc.sc_awdl_assoc_channel = a.channel = 1;
+    a.width = sc.sc_awdl_width = {CMD_CBW_20MHZ, 1};
+    a.generation = 1;
+    v.setOwner(a.mac);
+    v.clearManagement();
+    v.away = v.llwVisit.channel = 149;
+    v.awayWidth = CMD_CBW_80MHZ;
+    v.awayCenter = 155;
+    v.visitEnd = rxBaNowUS + 65000;
+    v.llwGeneration = b.visitGeneration = 11;
+    memcpy(v.llwPeer, b.mac, 6);
+    memcpy(v.llwVisit.address, b.mac, 6);
+    v.llwVisit.validUntilUS = v.visitEnd;
+    v.llwVisit.mask = 0xffff;
+    v.llwVisit.periodUS = visitPeriodUS;
+    b.llwRx.reset();
+    b.rxBa[7] = {};
+    assert(mwx_awdl_use_second(&sc, b.mac, 149) && !v.awayDataAllowed(149));
+    data(b.mac, 900);
+    assert(b.llwRx.valid);
+    for (uint8_t tid : {0, 6, 7}) {
+        buildBaRequest(req, b.mac, firstMac, 7, 900, false, tid);
+        assert(mwx_awdl_ba_rx(&sc, &p, 149));
+        assert(!a.rxBa[tid].pending && b.rxBa[tid].pending == (tid == 7));
+    }
+    mwx_awdl_rx_ba_service(&sc, secondary, 7);
+    assert(b.rxBa[7].active && !b.rxBa[7].responsePending && qb.head == 901);
+    assert(txPacket.length == baRequestLength && !memcmp(txBytes + 4, b.mac, 6));
+    data(b.mac, 901);
+    assert(qb.head == 902 && qa.head == 105 && a.rxBa[7].active);
+    // A home descriptor for this binding shares its TID 7 receive window,
+    // without enabling WCID 13 data transmission on the wrong band.
+    sc.sc_awdl_concurrent = true;
+    v.phase = Phase::Home;
+    assert(mwx_awdl_rx_second(&sc, b.mac, 1) && !mwx_awdl_use_second(&sc, b.mac, 1));
+    data(b.mac, 902, 0, 1);
+    assert(qb.head == 903 && qa.head == 105);
+    assert(mwx_awdl_ba_rx(&sc, &stop, 1) && b.rxBa[7].stopping && !a.rxBa[7].stopping);
+    v.phase = Phase::Away;
+    mwx_awdl_rx_ba_service(&sc, secondary, 7);
+    assert(!b.rxBa[7].firmwareMayExist && !b.rxBa[7].stopping);
+    buildBaRequest(req, b.mac, firstMac, 8, 903, false, 7);
+    assert(mwx_awdl_ba_rx(&sc, &p, 149) && b.rxBa[7].pending);
+    mwx_awdl_rx_ba_service(&sc, secondary, 7);
+    assert(b.rxBa[7].active && qb.head == 903);
+    assert(mwx_awdl_ba_rx(&sc, &stop, 149) && b.rxBa[7].stopping && !a.rxBa[7].stopping);
+    mwx_awdl_rx_ba_service(&sc, secondary, 7);
+    assert(!b.rxBa[7].firmwareMayExist && !b.rxBa[7].stopping);
+    ++v.llwGeneration;
+    assert(mwx_awdl_ba_rx(&sc, &p, 149) && !b.rxBa[7].pending && !a.rxBa[7].pending);
+    v.phase = Phase::Home;
+    assert(!mwx_awdl_rx_second(&sc, b.mac, 1));
     enqueue = false;
+}
+
+static void testParkedPrimaryRx()
+{
+    using namespace MtkAwdl;
+    mwx_softc sc{};
+    auto &v = sc.sc_offchan;
+    auto &a = sc.sc_awdl_peer;
+    sc.sc_awdl_concurrent = sc.sc_awdl_dual = sc.sc_awdl_dev_active = sc.sc_awdl_rx_ba_enabled = true;
+    v.enabled = v.normalSwitch = v.syncEnabled = true;
+    v.phase = Phase::Home;
+    v.sessionMode = SessionMode::HomeSession;
+    v.home = sc.sc_awdl_tx_channel = 1;
+    sc.sc_awdl_width = {CMD_CBW_20MHZ, 1};
+    a.bssMayExist = a.active = a.staMayExist = true;
+    a.channel = 149;
+    a.width = {CMD_CBW_80MHZ, 155};
+    a.generation = 17;
+    memcpy(sc.sc_awdl_mac, firstMac, 6);
+    memcpy(a.mac, nextMac, 6);
+    rxBaNowUS = 2000000;
+    a.noteDataRx(149, rxBaNowUS);
+    txError = rxBaMcuError = 0;
+    rxBaCommands.clear();
+    assert(!a.usableOnChannel(a.mac, 1, true, 1));
+    assert(mwx_awdl_cross_band_move(&sc, a.mac, 1));
+    assert(!mwx_awdl_cross_band_move(&sc, a.mac, 44));
+    sc.sc_awdl_concurrent = false;
+    assert(!mwx_awdl_cross_band_move(&sc, a.mac, 1) && !mwx_awdl_parked_rx_ba(&sc, a.mac, 1));
+    sc.sc_awdl_concurrent = true;
+    uint8_t frame[baRequestLength];
+    Packet p{frame, sizeof(frame)};
+    buildBaRequest(frame, nextMac, firstMac, 11, 150, false, 7);
+    auto &ba = a.rxBa[7];
+    assert(mwx_awdl_ba_rx(&sc, &p, 1) && ba.pending);
+    a.llwRx.delivered(150, rxBaNowUS);
+    MwxAwdlPeerFirmware fw{};
+    mwx_awdl_rx_ba_service(&sc, fw, 7);
+    assert(ba.active && sc.sc_awdl_reorder[7].head == 151);
+    assert((rxBaCommands == std::vector<int>{1, 3}) && a.generation == 17 && a.channel == 149);
+    assert(mwx_awdl_ba_rx(&sc, &p, 1) && ba.pending);
+    mwx_awdl_rx_ba_service(&sc, fw, 7);
+    assert((rxBaCommands == std::vector<int>{1, 3, 3}) && ba.active);
+    uint8_t del[baDelbaLength];
+    buildDelba(del, nextMac, firstMac, 7);
+    Packet stop{del, sizeof(del)};
+    assert(mwx_awdl_ba_rx(&sc, &stop, 1) && ba.stopping);
+    mwx_awdl_rx_ba_service(&sc, fw, 7);
+    assert(!ba.active && !ba.firmwareMayExist && !ba.stopping);
+    assert((rxBaCommands == std::vector<int>{1, 3, 3, 2}));
+    v.sessionMode = SessionMode::OffChannelSession;
+    v.allowHomeData = false;
+    assert(mwx_awdl_ba_rx(&sc, &p, 1) && !ba.pending);
+    v.sessionMode = SessionMode::HomeSession;
+    rxBaNowUS += visitOwnerStickyUS;
+    assert(mwx_awdl_ba_rx(&sc, &p, 1) && !ba.pending);
 }
 
 int main()
@@ -1931,6 +2048,7 @@ int main()
     testLlwRxTiming();
     testLlwRxHandoff();
     testDualStationRx();
+    testParkedPrimaryRx();
 }
 """
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-wcid-test-") as path:
@@ -1949,7 +2067,7 @@ with tempfile.TemporaryDirectory(prefix="mtk-awdl-wcid-test-") as path:
         begin = driver.index("static void\n" + first + "(")
         return driver[begin:driver.index("\nstatic " + after, begin)]
     selectors = driver[driver.index("static inline MwxAwdlPeer::Slot &\nmwx_awdl_slot("):
-                       driver.index("\n}", driver.index("static inline bool\nmwx_awdl_use_second(")) + 2]
+                       driver.index("\n}", driver.index("static inline bool\nmwx_awdl_parked_rx_ba(")) + 2]
     selectors += "\n" + driver[driver.index("static bool\nmwx_awdl_second_pending("):
                               driver.index("static bool\nmwx_awdl_try_request_peer(")]
     data = (section("mwx_awdl_rx_deliver", "void\nmwx_awdl_amsdu_purge") +

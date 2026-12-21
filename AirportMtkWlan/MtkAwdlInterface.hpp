@@ -131,6 +131,9 @@ private:
     bool windowStopping = false;
     uint32_t syncDisableGeneration = 0, observedDisableGeneration = 0;
     uint32_t awStartPosted = 0, awEndPosted = 0;
+    uint32_t rtgStarts = 0, rtgAwayPlanned = 0, rtgAwayMatched = 0, rtgAwayReported = 0;
+    uint32_t rtgPublished = 0;
+    uint64_t rtgPublishedUS = 0;
     uint64_t openAwEndUS = 0, lastAwStartUS = 0, lastAwPostUS = 0;
     uint64_t infraElapsedUS = 0, lastWindowSampleUS = 0;
     static void announcementTimerFired(OSObject *, IOTimerEventSource *);
@@ -160,6 +163,8 @@ private:
     uint8_t publishedSessionChannel = 0;
     uint8_t publishedSessionWidth = 0;
     uint8_t publishedSocial5G = 0;
+    uint8_t publishedServiceChannel = 0;
+    uint16_t publishedServiceMask = 0;
     bool publishedAllowHomeData = true;
     uint8_t publishedSessionOwner[6] = {};
     bool publishedHasOwner = false;
@@ -196,7 +201,9 @@ private:
     MtkAwdl::UnicastMI unicastMI;
     MtkAwdl::ServicePeers servicePeers;
     bool canShareHome(const uint8_t *mac, uint64_t now, bool media) const;
+    MtkAwdl::UnicastMI::Wait unicastMIWait(const uint8_t *, uint64_t, const MtkAwdl::AnnouncementCompletions &) const;
     uint32_t llwSharedTx = 0, llwRetired = 0;
+    uint32_t llwAwayTx = 0, llwAwayRx = 0;
     void resetLLWRxHandoff();
     void resetPeerControl();
     void clearLLWTraffic();
@@ -250,7 +257,7 @@ private:
     DataQueue txQueue;
     MtkAwdl::HomeTxScheduler homeTx;
     bool hasDataRoom() const {
-        return txQueue.count < dataCapacity + (homeTx.active ? llwQueued : 0u);
+        return homeTx.active ? txQueue.size() < dataCapacity + llwQueued : txQueue.count < dataCapacity;
     }
     void publishHomeTx(const MtkAwdl::AnnouncementCompletions &);
     bool ipv6Enabled = false;

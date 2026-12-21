@@ -5,6 +5,8 @@
 #include <HAL/Awdl/AWDLVisitPlan.hpp>
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
 #include <HAL/MtkAwdlServicePeers.hpp>
+#include <HAL/MtkAwdlUnicastMI.hpp>
+#include "../../SimpleMtkWlan/hal_mwx/MtkMwxOffchannel.hpp"
 #include <cstdint>
 
 using IOReturn = int;
@@ -72,6 +74,7 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     uint64_t requestedMac = 2;
     bool canShareHome(const uint8_t *, uint64_t, bool) const;
     MtkAwdl::ServicePeers servicePeers;
+    MtkAwdl::UnicastMI unicastMI;
     bool inactive = false;
     bool isInactive() const { return inactive; }
     IOTimerEventSource timer, *awWindowTimer = &timer;
@@ -83,7 +86,9 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     uint64_t nextPeerVisitUS = 0;
     MtkAwdl::VisitTraffic heldVisit{};
     struct {
-        MtkAwdl::VisitTraffic awayAck;
+        MtkAwdl::VisitTraffic awayAck, aggregateAck;
+        bool visitsAvailable = true, dualWcid = false;
+        bool offchanNormalSwitch = false, peerApRole = false, peerRaFixed = false;
         bool offchan = true, offchan2g = false, peerWcidActive = false, concurrentWcid = false;
         bool ch149Allowed = true, ch44Allowed = true, ch6Allowed = true;
         uint32_t peerGeneration = 0;
@@ -161,6 +166,7 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     IOService *getProvider() { return &controller; }
     uint64_t appliedHardwareMac = 2, lastAwStartUS = 0;
     unsigned awStartPosted = 0;
+    unsigned rtgStarts = 0, rtgAwayPlanned = 0, rtgAwayMatched = 0, rtgAwayReported = 0;
     void setProperty(const char *, unsigned, unsigned) {}
     static void dispatchAwWindow(OSObject *, IOTimerEventSource *);
 };
@@ -293,8 +299,82 @@ static void visitIntent() {
     assert(!submit() && !i.controller.sync && !i.nextPeerVisitUS && !i.heldVisit.timeUS);
 }
 
+static void mixedClock(unsigned shift, uint64_t phase) {
+    using namespace MtkAwdl;
+    MtkAWDLInterface i;
+    i.infraChannel = i.activeChannel = 1;
+    i.hardwareMacActive = i.peerControlEnabled = true;
+    i.lastCompletions.radioBw = 20;
+    auto &p = i.observedPeers[0];
+    p.address[0] = 2;
+    p.address[5] = 17;
+    p.frames = 1;
+    p.channel = 1;
+    p.sync.awPeriodTU = 16;
+    memset(i.visitSlots, 1, 16);
+    i.visitSlots[2] = i.visitSlots[10] = 149;
+    memcpy(p.sync.channels, i.visitSlots, 16);
+    memset(p.sync.opClasses, 128, 16);
+    i.servicePeers.bind(p.address, true);
+    const auto period = visitPeriodUS;
+    const uint64_t first = (1026 + shift) * period + phase;
+    auto tick = [&](uint64_t t) { fakeNow = t; i.dispatchAwWindow(&i, &i.timer); };
+    unsigned planned = 0;
+    for (unsigned n = 0; n < 124; ++n) {
+        // Start halfway through the preceding entry, crossing AW 65535.
+        const auto start = first + n * period;
+        const auto aw = uint16_t(0xffc8 + n * 4);
+        fakeNow = start - period / 2;
+        p.sync.downCounterTU = 32;
+        p.sync.awCounter = uint16_t(aw - 2);
+        p.lastFrameUS = p.lastScheduleUS = fakeNow;
+        i.servicePeers.noteMedia(p.address, fakeNow);
+        assert(i.serviceVisitPlan(&i.controller));
+        const auto &intent = i.controller.intent;
+        assert(intent.peer.mask == 0x0404 && i.servicePeers.rtg.active(fakeNow));
+        const unsigned slot = (aw / 4) & 15;
+        const auto target = i.visitSlots[slot];
+        assert(i.currentSessionPlan.tlv18.channels[slot] == target);
+        MwxOffchannel::State radio{};
+        radio.home = 1;
+        radio.syncEnabled = radio.enabled = true;
+        radio.peer = intent.peer;
+        radio.sessionMode = intent.sessionMode;
+        MwxOffchannel::Visit visit{};
+        const bool due = radio.due(start - radio.entryLead(149), visit);
+        assert(due == (target == 149));
+        if (due) {
+            ++planned;
+            assert(visit.channel == 149 && visit.txStartUS == start && visit.end == start + period);
+        }
+        tick(start - visitLeadUS);
+        assert(i.timer.delay == visitLeadUS);
+        i.activeChannel = due ? visit.channel : 1;
+        tick(start);
+        uint32_t reported;
+        memcpy(&reported, i.payload, sizeof(reported));
+        assert(reported == aw && i.payload[28] == target);
+        assert(i.lastAwStartUS == start && i.awStartPosted == n + 1 && i.awEndPosted == n);
+    }
+    assert(planned == 16 && i.rtgStarts == 124 && i.rtgAwayMatched == planned &&
+           i.rtgAwayPlanned == planned && i.rtgAwayReported == planned);
+    // A missed radio move must remain visible to the native stack.
+    i.activeChannel = 1;
+    tick(first + 128 * period);
+    assert(i.payload[28] == 1 && i.rtgAwayMatched == planned && i.rtgAwayPlanned == planned + 1);
+    i.servicePeers.retireBinding();
+    assert(!i.servicePeers.rtg.active(fakeNow));
+    tick(fakeNow + 100);
+    assert(i.awStartPosted == i.awEndPosted + 1);
+    i.configuration.enabled = false;
+    tick(fakeNow + period);
+    assert(i.awStartPosted == i.awEndPosted);
+}
+
 int main() {
     visitIntent();
+    for (unsigned shift = 0; shift < 16; ++shift)
+        for (auto phase : {0, 1000, 31234, 65535}) mixedClock(shift, phase);
     MtkAWDLInterface i;
     const uint64_t first = 16383ULL * 65536;
     auto tick = [&](uint64_t t) { fakeNow = t; i.dispatchAwWindow(&i, &i.timer); };

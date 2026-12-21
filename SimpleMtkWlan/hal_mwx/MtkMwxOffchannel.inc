@@ -16,11 +16,11 @@ mwx_offchan_publish(struct mwx_softc *sc)
     if (!controller) return;
     const auto &v = sc->sc_offchan;
     const char *names[] = {"Home", "Entering", "OffChannel", "Leaving", "Recovery"};
-    char stats[448];
+    char stats[512];
     snprintf(stats, sizeof(stats),
         "en=%u 2g=%u dwellMs=%u homeMs=%u enters=%u returns=%u fails=%u pmFail=%u lastErr=%u "
         "enterUs=%u/%u/%u retUs=%u/%u/%u cur=%u awayBw=%u rx=%u tx=%u state=%s mode=%s hd=%u ib=%u paused=%u "
-        "rxOpen=%u actionRx=%u localDataRx=%u dataAck=%u dataFail=%u boost=%u peerAlign=%u sweep=%u peerVis=%u",
+        "rxOpen=%u actionRx=%u localDataRx=%u dataAck=%u dataFail=%u boost=%u peerAlign=%u sweep=%u peerVis=%u serviceVis=%u",
         v.enabled, v.twoGHz, v.dwellMs, v.homeMs, v.enters, v.returns, v.fails, v.pmFail, v.lastErr,
         v.enterTime.minimum, v.enterTime.last, v.enterTime.maximum, v.returnTime.minimum,
         v.returnTime.last, v.returnTime.maximum, v.physical(), unsigned(v.awayWidthMhz()),
@@ -28,7 +28,7 @@ mwx_offchan_publish(struct mwx_softc *sc)
         MtkAwdl::sessionModeName(v.sessionMode),
         unsigned(v.allowHomeData), unsigned(v.infraBusy(mwx_now_us())), v.paused,
         v.openUnicast, v.actionRx, v.localDataRx, v.dataAck, v.dataFailed,
-        v.discoveryBoost, v.peerAligned(mwx_now_us()), v.sweepVisits, v.peerVisits);
+        v.discoveryBoost, v.peerAligned(mwx_now_us()), v.sweepVisits, v.peerVisits, v.serviceVisits);
     sc->sc_offchan_published_rx = v.rx;
     sc->sc_offchan_published_tx = v.tx;
     sc->sc_offchan_published_us = mwx_now_us();
@@ -71,6 +71,8 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
         v.syncEnabled = false;
         v.guardServicePeers = false;
         v.llwGeneration = 0;
+        v.llwVisit = {};
+        v.stations = {};
         v.homePair = {};
         mwx_awdl_standalone_leave(sc);
         v.setOwner(nullptr);
@@ -513,6 +515,9 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
     v.llwGeneration = v.guardServicePeers ? intent->llwGeneration : 0;
     if (v.llwGeneration) memcpy(v.llwPeer, intent->llwPeer, sizeof(v.llwPeer));
     if (!slots || !v.enabled) intent = nullptr;
+    v.llwVisit = intent && v.llwGeneration ? intent->llwVisit : MtkAwdl::VisitPeerWindow{};
+    v.stations = intent && v.llwGeneration && sc->sc_awdl_concurrent ?
+        intent->stations : MtkAwdl::CrossBandStations{};
     v.homePair = intent && !v.llwGeneration ? intent->homePair : MtkAwdl::HomePair{};
     const auto now = mwx_now_us();
     const bool wasAligned = v.alignedVisit;
@@ -549,8 +554,18 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
         mwx_offchan_cancel(sc);
         return;
     }
-    if (v.sessionMode == MtkAwdl::SessionMode::HomeOnly ||
-        v.sessionMode == MtkAwdl::SessionMode::HomeSession) {
+    // Record the return channel even when the first plan is home-only.
+    // The interface checks this channel before requesting service visits.
+    const auto home = sc->sc_awdl_assoc_channel ? sc->sc_awdl_assoc_channel : sc->sc_awdl_tx_channel;
+    if (v.phase == Phase::Home && home != v.home) {
+        v.home = home;
+        v.homeSince = now;
+        v.infraWindowStartUS = v.infraBusyUntil = 0;
+        v.infraWindowBytes = 0;
+        v.consecutivePmFails = 0;
+        mwx_offchan_publish(sc);
+    }
+    if (v.homeLocked(now)) {
         v.lastAwayData = 0;
         v.lastAwayChannel = 0;
         mwx_offchan_cancel(sc);
@@ -576,17 +591,6 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
             }
         }
         return;
-    }
-    // Use the associated physical channel (even on DFS where sc_awdl_tx_channel == 0)
-    // so off-channel visits can depart from and return to a DFS home channel.
-    auto home = sc->sc_awdl_assoc_channel ? sc->sc_awdl_assoc_channel : sc->sc_awdl_tx_channel;
-    if (home != v.home) {
-        v.home = home;
-        v.homeSince = now;
-        v.infraWindowStartUS = v.infraBusyUntil = 0;
-        v.infraWindowBytes = 0;
-        v.consecutivePmFails = 0;
-        mwx_offchan_publish(sc);
     }
     MwxOffchannel::Visit visit{};
     if (mwx_offchan_due(sc, visit))

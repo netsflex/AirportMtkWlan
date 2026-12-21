@@ -18,7 +18,7 @@ struct mbuf {unsigned char* raw;size_t len,off;};
 #define __MAC_26_0 260000
 #include <HAL/MtkAwdlAnnouncement.hpp>
 enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI };
-struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit; bool mt_awdl_second; uint32_t mt_awdl_generation;};
+struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit; bool mt_awdl_second; uint32_t mt_awdl_generation; bool mt_llw7;};
 #include "MtkMwxOffchannel.hpp"
 using MwxOffchannel::Phase;
 void wakeup(void*) {}
@@ -31,8 +31,8 @@ struct mwx_softc {
  struct { unsigned num_streams; } sc_capa;
  struct {
   bool active; uint8_t channel; uint64_t lastDataAckUS; uint8_t mac[6];
-  struct {uint8_t channel; uint64_t timeUS;} homeAck, awayAck;
-  uint32_t generation;
+  struct {uint8_t channel; uint64_t timeUS;} homeAck, awayAck, homeAggregateAck;
+  uint32_t generation, visitGeneration;
   struct { uint8_t value; uint8_t mhz() const { return value; } } width;
  } sc_awdl_peer, sc_awdl_second;
  struct {int mt_count;mwx_txwi mt_data[16];} sc_txwi;
@@ -315,10 +315,41 @@ int main(int argc,char**argv){
  memcpy(mtod(unicast,uint8_t*)+24,llwSnap,8);
  memcpy(mtod(failed,uint8_t*)+26,llwSnap,8);
  sc.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,10,0,true,false,unicast};
- sc.sc_txwi.mt_data[8]={1,MwxAwdlTx::Data,10,0,true,false,failed};
+ sc.sc_txwi.mt_data[8]={1,MwxAwdlTx::Data,10,0,true,false,failed,149,2,true,9,true};
  mwx_mac_tx_free(&sc,events);
  assert(rate_acks == beforeOk && rate_fails == beforeFail);
  assert(llwCounts.llwSent == sentBefore+1 && llwCounts.llwFailed == failedBefore+1);
+ assert(llwCounts.llwHomeOK == 1 && llwCounts.llwVisit7Fail == 1 && !llwCounts.llwHomeFail);
+ // Attribute the descriptor independently of the current channel. A
+ // companion TX_FREE cannot extend the timing owner's visit.
+ auto &second = sc.sc_awdl_second;
+ second.active = true;
+ second.generation = 9;
+ second.visitGeneration = v.llwGeneration = 3;
+ v.home = 1;
+ memcpy(second.mac, other, 6);
+ const auto ownerAck = counts.awayAck.timeUS;
+ const auto otherAck = counts.unicastAcks.lastActive(other);
+ for (unsigned id : {2u, 3u}) {
+     nowUS += 1000;
+     auto voice = packet(140);
+     auto frame = mtod(voice,uint8_t*);
+     frame[0] = 0x88;
+     frame[24] = 7;
+     memcpy(frame + 4, other, 6);
+     memcpy(frame + 26, llwSnap, 8);
+     auto result = packet(12);
+     auto word = mtod(result,uint32_t*);
+     word[0] = 1u << 16;
+     word[2] = 8u << 16;
+     sc.sc_txwi.mt_data[8]={1,MwxAwdlTx::Data,10,0,true,false,voice,149,id,true,9,true};
+     mwx_mac_tx_free(&sc,result);
+     assert(second.awayAck.timeUS == 4000 && counts.awayAck.timeUS == ownerAck);
+     assert(counts.unicastAcks.lastActive(other) == otherAck && v.lastAwayData == 2000);
+ }
+ assert(llwCounts.llwVisit7OK == 2 && !llwCounts.llwOtherAwayOK);
+ second = {};
+ v.llwGeneration = v.home = 0;
  }
  // An 80 MHz secondary can outlive a failed primary station replacement.
  sc.sc_awdl_peer.active = false;
@@ -334,6 +365,34 @@ int main(int argc,char**argv){
  assert(counts.secondAggTxSent == 0);
  ack(sc,other,10,0,0,0,true,true,true);
  assert(counts.secondAggTxSent == 1 && counts.peerAggTxSent == aggregateBefore + 1);
+ // Only successful aggregates from the matching visit and WCID generation
+ // can extend a cross-band assignment.
+ sc.sc_awdl_peer.active = true;
+ v.home = 1;
+ v.phase = Phase::Away;
+ v.setOwner(peer);
+ v.managementVisit = 8;
+ ack(sc,peer,10,149,0,7,true,false,true);
+ ack(sc,peer,10,149,1,8,true,false,true);
+ ack(sc,peer,10,149,0,8,true);
+ ++sc.sc_awdl_peer.generation;
+ ack(sc,peer,10,149,0,8,true,false,true);
+ assert(!counts.aggregateAck.timeUS);
+ --sc.sc_awdl_peer.generation;
+ ack(sc,peer,10,149,0,8,true,false,true);
+ assert(counts.aggregateAck.matches(peer,149) && counts.aggregateAck.timeUS == nowUS);
+ assert(!slot.homeAggregateAck.timeUS);
+ v.phase = Phase::Home;
+ sc.sc_awdl_tx_channel = 1;
+ ++sc.sc_awdl_peer.generation;
+ ack(sc,peer,10,0,0,0,true,false,true);
+ --sc.sc_awdl_peer.generation;
+ ack(sc,peer,10,0,1,0,true,false,true);
+ ack(sc,peer,10,0,0,0,true);
+ assert(!slot.homeAggregateAck.timeUS);
+ ack(sc,peer,10,0,0,0,true,false,true);
+ assert(slot.homeAggregateAck.channel == 1 && slot.homeAggregateAck.timeUS == nowUS);
+ assert(!sc.sc_awdl_second.homeAggregateAck.timeUS);
  puts("PASS: AWDL completion attribution & rate feedback, short headers,64 valid mixed PAIR/MSDU events,63 truncated PAIR lists; extracted firmware TX-free parser ASan/UBSan.");
 }
 '''

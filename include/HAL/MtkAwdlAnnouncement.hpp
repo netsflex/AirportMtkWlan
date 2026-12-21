@@ -296,7 +296,7 @@ struct PeerTxView {
     uint8_t channel = 0, bw = 20, rxMask = 0, rateIdx = 0;
     PeerBaState ba = PeerBaState::Idle;
     bool active = false, amsdu = false, llwFallback = false;
-    uint32_t generation = 0, inFlight = 0;
+    uint32_t generation = 0, inFlight = 0, visitGeneration = 0;
 
     bool matches(const uint8_t *destination) const {
         return active && !memcmp(mac, destination, sizeof(mac));
@@ -304,7 +304,7 @@ struct PeerTxView {
 
     bool sameState(const PeerTxView &other) const {
         return active == other.active && wcid == other.wcid && generation == other.generation &&
-            channel == other.channel && bw == other.bw && ba == other.ba &&
+            visitGeneration == other.visitGeneration && channel == other.channel && bw == other.bw && ba == other.ba &&
             window == other.window && amsdu == other.amsdu &&
             rxMask == other.rxMask && rateIdx == other.rateIdx && llwFallback == other.llwFallback &&
             !memcmp(mac, other.mac, sizeof(mac));
@@ -314,6 +314,7 @@ struct PeerTxView {
 struct AnnouncementCompletions {
     uint32_t umiIssued=0, umiDone=0, umiStatus=0;
     VisitTraffic awayAck{};
+    VisitTraffic aggregateAck{};
     uint64_t visitTxUntil = 0;
     uint64_t visitTxNotBefore = 0;
     bool offchan = false, offchan2g = false, offchanRxOpen = false, offchanRxBa = false, offchanNormalSwitch = false, visitsAvailable = false;
@@ -340,6 +341,10 @@ struct AnnouncementCompletions {
     uint32_t peerAggTxAway = 0;
     uint32_t peerAggTxHome = 0;
     uint32_t llwSent = 0, llwFailed = 0;
+    // Attribute TX_FREE to the original descriptor even after returning home.
+    uint32_t llwHomeOK = 0, llwHomeFail = 0;
+    uint32_t llwVisit7OK = 0, llwVisit7Fail = 0;
+    uint32_t llwOtherAwayOK = 0, llwOtherAwayFail = 0;
     LLWNegotiation llwNegotiation;
     LLWBaStats llwBa;
     uint32_t peerNonAggTxSent = 0;
@@ -405,6 +410,14 @@ struct AnnouncementCompletions {
     uint8_t peerWcidFailStep = 0;
     bool dualWcid = false;
     bool concurrentWcid = false;
+    uint32_t splitBinding = 0, splitPrimary = 0, splitSecond = 0;
+    struct Residency {
+        uint32_t generation = 0;
+        uint8_t channel = 0, rxMask = 0;
+        bool operator!=(const Residency &other) const {
+            return generation != other.generation || channel != other.channel || rxMask != other.rxMask;
+        }
+    } resident14, resident13;
     uint32_t ordinaryAdds = 0;
     uint32_t secondAdds = 0, secondRemoves = 0, secondErrors = 0;
     PeerTxView second;
@@ -569,6 +582,7 @@ struct AnnouncementTiming {
     AwayTlv18Mode awayTlv18 = AwayTlv18Mode::MinimalSocialWithHome;
     const Tlv18Plan *tlv18 = nullptr;
     uint64_t maxPeerAgeUS = ItlAWDL::kPeerScheduleStaleUS;
+    const RtgClock *rtg = nullptr;
 };
 
 struct AdvertisedElection {
@@ -750,7 +764,18 @@ inline bool buildAnnouncement(const uint8_t *source, uint8_t channel, uint16_t s
     ItlAWDL::BuildResult syncResult;
     if (election.following && timing.sync && timing.sync->masterChannel)
         schedule.masterChannel = timing.sync->masterChannel;
-    if (election.following && timing.clock && timing.sync && timing.clock->awUS() &&
+    if (timing.rtg && timing.rtg->active(nowUS)) {
+        const auto into = timing.rtg->elapsed(nowUS) % visitPeriodUS;
+        if (election.following && timing.sync && !memcmp(timing.sync->master, election.master, 6)) {
+            schedule.commonLength = timing.sync->awCommonTU;
+            schedule.extensionLength = timing.sync->awExtTU;
+        }
+        schedule.txDownCounter = uint16_t((visitPeriodUS - into + 1023) / 1024);
+        const auto phaseTU = into / 1024;
+        schedule.remainingAW = phaseTU < schedule.commonLength ? uint16_t(schedule.commonLength - phaseTU) : 0;
+        syncResult = ItlAWDL::buildFixedScheduleAt(schedule, timing.rtg->counter(nowUS),
+                                                   sync, sizeof(sync), &syncLength);
+    } else if (election.following && timing.clock && timing.sync && timing.clock->awUS() &&
         timing.clock->fresh(nowUS, maxAgeUS) && !memcmp(timing.sync->master, election.master, 6)) {
         const auto awUS = timing.clock->awUS();
         uint64_t into;

@@ -35,11 +35,15 @@ struct TxQueue {
     };
 
     Peer peers[2]{};
+    // A companion waiting for a peer window must not become a barrier at
+    // the head of the ordinary FIFO. Both lists draw from one free list.
+    Fifo visitMedia{};
     unsigned turn = 0, count = 0;
     uint16_t head = none, tail = none;
     uint16_t freeHead = none, unused = 0, cursor = none;
 
     void clear() { *this = {}; }
+    unsigned size() const { return count + visitMedia.depth; }
     void unindex() {
         peers[0] = {};
         peers[1] = {};
@@ -49,10 +53,18 @@ struct TxQueue {
 
     // The caller fills the frame under the workloop gate before indexing.
     template<class Frame>
-    Frame *append(Frame *frames) {
-        if (count >= Capacity) return nullptr;
+    Frame *append(Frame *frames, bool forVisit = false) {
+        if (size() >= Capacity) return nullptr;
         const auto i = freeHead == none ? unused++ : freeHead;
         if (freeHead != none) freeHead = frames[i].links.next;
+        if (forVisit) {
+            frames[i].links = {none, none, none};
+            if (visitMedia.last == none) visitMedia.first = i;
+            else frames[visitMedia.last].links.next = i;
+            visitMedia.last = i;
+            ++visitMedia.depth;
+            return frames + i;
+        }
         frames[i].links = {tail, none, none};
         if (tail == none) head = i;
         else frames[tail].links.next = i;
@@ -132,7 +144,17 @@ struct TxQueue {
     }
 
     template<class Frame>
+    void popVisit(Frame *frames) {
+        const auto i = visitMedia.first;
+        visitMedia.first = frames[i].links.next;
+        if (!--visitMedia.depth) visitMedia.last = none;
+        frames[i].links.next = freeHead;
+        freeHead = i;
+    }
+
+    template<class Frame>
     void detachMedia(Frame *frames) {
+        while (visitMedia.depth) popVisit(frames);
         for (auto i = head; i != none;) {
             const auto next = frames[i].links.next;
             if (frames[i].lowLatency) unlink(frames, i);

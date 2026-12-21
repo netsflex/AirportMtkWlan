@@ -113,7 +113,7 @@ struct mwx_softc {
     MwxOffchannel::State sc_offchan{};
     MwxAwdlPeer::Slot sc_awdl_peer{}, sc_awdl_second{};
     MwxAwdlPeer::StationConfig sc_awdl_station_config = MwxAwdlPeer::defaultStationConfig();
-    bool sc_awdl_dual = false;
+    bool sc_awdl_dual = false, sc_awdl_concurrent = false;
     uint16_t sc_awdl_llw_sample_wcid = 0;
     uint32_t sc_awdl_llw_sample_generation = 0;
     struct { int num_streams = 2; } sc_capa;
@@ -187,6 +187,34 @@ int main()
     for (unsigned i = 0; i < 3; ++i)
         mwx_awdl_rate_feedback(&dual, true, true, 0, false, true);
     assert(dual.sc_awdl_second.rate.idx == 10 && dual.sc_awdl_peer.rate.idx == 15);
+    // A cross-band voice frame picks the companion's actual WTBL index
+    // while the first station and its HE settings stay on channel 1.
+    auto &v = dual.sc_offchan;
+    v.home = dual.sc_awdl_tx_channel = dual.sc_awdl_peer.channel = 1;
+    dual.sc_awdl_peer.width = dual.sc_awdl_width = {CMD_CBW_20MHZ, 1};
+    dual.sc_awdl_peer.generation = 4;
+    v.enabled = v.syncEnabled = v.normalSwitch = v.guardServicePeers = true;
+    v.phase = Phase::Away;
+    v.visitEnd = v.llwVisit.validUntilUS = mwx_now_us() + 45000;
+    v.clearManagement();
+    v.away = dual.sc_awdl_second.channel = v.llwVisit.channel = 149;
+    v.awayWidth = CMD_CBW_80MHZ;
+    v.awayCenter = 155;
+    v.llwGeneration = dual.sc_awdl_second.visitGeneration = 3;
+    v.llwVisit.widthMhz = 80;
+    v.llwVisit.periodUS = MtkAwdl::visitPeriodUS;
+    v.llwVisit.mask = 0xffff;
+    memcpy(v.llwPeer, dual.sc_awdl_second.mac, 6);
+    memcpy(v.llwVisit.address, v.llwPeer, 6);
+    dual.sc_awdl_llw_sample_wcid = 0;
+    dual.sc_awdl_completions.llwNegotiation = {};
+    dataTxd6(&dual, 140, 0x88, 7, true);
+    assert(dual.sc_awdl_llw_sample_wcid == 13 && dual.sc_awdl_llw_sample_generation == 9);
+    ++v.llwGeneration;
+    dual.sc_awdl_llw_sample_wcid = 0;
+    dual.sc_awdl_completions.llwNegotiation = {};
+    dataTxd6(&dual, 140, 0x88, 7, true);
+    assert(!dual.sc_awdl_llw_sample_wcid);
     mwx_softc visit{};
     visit.sc_awdl_tx_channel = 157;
     visit.sc_awdl_peer.active = true;

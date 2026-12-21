@@ -100,23 +100,34 @@ UInt32 MtkLLWInterface::submit(OSObject *owner, IOSkywalkTxSubmissionQueue *,
         const unsigned len = p->getDataLength(), off = itlPacketGetDataOffset(p);
         auto *base = p->getPacketBufferCount() == 1 ?
             reinterpret_cast<const uint8_t *>(p->getDataVirtualAddress()) : nullptr;
-        // Sharing a home channel does not transfer ownership of the radio.
+        const auto now = a ? a->clockUS() : 0;
+        const bool sharedRoom = a && a->txQueue.count < (a->homeTx.active ?
+            a->dataCapacity + a->llwCapacity : a->dataCapacity - a->dataDoneCapacity);
+        // A confirmed home reply can arrive during an excursion. Keep it
+        // on the companion FIFO until the radio returns to that channel.
+        const bool reply = a && a->peerControlEnabled && a->infraAllowed &&
+            a->servicePeers.canReply(a->currentSessionPlan, a->servicePeers.binding.mac, a->infraChannel, now);
+        bool forVisit = false;
         const bool accepted = self->rejects.accept(a!=nullptr, a && a->ipv6Enabled, a && a->dataFrames,
             a && a->llwQueued < a->llwCapacity,
-            a && a->txQueue.count < (a->homeTx.active ? a->dataCapacity + a->llwCapacity :
-                                                        a->dataCapacity - a->dataDoneCapacity),
-            base,off,len,[a](const uint8_t *dst) {
+            sharedRoom || reply || (a && a->servicePeers.mediaWindow.mask),
+            base,off,len,[&](const uint8_t *dst) {
+                forVisit = a->servicePeers.routesMedia(dst, now) ||
+                    (reply && a->servicePeers.binding.matches(dst));
+                if (forVisit) return true;
                 return !a->currentSessionPlan.hasOwner || a->currentSessionPlan.matchesOwner(dst) ||
-                    a->canShareHome(dst, a->clockUS(), true);
+                    a->canShareHome(dst, now, true);
             });
-        auto *frame = accepted ? a->txQueue.append(a->dataFrames) : nullptr;
+        auto *frame = accepted && (sharedRoom || forVisit) ?
+            a->txQueue.append(a->dataFrames, forVisit) : nullptr;
         if (frame) {
             auto &slot = *frame;
-            slot.queuedUS = a->clockUS();
+            slot.queuedUS = now;
             slot.serviceGeneration = a->servicePeers.generation(base + off);
+            a->servicePeers.noteMedia(base + off, now);
             slot.lowLatency = true;
             ++a->llwQueued;
-            slot.heldForChannel = 0;
+            slot.heldForChannel = forVisit ? a->servicePeers.mediaWindow.channel : 0;
             slot.length = len;
             memcpy(slot.bytes, base + off, len);
             // Normalize before scheduling so the queue and radio see the same source.
@@ -131,7 +142,7 @@ UInt32 MtkLLWInterface::submit(OSObject *owner, IOSkywalkTxSubmissionQueue *,
         // This two-queue nexus has no separate TX completion queue.
         pool->deallocatePacket(p);
     }
-    if (a && a->txQueue.count) a->scheduleDataPump();
+    if (a && a->txQueue.size()) a->scheduleDataPump();
     return n;
 }
 

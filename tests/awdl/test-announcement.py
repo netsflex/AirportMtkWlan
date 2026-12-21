@@ -131,6 +131,17 @@ void testElection(const uint8_t *self)
     build(anchor + 64 * 1024, true);
     expectElection(root, phone, 3, 520, followed);
     checkSync(root, 4, 64, 16);
+    RtgClock rtg{awEpochUS(sync, anchor), anchor + 2 * visitPeriodUS};
+    timing.rtg = &rtg;
+    build(anchor + 64 * 1024, true);
+    checkSync(root, 44, 64, 16);
+    timing.peer = nullptr;
+    build(anchor + 81 * 1024, false);
+    checkSync(self, 45, 47, 0);
+    build(rtg.untilUS, true);
+    checkSync(self, 8, 64, 16);
+    timing.peer = &peer;
+    timing.rtg = nullptr;
     timing.clock = &clock;
     build(anchor + ItlAWDL::kPeerScheduleStaleUS, true);
     expectElection(self, self, 0, 60, standalone);

@@ -4,6 +4,7 @@
 namespace MtkAwdl {
 // Workloop-owned observations. None of these comparisons authorize a peer.
 struct LLWTxAudit {
+    unsigned homeReplies=0, visitTid7=0;
     unsigned owner=0, stale=0, both=0, shortFrame=0, source=0, destination=0, build=0, hal=0;
     unsigned busy=0, notReady=0, flushed=0, detached=0, lastError=0;
     uint64_t maxSkipUS=0;

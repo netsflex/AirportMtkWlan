@@ -5,6 +5,7 @@
 #include <HAL/MtkAwdlTxScheduler.hpp>
 #include <HAL/MtkLLWTxAudit.hpp>
 #include <HAL/MtkAwdlServicePeers.hpp>
+#include <HAL/MtkAwdlUnicastMI.hpp>
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
 #include <HAL/Awdl/AWDLVisitPlan.hpp>
 
@@ -96,7 +97,8 @@ struct MtkAWDLInterface {
     MtkAwdl::LLWTxAudit llwAudit;
     MtkAwdl::LLWFlows llwFlows{};
     MtkAwdl::ServicePeers servicePeers;
-    unsigned llwSharedTx{}, llwRetired{};
+    MtkAwdl::UnicastMI unicastMI;
+    unsigned llwSharedTx{}, llwRetired{}, llwAwayTx{};
     void detachLLW();
     void clearLLWTraffic();
     void resetLLWRxHandoff() {}
@@ -181,6 +183,13 @@ struct MtkLLWInterface : OSObject {
 };
 #include "pump.inc"
 
+static void prepareMedia(IOSkywalkPacket &packet) {
+    auto *eth = packet.bytes;
+    memcpy(eth, dst, 6);
+    eth[12] = 0x86; eth[13] = 0xdd; eth[14] = 0x60; eth[19] = eth[59] = 66;
+    eth[20] = 17; eth[21] = 64; eth[22] = eth[38] = 0xfd; eth[54] = 10; eth[56] = 11;
+}
+
 static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid, bool dual = false) {
     const uint8_t other[6] = {6,6,6,6,6,6};
     uint8_t slots[16];
@@ -223,10 +232,7 @@ static void concurrentHomePeers(uint8_t channel, unsigned burst, bool cameraWcid
         }
     }
     IOSkywalkPacket packet, *ptr = &packet;
-    auto *eth = packet.bytes;
-    memcpy(eth,dst,6);
-    eth[12]=0x86; eth[13]=0xdd; eth[14]=0x60; eth[19]=eth[59]=66;
-    eth[20]=17; eth[21]=64; eth[22]=eth[38]=0xfd; eth[54]=10; eth[56]=11;
+    prepareMedia(packet);
     auto submit = [&] { assert(llw.submit(&llw,nullptr,&ptr,1,nullptr)==1); };
     // Include a packet already enqueued when the other peer becomes owner.
     submit();
@@ -736,10 +742,7 @@ static void scheduledHomePeers() {
     MtkLLWInterface llw;
     llw.parent = &s;
     IOSkywalkPacket packet, *ptr = &packet;
-    auto *eth = packet.bytes;
-    memcpy(eth,dst,6);
-    eth[12]=0x86; eth[13]=0xdd; eth[14]=0x60; eth[19]=eth[59]=66;
-    eth[20]=17; eth[21]=64; eth[22]=eth[38]=0xfd; eth[54]=10; eth[56]=11;
+    prepareMedia(packet);
     s.servicePeers.bind(dst,true);
     auto media = [&] { assert(llw.submit(&llw,nullptr,&ptr,1,nullptr)==1); };
     for (unsigned i=0; i<s.llwCapacity; ++i) media();
@@ -872,7 +875,477 @@ static void pacingLimits() {
     assert(policy(true, true).inFlightLimit(true, false) == 64);
 }
 
+static void sharedAwayMedia() {
+    using namespace MtkAwdl;
+    const uint8_t owner[6] = {6,6,6,6,6,6};
+    const uint8_t slots[16] = {1,1,149,1,1,1,149,149,1,1,149,1,1,1,149,149};
+    uint8_t discovery[16]{};
+    discovery[2] = discovery[10] = 149;
+    MtkAWDLInterface s;
+    AirportItlwm radio;
+    MtkLLWInterface llw;
+    llw.parent = &s;
+    s.activeChannel = s.infraChannel = radio.physical = 1;
+    auto &co = s.lastCompletions;
+    co.visitsAvailable = co.offchan = true;
+    const auto start = nowUS;
+    for (unsigned i = 0; i < 2; ++i) {
+        s.hear(i, 149, start);
+        auto &p = s.observedPeers[i];
+        p.lastScheduleUS = start;
+        p.sync.awPeriodTU = 16;
+        p.sync.downCounterTU = 64;
+        memset(p.sync.opClasses, 128, 16);
+    }
+    auto &first = s.observedPeers[0];
+    memcpy(first.address, owner, 6);
+    memcpy(first.sync.channels, slots, 16);
+    first.noteDataRx(start);
+    auto &phone = s.observedPeers[1];
+    memset(phone.sync.channels, 149, 16);
+    phone.sync.channels[0] = 6;
+    s.servicePeers.bind(dst, true);
+    s.submitVisitPlan(&radio, discovery, false, nowUS);
+    assert(s.currentSessionPlan.matchesOwner(owner) && !s.currentSessionPlan.allowHomeData);
+    assert(!radio.intent.peer.supplemental && radio.intent.peer.mask == 0xc4c4);
+    assert(s.servicePeers.mediaWindow.mask == 0xfffe);
+    IOSkywalkPacket packet, *ptr = &packet;
+    prepareMedia(packet);
+    auto submit = [&] { assert(llw.submit(&llw, nullptr, &ptr, 1, nullptr) == 1); };
+    submit();
+    packet.bytes[5] ^= 1;
+    submit();
+    assert(llw.rejects.owner == 1 && s.llwQueued == 1);
+    // Slot 6 overlaps both peers, but is absent from the discovery bitmap.
+    nowUS += 6 * visitPeriodUS;
+    co.peerWcidActive = true;
+    co.peerChannel = 149;
+    co.peerBaRxActiveTidMask = 0x81;
+    memcpy(co.peerMac, owner, 6);
+    co.visitTxUntil = nowUS + 45000;
+    radio.counts = co;
+    radio.physical = 149;
+    s.radioChanged(&radio);
+    s.serviceData(&radio, nowUS);
+    assert(radio.sent.size() == 1 && !s.llwQueued && s.llwSharedTx == 1 && !s.llwTid7);
+    assert(!memcmp(radio.lastFrame.data() + 4, dst, 6) && !s.heldVisit.timeUS);
+    assert(s.currentSessionPlan.matchesOwner(owner) && !memcmp(s.timingPeer, owner, 6));
+    nowUS = start;
+}
+
+static void retainDataVisit() {
+    using namespace MtkAwdl;
+    const uint64_t start = nowUS;
+    AirportItlwm radio;
+    MtkAWDLInterface s;
+    s.activeChannel = s.infraChannel = radio.physical = 1;
+    auto &co = s.lastCompletions;
+    co.visitsAvailable = co.offchan = true;
+    const uint8_t other[6] = {6,5,4,3,2,1};
+    uint8_t slots[16] = {1,1,149,1,1,1,1,1,1,1,149,1,1,1,1,1};
+    s.hear(0, 149, start);
+    auto &data = s.observedPeers[0];
+    memcpy(data.address, other, 6);
+    data.lastScheduleUS = start;
+    data.sync.awPeriodTU = 16;
+    data.sync.downCounterTU = 64;
+    data.sync.channels[0] = data.sync.channels[8] = 149;
+    data.sync.channels[1] = 6;
+    data.sync.opClasses[0] = data.sync.opClasses[8] = 128;
+    data.noteDataRx(start);
+    auto plan = [&] { s.submitVisitPlan(&radio, slots, false, nowUS); };
+    plan();
+    assert(s.currentSessionPlan.matchesOwner(other) && !radio.intent.peer.supplemental);
+    // Home traffic arrives from the new media peer during an existing visit.
+    s.hear(1, 1, start);
+    auto &phone = s.observedPeers[1];
+    phone.lastScheduleUS = start;
+    phone.sync.awPeriodTU = 16;
+    phone.sync.downCounterTU = 64;
+    memcpy(phone.sync.channels, slots, 16);
+    memset(phone.sync.opClasses, 128, 16);
+    phone.noteDataRx(start);
+    s.servicePeers.bind(dst, true);
+    plan();
+    assert(s.currentSessionPlan.matchesOwner(dst) && s.currentSessionPlan.allowHomeData);
+    assert(s.servicePeers.dataWindow.mask == 0x0101 && radio.intent.peer.mask == 0x0101);
+    assert(radio.intent.peer.supplemental && radio.intent.peer.validUntilUS == start + visitOwnerStickyUS);
+    assert(s.servicePeers.mediaWindow.mask == 0x0404);
+    s.enqueue();
+    memcpy(s.dataFrames[s.txQueue.head].bytes, other, 6);
+    s.enqueue();
+    co.visitTxUntil = start + 45000;
+    radio.counts = co;
+    radio.physical = 149;
+    s.radioChanged(&radio);
+    s.serviceData(&radio, nowUS);
+    assert(radio.sent.size() == 1 && s.txQueue.count == 1 && !memcmp(radio.lastFrame.data() + 4, other, 6));
+    assert(!memcmp(s.dataFrames[s.txQueue.head].bytes, dst, 6));
+    radio.physical = 1;
+    s.radioChanged(&radio);
+    nowUS += visitPeriodUS;
+    plan();
+    assert(radio.intent.peer.mask == 0x0404 && s.servicePeers.dataWindow.mask);
+    nowUS = start + visitOwnerStickyUS;
+    phone.noteDataRx(nowUS);
+    plan();
+    assert(!s.servicePeers.dataWindow.mask && radio.intent.peer.mask == 0x0404);
+    assert(s.currentSessionPlan.matchesOwner(dst));
+    nowUS = start;
+}
+
+static void crossChannelMedia(bool dual) {
+    using namespace MtkAwdl;
+    const uint8_t owner[6] = {6,6,6,6,6,6};
+    const uint8_t slots[16] = {1,1,149,1,1,1,149,149,1,1,149,1,1,1,149,149};
+    AirportItlwm radio;
+    MtkAWDLInterface s;
+    MtkLLWInterface llw;
+    llw.parent = &s;
+    const auto start = nowUS;
+    s.activeChannel = s.infraChannel = radio.physical = 1;
+    auto &co = s.lastCompletions;
+    co.visitsAvailable = co.offchan = true;
+    co.dualWcid = dual;
+    co.peerWcidActive = true;
+    co.peerChannel = 1;
+    co.peerLastDataAckUS = nowUS;
+    memcpy(co.peerMac, owner, 6);
+    s.hear(0, 1, nowUS);
+    auto &home = s.observedPeers[0];
+    memcpy(home.address, owner, 6);
+    home.noteDataRx(nowUS);
+    s.hear(1, 1, nowUS);
+    auto &phone = s.observedPeers[1];
+    phone.lastScheduleUS = nowUS;
+    phone.sync.awPeriodTU = 16;
+    phone.sync.downCounterTU = 64;
+    memcpy(phone.sync.channels, slots, 16);
+    memset(phone.sync.opClasses, 128, 16);
+    auto plan = [&] { s.submitVisitPlan(&radio, slots, false, nowUS); };
+    auto pump = [&] { radio.counts = co; s.serviceData(&radio, nowUS); };
+    auto move = [&](uint8_t channel) { radio.physical = channel; s.radioChanged(&radio); };
+    plan();
+    assert(!s.currentSessionPlan.allowAwayVisits && s.currentSessionPlan.matchesOwner(owner));
+    s.servicePeers.bind(dst, true);
+    plan();
+    assert(s.currentSessionPlan.allowAwayVisits && s.currentSessionPlan.matchesOwner(owner));
+    assert(s.currentSessionPlan.serviceMask == 0xc4c4 && radio.intent.peer.supplemental);
+    const auto generation = s.servicePeers.binding.generation;
+    assert(radio.intent.llwGeneration == (dual ? generation : 0));
+    assert(radio.intent.llwVisit.mask == (dual ? 0xc4c4 : 0));
+    assert(!memcmp(s.timingPeer, owner, 6));
+    assert(s.nextPeerVisitUS == start + 2 * visitPeriodUS - 26000);
+
+    IOSkywalkPacket packet, *ptr = &packet;
+    prepareMedia(packet);
+    auto submit = [&] { assert(llw.submit(&llw, nullptr, &ptr, 1, nullptr) == 1); };
+    auto ordinary = [&] {
+        s.enqueue();
+        memcpy(s.dataFrames[s.txQueue.tail].bytes, owner, 6);
+    };
+    submit();
+    assert(llw.tx == 1 && s.txQueue.visitMedia.depth == 1 && !s.txQueue.count);
+    ordinary();
+    pump();
+    assert(radio.sent.size() == 1 && radio.sent.back() == 1 && s.llwQueued == 1);
+    ordinary();
+    move(149);
+    nowUS = start + 2 * visitPeriodUS - 1000;
+    co.visitTxNotBefore = nowUS;
+    co.visitTxUntil = nowUS + 45000;
+    co.peerWcidActive = false;
+    s.dataPumpPending = false;
+    pump();
+    assert(radio.sent.size() == 1 && s.txQueue.count == 1);
+    assert(s.dataPumpPending && s.pump.delay == 1000);
+    nowUS += 1000;
+    co.ch149Allowed = false; pump(); co.ch149Allowed = true;
+    co.visitsAvailable = false; pump(); co.visitsAvailable = true;
+    co.visitTxNotBefore = nowUS + 1; pump(); co.visitTxNotBefore = nowUS;
+    co.visitTxUntil = nowUS; pump(); co.visitTxUntil = nowUS + 45000;
+    radio.result = kIOReturnBusy; pump();
+    assert(radio.sent.size() == 1 && s.llwQueued == 1 && s.llwAudit.busy == 1);
+    if (dual) {
+        co.second.active = true;
+        co.second.channel = 149;
+        co.second.visitGeneration = generation;
+        memcpy(co.second.mac, dst, 6);
+        s.llwSecondSequence = 913;
+        radio.allowAwayQos = true;
+    }
+    radio.result = kIOReturnSuccess;
+    pump();
+    assert(radio.sent.size() == 2 && radio.sent.back() == 149 && !s.llwQueued);
+    assert(s.llwSharedTx == 1 && s.llwAwayTx == 1 && s.llwTid7 == unsigned(dual));
+    assert(s.llwAudit.visitTid7 == unsigned(dual));
+    if (dual) {
+        assert(radio.tids.back() == 7 && (ItlAWDL::read16(radio.lastFrame.data() + 22) >> 4) == 913);
+        assert(s.llwSecondSequence == 914 && !s.llwSequence && s.llwSecondTid7 == 1);
+    }
+    assert(!s.heldVisit.timeUS && !s.visitRequests && s.txQueue.count == 1);
+    move(1);
+    pump();
+    assert(radio.sent.size() == 3 && radio.sent.back() == 1);
+
+    if (dual) {
+        // A shared 2.4 GHz delivery keeps a reply path even when the
+        // advertised 5 GHz window closes. Ordinary RX alone cannot do it.
+        nowUS = start + 3 * visitPeriodUS;
+        phone.noteDataRx(nowUS);
+        assert(!s.canShareHome(dst, nowUS, true));
+        s.servicePeers.noteDelivery(dst, 1, nowUS);
+        co.peerWcidActive = true;
+        co.peerLastDataAckUS = nowUS;
+        home.noteDataRx(nowUS);
+        plan();
+        assert(s.currentSessionPlan.matchesOwner(owner) && !memcmp(s.timingPeer, owner, 6));
+        assert(s.canShareHome(dst, nowUS, true) && !s.canShareHome(dst, nowUS, false));
+        assert(radio.intent.llwVisit.mask == 0xc4c4);
+        assert(!s.canShareHome(dst, nowUS + sessionHomeYieldUS, true));
+        assert(!s.servicePeers.homeReply(dst, 6, nowUS));
+        assert(!s.servicePeers.homeReply(owner, 1, nowUS));
+        ordinary();
+        submit();
+        radio.busyDst = dst[0];
+        pump();
+        assert(radio.busyCalls == 1 && !s.txQueue.count && s.llwQueued == 1);
+        assert(!memcmp(radio.lastFrame.data() + 4, owner, 6));
+        radio.busyDst = 0;
+        pump();
+        assert(!s.llwQueued && s.llwAudit.homeReplies == 1 && radio.sent.back() == 1);
+        assert(!memcmp(radio.lastFrame.data() + 4, dst, 6) && !llw.rejects.owner);
+        assert(s.llwSecondSequence == 914 && !memcmp(s.timingPeer, owner, 6));
+
+        memset(phone.sync.channels, 1, 16);
+        plan();
+        assert(!radio.intent.llwGeneration && !s.servicePeers.mediaWindow.mask);
+        move(149);
+        submit();
+        pump();
+        assert(s.llwQueued == 1 && s.txQueue.visitMedia.depth == 1);
+        move(1);
+        pump();
+        assert(!s.llwQueued && s.llwAudit.homeReplies == 2 && radio.sent.back() == 1);
+        submit();
+        s.servicePeers.bind(dst, false);
+        s.servicePeers.bind(dst, true);
+        pump();
+        assert(!s.llwQueued && s.llwRetired == 1 && s.llwAudit.homeReplies == 2);
+        assert(!s.canShareHome(dst, nowUS, true));
+        nowUS = start;
+        return;
+    }
+
+    // The full ordinary store and a waiting visit use disjoint indices.
+    for (unsigned i = 0; i < s.dataCapacity; ++i) ordinary();
+    assert(!s.hasDataRoom());
+    for (unsigned i = 0; i < s.llwCapacity + 1; ++i) submit();
+    assert(s.llwQueued == s.llwCapacity && llw.rejects.full == 1);
+    assert(!s.txQueue.append(s.dataFrames));
+    const auto head = s.txQueue.head;
+    s.servicePeers.bind(dst, false);
+    s.servicePeers.bind(dst, true);
+    plan();
+    radio.result = kIOReturnBusy;
+    pump();
+    assert(!s.llwQueued && s.llwRetired == s.llwCapacity && s.txQueue.head == head);
+    submit();
+    nowUS += peerTxHoldUS;
+    pump();
+    assert(!s.llwQueued && s.llwAudit.stale == 1 && radio.sent.size() == 3);
+    submit();
+    s.detachLLW();
+    plan();
+    assert(!s.currentSessionPlan.allowAwayVisits && !s.llwQueued && !s.txQueue.visitMedia.depth);
+    assert(s.txQueue.count == s.dataCapacity && s.txQueue.head == head);
+    nowUS = start;
+}
+
+static void crossBandStations(bool mediaFirst) {
+    using namespace MtkAwdl;
+    const uint64_t start = nowUS;
+    AirportItlwm radio;
+    MtkAWDLInterface s;
+    MtkLLWInterface llw;
+    llw.parent = &s;
+    s.activeChannel = s.infraChannel = radio.physical = 1;
+    auto &co = s.lastCompletions;
+    co.visitsAvailable = co.offchan = co.dualWcid = co.concurrentWcid = true;
+    co.offchanNormalSwitch = co.peerApRole = true;
+    const uint8_t owner[6] = {6,5,4,3,2,1};
+    const uint8_t slots[16] = {1,1,149,1,1,1,149,149,1,1,149,1,1,1,149,149};
+    auto plan = [&] { s.submitVisitPlan(&radio, slots, false, nowUS); };
+    auto observe = [&](unsigned i, const uint8_t *addr, uint8_t channel) {
+        s.hear(i, channel, nowUS);
+        auto &p = s.observedPeers[i];
+        memcpy(p.address, addr, 6);
+        p.lastScheduleUS = nowUS;
+        p.sync.awPeriodTU = 16;
+        p.sync.downCounterTU = 64;
+        memcpy(p.sync.channels, slots, 16);
+        memset(p.sync.opClasses, 128, 16);
+    };
+    auto burst = [&](unsigned i, unsigned count) {
+        while (count--) s.observedPeers[i].noteDataRx(nowUS);
+    };
+    auto media = [&] {
+        observe(0, dst, 1);
+        s.servicePeers.bind(dst, true);
+        s.servicePeers.noteDelivery(dst, 1, nowUS);
+        burst(0, sessionActiveHomeRx1s);
+    };
+    auto data = [&] {
+        observe(1, owner, 149);
+        burst(1, sessionSustainedDataRx1s);
+    };
+    if (mediaFirst) media(); else data();
+    co.peerWcidActive = true;
+    memcpy(co.peerMac, mediaFirst ? dst : owner, 6);
+    co.peerChannel = mediaFirst ? 1 : 149;
+    co.peerLastDataAckUS = nowUS;
+    plan();
+    if (mediaFirst) data(); else media();
+    plan();
+    auto check = [&] {
+        assert(s.currentSessionPlan.matchesOwner(owner) && radio.intent.dataChannel == 149);
+        assert(radio.intent.stations.matches(owner, 149));
+        assert(radio.intent.stations.active(1, s.servicePeers.binding.generation, nowUS));
+        assert(!s.currentSessionPlan.allowHomeData && s.currentSessionPlan.allowAwayVisits);
+        assert(!memcmp(s.timingPeer, owner, 6) && !memcmp(radio.intent.peer.address, owner, 6));
+        assert(radio.intent.llwVisit.mask && !memcmp(radio.intent.llwPeer, dst, 6));
+        assert(s.canShareHome(dst, nowUS, true) && !s.canShareHome(dst, nowUS, false));
+        assert(!s.canShareHome(owner, nowUS, true));
+    };
+    check();
+    // Both peers can send at home between consecutive bursts on the social channel.
+    observe(2, owner, 1);
+    for (unsigned i = 0; i < 10; ++i) {
+        nowUS += 100000;
+        if (!(i % 3)) burst(1, sessionSustainedDataRx1s);
+        nowUS += 1000;
+        burst(2, sessionSustainedDataRx1s);
+        burst(0, 1);
+        s.servicePeers.noteDelivery(dst, 1, nowUS);
+        co.peerLastDataAckUS = nowUS;
+        plan();
+        check();
+    }
+    // A home LLW reply cannot release the regular queue or reuse an old primary.
+    s.enqueue();
+    memcpy(s.dataFrames[s.txQueue.tail].bytes, owner, 6);
+    IOSkywalkPacket packet, *ptr = &packet;
+    prepareMedia(packet);
+    assert(llw.submit(&llw, nullptr, &ptr, 1, nullptr) == 1);
+    radio.counts = co;
+    s.serviceData(&radio, nowUS);
+    assert(s.txQueue.count == 1 && s.llwAudit.homeReplies == 1 && !s.llwTid7);
+    assert(radio.sent.size() == 1 && radio.sent.back() == 1);
+    // A verified aggregate can keep the data path alive when the peer
+    // sends its ordinary acknowledgements on a different channel.
+    nowUS += visitOwnerStickyUS;
+    memcpy(co.aggregateAck.address, owner, 6);
+    co.aggregateAck.channel = 149;
+    co.aggregateAck.timeUS = nowUS;
+    burst(2, sessionSustainedDataRx1s);
+    s.servicePeers.noteDelivery(dst, 1, nowUS);
+    plan();
+    check();
+    // Only fresh data on the selected channel can extend the assignment.
+    nowUS += visitOwnerStickyUS;
+    burst(2, sessionSustainedDataRx1s);
+    s.servicePeers.noteDelivery(dst, 1, nowUS);
+    plan();
+    assert(s.currentSessionPlan.matchesOwner(owner) && radio.intent.dataChannel == 1);
+    assert(radio.intent.stations.matches(owner, 1));
+    co.concurrentWcid = false;
+    plan();
+    assert(!radio.intent.stations.channel);
+    co.concurrentWcid = true;
+    co.offchanNormalSwitch = false;
+    plan();
+    assert(!radio.intent.stations.channel);
+    co.offchanNormalSwitch = true;
+    co.peerRaFixed = 1;
+    plan();
+    assert(!radio.intent.stations.channel);
+    co.peerRaFixed = 0;
+    plan();
+    assert(radio.intent.stations.matches(owner, 1));
+    s.submitVisitPlan(&radio, nullptr, false, nowUS);
+    assert(!s.servicePeers.stations.channel);
+    s.servicePeers.retireBinding();
+    plan();
+    assert(!radio.intent.llwGeneration && !s.canShareHome(dst, nowUS, true));
+    nowUS = start;
+}
+
+static void crossBandEvidence() {
+    using namespace MtkAwdl;
+    const uint8_t owner[6] = {6,5,4,3,2,1};
+    MtkAWDLInterface s;
+    auto &peers = s.servicePeers;
+    peers.bind(dst, true);
+    peers.noteDelivery(dst, 1, nowUS);
+    s.hear(0, 44, nowUS);
+    auto &data = s.observedPeers[0];
+    memcpy(data.address, owner, 6);
+    data.lastScheduleUS = nowUS;
+    data.sync.awPeriodTU = 16;
+    data.sync.channels[1] = 44;
+    MacRadioProfile radio{};
+    radio.homeChannel = 1;
+    radio.homeAllowed = radio.offchanEnabled = true;
+    radio.ch149Allowed = false;
+    auto select = [&](uint64_t t) {
+        VisitPeerWindow window{};
+        peers.selectStations(true, radio, s.observedPeers, {}, t, window);
+        return window.mask;
+    };
+    assert(!select(nowUS));
+    data.noteDataRx(nowUS);
+    assert(!select(nowUS));
+    for (unsigned i = 1; i < sessionActiveHomeRx1s; ++i) data.noteDataRx(nowUS);
+    assert(select(nowUS) == 2 && peers.stations.matches(owner, 44));
+    assert(!select(nowUS + visitOwnerStickyUS) && !peers.stations.channel);
+    radio.ch44Allowed = false;
+    assert(!select(nowUS));
+    radio.ch44Allowed = true;
+    radio.homeChannel = 157;
+    assert(!select(nowUS));
+    radio.homeChannel = 0;
+    assert(!select(nowUS));
+    radio.homeChannel = 1;
+    data.sync.channels[1] = 1;
+    assert(!select(nowUS));
+    data.sync.channels[1] = 44;
+    assert(select(nowUS) == 2);
+    // A companion doing its own bulk transfer retains the single-peer path.
+    s.hear(1, 1, nowUS);
+    VisitTraffic ack{};
+    memcpy(ack.address, dst, 6);
+    ack.channel = 1;
+    ack.timeUS = nowUS;
+    VisitPeerWindow window{};
+    peers.selectStations(true, radio, s.observedPeers, ack, nowUS, window);
+    assert(!window.mask && !peers.stations.channel);
+    assert(select(nowUS) == 2);
+    peers.clearEvidence();
+    assert(!peers.stations.channel && !peers.binding.rxUS);
+    const auto expiry = peers.mediaUntilUS;
+    data.lastScheduleUS = expiry;
+    for (unsigned i = 0; i < sessionActiveHomeRx1s; ++i) data.noteDataRx(expiry);
+    assert(!select(expiry) && !peers.stations.channel);
+}
+
 int main() {
+    crossBandEvidence();
+    crossBandStations(false);
+    crossBandStations(true);
+    sharedAwayMedia();
+    retainDataVisit();
+    crossChannelMedia(false);
+    crossChannelMedia(true);
     pacingLimits();
     scheduledHomePeers();
     for (auto ch : {149,157}) {

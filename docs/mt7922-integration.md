@@ -3,7 +3,6 @@
 This branch builds on v2.4.7 (`06e3366`). The upstream release already
 includes the optional LLW interface, peer cache and unicast master
 indications from [PR #60](https://github.com/Arxusion/AirportMtkWlan/pull/60).
-The following changes are available in the source branch.
 
 ## What changed
 
@@ -14,6 +13,7 @@ The following changes are available in the source branch.
 | LLW receive handoff | When TID 7 reordering starts, skip the contiguous prefix already delivered directly to Skywalk. Preserve the first unconfirmed sequence number and the firmware starting sequence. | [Receive timing](llw-rx-timing.md) |
 | AWDL scheduling | Restore standalone channel tuning when infrastructure Wi-Fi is idle. Track service registrations, the LLW binding and radio ownership separately. Discard queued media from retired bindings. | [Peer control](llw0-camera.md#peer-control) |
 | Concurrent stations | On a compatible 5 GHz home channel, WCIDs 14 and 13 share one BSS. Each station tracks its own rate, sequence numbers and BA agreements. Pending requests are retained per TID. | [Dual WCID](llw0-camera.md#experimental-dual-wcid-on-mt7922) |
+| Cross-channel MI and LLW | Share an existing 5 GHz visit when peer windows overlap. A pending MI or live LLW binding can schedule bounded visits during discovery or a home session. | [Service visits](llw0-camera.md#cross-channel-service-visits) |
 
 ## Selecting a comparison
 
@@ -34,9 +34,10 @@ Keep a bootable copy of the previous EFI. Choose one configuration per boot.
 | `-mtkllw amtk_awdl_sched=0` | Keep ordinary dual-station admission and use the original shared FIFO and timing policy. |
 | `-mtkllw amtk_llw_timing=1` | Also collect per-packet receive timing and TID 7 negotiation history. Leave the timing option off for normal use. |
 
-The second station shares the home channel. Only the timing owner can
-schedule visits. During a visit, secondary TX is unavailable. A shared
-BSS retune waits for confirmed secondary removal. A rejected delete
+The second station can share a 5 GHz home channel or serve the bound LLW
+peer during a 5 GHz visit from 2.4 GHz. The latter path uses only the
+overlap of the LLW schedule and the physical visit. The timing owner
+stays in place. A shared BSS retune waits for confirmed secondary removal. A rejected delete
 defers another retune attempt until the retry interval expires.
 
 Closing the LLW companion retires its binding and queued media. Independent
@@ -87,9 +88,9 @@ Neither experiment demonstrated uninterrupted reception.
 
 ## Hardware observations
 
-The following runs used `1c8eb02` on MT7922, Tahoe 26.7.3 (`25G342`),
-channel 149 at 80 MHz. The station assignments were correlated with
-service registrations. A BA mask alone does not identify a service.
+Early dual-station runs used MT7922 on Tahoe 26.7.3 (`25G342`), channel
+149 at 80 MHz. The station assignments were correlated with service
+registrations. A BA mask alone does not identify a service.
 
 | Connection order | WCID 14 | WCID 13 | Observed result |
 |---|---|---|---|
@@ -111,12 +112,23 @@ RDLink connection timeout alone cannot establish that an AAAA record was
 missing. Native video compatibility, pause recovery, Sidecar and sustained
 concurrent throughput remain unverified.
 
-## Checks after the hardware runs
+### Cross-channel observations
 
-The subsequent changes cover secondary retry and idle cleanup, bootstrap
-errors, per-destination TX limits and overlapping RX BA requests. Host
-tests exercise these paths with simulated firmware and extracted driver
-code. Run `bash tests/run-all.sh` and `bash tests/awdl/check-sequoia-protocol-abi.sh`.
+With Wi-Fi on channel 1 and AWDL visiting 149, all 27 submitted unicast
+MIs had successful TX-free completions. Six additional requests associated
+with Universal Control expired before submission. The build used for
+this run predates `lastQueuedWait`, so the blocking conditions are unknown.
+During about three minutes, IO80211 removed the peer from the real-time
+group 24 times after missing RTG TLVs. Similar events occurred in a
+same-channel run. The event count cannot establish how often the cursor
+stalled or which layer missed a TLV.
+
+## Regression checks
+
+Host tests cover secondary retry and idle cleanup, bootstrap errors,
+per-destination TX limits, overlapping RX BA requests, rapid sync restarts
+and unicast MI eligibility. Run `bash tests/run-all.sh` and
+`bash tests/awdl/check-sequoia-protocol-abi.sh`.
 
 For hardware regression checks, compare both connection orders with the
 single-station control. Verify Wi-Fi reconnects, bidirectional AirDrop

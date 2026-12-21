@@ -7,6 +7,7 @@ root = Path(__file__).resolve().parents[2]
 src = (root / "AirportMtkWlan/MtkAwdlInterface.cpp").read_text()
 methods = []
 for signature in ("bool MtkAWDLInterface::canShareHome(",
+                  "MtkAwdl::UnicastMI::Wait MtkAWDLInterface::unicastMIWait(",
                   "void MtkAWDLInterface::servicePeerControl(",
                   "IOReturn MtkAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(",
                   "void MtkAWDLInterface::resetPeerControl(",
