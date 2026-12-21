@@ -300,12 +300,6 @@ tsleep_nsec(void *ident, int priority, const char *wmesg, uint64_t timo)
 	return gMwxHal->mwxSleepNsec(ident, priority, wmesg, timo);
 }
 
-static inline void
-config_mountroot(struct device *self, void (*fn)(struct device *))
-{
-	fn(self);
-}
-
 static inline void delay(int usec) {
     if (usec <= 0) return;
     if (usec < 1000) IODelay(usec);
@@ -706,6 +700,18 @@ struct mwx_softc {
 	int8_t			sc_tx_amsdu;	/* hardware TX A-MSDU (-mtknoamsdu: off) */
 	volatile int8_t		sc_suspended;	/* system sleep: leave the hardware alone */
 	volatile int8_t		sc_dma_resetting; /* DMA rings quiesced for reset/rebuild */
+	bool			sc_bootstrapping; /* Initial attach owns firmware recovery. */
+	bool			sc_boot_restart_download; /* Lost patch acquire reply. */
+	bool			sc_dma_started; /* The HAL has enabled its own rings. */
+	uint32_t		sc_boot_attempts;
+	uint32_t		sc_boot_replies;
+	uint32_t		sc_boot_last_timeout;
+	uint32_t		sc_boot_entry_lpctl;
+	uint32_t		sc_boot_entry_misc;
+	uint32_t		sc_boot_rom_waits;
+	uint32_t		sc_boot_rom_timeouts;
+	const char		*sc_boot_rgu_stage;
+	int			sc_boot_rgu_error;
 	uint32_t		sc_dma_reset_gen; /* Incremented on each MCU TX ring reset */
 	uint32_t		sc_fwdl_reset_gen; /* DMA reset_gen bound to active FW region init */
 	volatile int8_t		sc_sys_suspended; /* runtime/S3 HIF suspended state */
@@ -994,7 +1000,6 @@ int	mwx_intr(void *);
 void	mwx_intr_timeout(void *);
 void	mwx_update_stream_caps(struct mwx_softc *);
 int	mwx_preinit(struct mwx_softc *);
-void	mwx_attach_hook(struct device *);
 bool	mwx_attach(struct device *, struct device *, void *);
 int	mwx_activate(struct device *, int);
 
@@ -1063,6 +1068,7 @@ void		mwx_ba_task(void *);
 int		mwx_mcu_fw_pmctrl(struct mwx_softc *);
 int		mwx_mcu_drv_pmctrl(struct mwx_softc *);
 int		mwx_wfsys_reset(struct mwx_softc *sc);
+static int	mwx_bootstrap_wfsys_reset(struct mwx_softc *);
 int		mwx_ensure_drv_own(struct mwx_softc *, const char *);
 uint32_t	mwx_reg_addr(struct mwx_softc *, uint32_t);
 int		mwx_init_hardware(struct mwx_softc *);
@@ -1240,15 +1246,16 @@ mt7921_map_reg_l1(struct mwx_softc *sc, uint32_t reg)
 
 	mwx_rmw(sc, MT7921_HIF_REMAP_L1,
 	    base << MT7921_HIF_REMAP_L1_SHIFT, MT7921_HIF_REMAP_L1_MASK);
-	mwx_barrier(sc);
+	/* Flush the posted selector write before accessing the remapped window. */
+	(void)mwx_read(sc, MT7921_HIF_REMAP_L1);
 
 	return MT7921_HIF_REMAP_BASE_L1 + offset;
 }
 
 /*
- * Poll for timeout milliseconds or until register reg read the value val
- * after applying the mask to the value read. Returns 0 on success ETIMEDOUT
- * on failure.
+ * Poll for a masked match for up to timeout milliseconds. Return zero on
+ * success or ETIMEDOUT on expiry. During bootstrap, an all-ones read
+ * indicates an inaccessible device and returns ENXIO before masking.
  */
 int
 mwx_poll(struct mwx_softc *sc, uint32_t reg, uint32_t val, uint32_t mask,
@@ -1259,7 +1266,10 @@ mwx_poll(struct mwx_softc *sc, uint32_t reg, uint32_t val, uint32_t mask,
 	reg = mwx_reg_addr(sc, reg);
 	timeout *= 100;
 	do {
-		cur = bus_space_read_4(sc->sc_st, sc->sc_memh, reg) & mask;
+		cur = bus_space_read_4(sc->sc_st, sc->sc_memh, reg);
+		if (sc->sc_bootstrapping && cur == UINT32_MAX)
+			return ENXIO;
+		cur &= mask;
 		if (cur == val)
 			return 0;
 		delay(10);
@@ -3932,6 +3942,37 @@ mwx_update_stream_caps(struct mwx_softc *sc)
 	}
 }
 
+static int
+mwx_preinit_hardware(struct mwx_softc *sc)
+{
+	for (int attempt = 1; ; ++attempt) {
+		if (sc->sc_bootstrapping)
+			sc->sc_boot_attempts = attempt;
+		int rv = mwx_init_hardware(sc);
+		if (!rv || sc->sc_detaching || attempt == 3)
+			return rv;
+		if (sc->sc_bootstrapping) {
+			/* The first attempt already has fresh rings. Rebuild them
+			 * exactly once between attempts and retain the original errno. */
+			if (rv != ETIMEDOUT && rv != EAGAIN && rv != EIO)
+				return rv;
+			MWX_DEV_LOG(sc, "bootstrap attempt=%d failed error=%d, resetting Wi-Fi DMA\n",
+			    attempt, rv);
+			rv = mwx_dma_reset(sc, 1);
+			if (rv != 0)
+				return rv;
+		} else {
+			if (rv != EAGAIN)
+				return rv;
+			MWX_DEV_LOG(sc, "preinit hardware init returned EAGAIN (attempt=%d), retrying\n",
+			    attempt);
+		}
+		delay(250 * 1000);
+		if (sc->sc_detaching)
+			return ENXIO;
+	}
+}
+
 int
 mwx_preinit(struct mwx_softc *sc)
 {
@@ -3955,16 +3996,7 @@ mwx_preinit(struct mwx_softc *sc)
 		sc->sc_hard_reset = 0;
 	}
 
-	for (i = 0; i < 3; i++) {
-		rv = mwx_init_hardware(sc);
-		if (rv != EAGAIN || sc->sc_detaching)
-			break;
-		MWX_DEV_LOG(sc,
-		    "preinit hardware init returned EAGAIN (attempt=%d), retrying\n",
-		    i + 1);
-		if (i + 1 < 3)
-			delay(250 * 1000);
-	}
+	rv = mwx_preinit_hardware(sc);
 	if (rv != 0) {
 		MWX_DEV_LOG(sc, "preinit hardware init failed error=%d\n", rv);
 		return rv;
@@ -4094,14 +4126,25 @@ mwx_preinit(struct mwx_softc *sc)
 	return 0;
 }
 
-void
-mwx_attach_hook(struct device *self)
+bool
+MtkMwx::isMT7922Product(uint16_t product)
 {
-	struct mwx_softc *sc = (struct mwx_softc *)self;
+	return product == PCI_PRODUCT_MEDIATEK_MT7922 || product == PCI_PRODUCT_MEDIATEK_MT7922K;
+}
 
-	MWX_DEV_LOG(sc, "attach hook start\n");
-	mwx_preinit(sc);
-	MWX_DEV_LOG(sc, "attach hook done fw_loaded=%d\n", sc->sc_fw_loaded);
+static bool
+mwx_pci_stop_master(struct mwx_softc *sc)
+{
+	for (int i = 0; i < 2; ++i) {
+		sc->sc_tag->setBusMasterEnable(false);
+		const UInt16 cmd = sc->sc_tag->configRead16(kIOPCIConfigCommand);
+		if (cmd == 0xffff)
+			break;
+		if (!(cmd & kIOPCICommandBusMaster))
+			return true;
+	}
+	MWX_DEV_LOG(sc, "could not confirm PCI bus master disable\n");
+	return false;
 }
 
 bool
@@ -4123,14 +4166,16 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	sc->sc_dmat = pa->pa_dmat;
 	sc->sc_intr_mask = MT_INT_RX_DONE_ALL | MT_INT_TX_DONE_ALL |
 	    MT_INT_MCU_CMD;
-	if (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7922 ||
-	    PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7922K)
+	if (MtkMwx::isMT7922Product(PCI_PRODUCT(pa->pa_id)))
 		sc->sc_hwtype = MWX_HW_MT7922;
 	else
 		sc->sc_hwtype = MWX_HW_MT7921;
 	sc->sc_is_mt7920 = (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7920);
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
 	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
+	/* Restoring D0 may have restored the old PCI command register. */
+	if (sc->sc_hwtype == MWX_HW_MT7922 && !mwx_pci_stop_master(sc))
+		goto fail;
 
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START);
 	if (pci_mapreg_map(pa, PCI_MAPREG_START, memtype, 0,
@@ -4140,16 +4185,6 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	}
 	MWX_DEV_LOG(sc, "attach BAR mapped memtype=0x%x size=%zu\n",
 	    memtype, (size_t)sc->sc_mems);
-
-	if (pci_intr_map_msix(pa, 0, &ih) &&
-	    pci_intr_map_msi(pa, &ih) &&
-	    pci_intr_map(pa, &ih)) {
-		printf("%s: can't map interrupt\n", DEVNAME(sc));
-		/* HAL detach owns the mapping on failure. */
-		return false;
-	}
-	MWX_DEV_LOG(sc, "attach interrupt mapped source=%s\n",
-	    pci_intr_string(pa->pa_pc, ih));
 
 	/*
 	 * Disable PCIe ASPM/L1SS before the first MMIO/LPCTL handshake so
@@ -4168,30 +4203,23 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	MWX_DEV_LOG(sc, "attach mt7920=%d (pci product 0x%04x, hw_bound bit7)\n",
 	    sc->sc_is_mt7920 ? 1 : 0, PCI_PRODUCT(pa->pa_id));
 
-	MWX_DEV_LOG(sc, "attach chip id=0x%04x hwrev=0x%02x interrupt=%s\n",
-	    hwid, hwrev, pci_intr_string(pa->pa_pc, ih));
+	MWX_DEV_LOG(sc, "attach chip id=0x%04x hwrev=0x%02x\n", hwid, hwrev);
 
 	mwx_set(sc, MT_MCU2HOST_SW_INT_ENA,
 	    MT_MCU_CMD_WAKE_RX_PCIE | MT_MCU_CMD_STOP_DMA |
 	    MT_MCU_CMD_STOP_DMA_FW_RELOAD);
-	if (mwx_wfsys_reset(sc) != 0) {
+	if (mwx_bootstrap_wfsys_reset(sc) != 0) {
 		MWX_DEV_LOG(sc, "attach WFSYS reset failed\n");
 		goto fail;
 	}
 	MWX_DEV_LOG(sc, "attach WFSYS reset ok\n");
 
 	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
-	mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0xff);
-
-	sc->sc_ih = pci_intr_establish(pa->pa_pc, ih, IPL_NET,
-	    mwx_intr, sc, DEVNAME(sc));
-	if (sc->sc_ih == NULL) {
-		printf("%s: can't establish interrupt\n", DEVNAME(sc));
+	/* A warm boot can leave the previous owner's ring configuration live. */
+	if ((error = mwx_dma_disable(sc, 1)) != 0) {
+		MWX_DEV_LOG(sc, "attach WFDMA did not quiesce error=%d\n", error);
 		goto fail;
 	}
-	MWX_DEV_LOG(sc, "attach interrupt established handle=%p\n",
-	    (void *)sc->sc_ih);
-
 	if ((error = mwx_txwi_alloc(sc, MWX_TXWI_MAX)) != 0) {
 		printf("%s: failed to allocate DMA resources %d\n",
 		    DEVNAME(sc), error);
@@ -4485,11 +4513,57 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 		}
 	}
 
-	/*
-	 * We cannot read the MAC address without loading the
-	 * firmware from disk. Postpone until mountroot is done.
-	 */
-	config_mountroot(self, mwx_attach_hook);
+	/* Publish the interrupt source only once its queues and timers exist. */
+	if (pci_intr_map_msix(pa, 0, &ih) &&
+	    pci_intr_map_msi(pa, &ih) &&
+	    pci_intr_map(pa, &ih)) {
+		printf("%s: can't map interrupt\n", DEVNAME(sc));
+		goto fail;
+	}
+	MWX_DEV_LOG(sc, "attach interrupt mapped source=%s\n",
+	    pci_intr_string(pa->pa_pc, ih));
+
+	/* Establishing MSI can immediately deliver a pending interrupt. */
+	sc->sc_dma_resetting = 1;
+	sc->sc_ih = pci_intr_establish(pa->pa_pc, ih, IPL_NET,
+	    mwx_intr, sc, DEVNAME(sc));
+	if (sc->sc_ih == NULL) {
+		pci_intr_disestablish(pa->pa_pc, ih);
+		printf("%s: can't establish interrupt\n", DEVNAME(sc));
+		goto fail;
+	}
+	MWX_DEV_LOG(sc, "attach interrupt established handle=%p\n",
+	    (void *)sc->sc_ih);
+
+	if (ih->workloop->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+		auto *sc = static_cast<mwx_softc *>(arg);
+		if (sc->sc_hwtype == MWX_HW_MT7922) {
+			/* The previous boot's DMA mappings are no longer valid. */
+			sc->sc_tag->setBusMasterEnable(true);
+			const UInt16 cmd = sc->sc_tag->configRead16(kIOPCIConfigCommand);
+			if (cmd == 0xffff || !(cmd & kIOPCICommandBusMaster))
+				return kIOReturnIOError;
+		}
+		sc->sc_dma_started = true;
+		mwx_dma_enable(sc);
+		sc->sc_dma_resetting = 0;
+		OSSynchronizeIO();
+		return kIOReturnSuccess;
+	}, ih, sc) != kIOReturnSuccess)
+		goto fail;
+
+	/* Both front ends need a usable MAC before publishing the interface. */
+	error = mwx_preinit(sc);
+	if (error || !sc->sc_fw_loaded) {
+		MWX_DEV_LOG(sc, "attach preinit failed error=%d fw_loaded=%d\n",
+		    error, sc->sc_fw_loaded);
+		goto fail;
+	}
+	if (IEEE80211_ADDR_EQ(etheranyaddr, ic->ic_myaddr) ||
+	    IEEE80211_IS_MULTICAST(ic->ic_myaddr)) {
+		MWX_DEV_LOG(sc, "attach failed: invalid MAC address\n");
+		goto fail;
+	}
 
 	MWX_DEV_LOG(sc, "attach complete\n");
 	return true;
@@ -4521,7 +4595,7 @@ struct cfattach mwx_ca = {
 void
 mwx_reset(struct mwx_softc *sc)
 {
-	if (sc->sc_resetting || sc->sc_detaching || sc->sc_stopping)
+	if (sc->sc_bootstrapping || sc->sc_resetting || sc->sc_detaching || sc->sc_stopping)
 		return;
 	sc->sc_resetting = 1;
 	task_add(sc->sc_nswq, &sc->sc_reset_task);
@@ -5418,9 +5492,6 @@ mwx_dma_alloc(struct mwx_softc *sc)
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxfwdlq)) != 0)
 		return rv;
 
-	/* enable DMA engine */
-	mwx_dma_enable(sc);
-
 	MWX_DEV_LOG(sc, "dma alloc complete\n");
 	return 0;
 }
@@ -5537,14 +5608,15 @@ mwx_dma_reset(struct mwx_softc *sc, int fullreset)
 	 * an already-entered mwx_intr cannot race on mq_partial or descriptors.
 	 */
 	if (ih && ih->workloop) {
-		ih->workloop->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+		if (ih->workloop->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
 			auto *sc = static_cast<struct mwx_softc *>(arg);
 			sc->sc_dma_resetting = 1;
 			OSSynchronizeIO();
 			if (sc->sc_memh)
 				mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
 			return kIOReturnSuccess;
-		}, ih, sc);
+		}, ih, sc) != kIOReturnSuccess)
+			return EIO;
 	} else {
 		sc->sc_dma_resetting = 1;
 		OSSynchronizeIO();
@@ -5552,21 +5624,25 @@ mwx_dma_reset(struct mwx_softc *sc, int fullreset)
 			mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
 	}
 
+	/* Bootstrap resets WFSYS before WFDMA, as on first attach. Runtime
+	 * recovery must still quiesce live traffic before a WFSYS reset. */
+	if (fullreset && sc->sc_bootstrapping && (rv = mwx_bootstrap_wfsys_reset(sc)) != 0)
+		return rv;
 	if ((rv = mwx_dma_disable(sc, fullreset)) != 0)
 		return rv;
-	if (fullreset)
-		if ((rv = mwx_wfsys_reset(sc)) != 0)
-			return rv;
+	if (fullreset && !sc->sc_bootstrapping && (rv = mwx_wfsys_reset(sc)) != 0)
+		return rv;
 	if (fullreset)
 		sc->sc_sta_added = 0;
 
 	if (ih && ih->workloop) {
-		int ringRv = 0;
-		ih->workloop->runAction([](OSObject *, void *arg, void *outRv, void *, void *) -> IOReturn {
+		int ringRv = EIO;
+		if (ih->workloop->runAction([](OSObject *, void *arg, void *outRv, void *, void *) -> IOReturn {
 			*static_cast<int *>(outRv) = mwx_dma_reset_rings_locked(
 			    static_cast<struct mwx_softc *>(arg));
 			return kIOReturnSuccess;
-		}, ih, sc, &ringRv);
+		}, ih, sc, &ringRv) != kIOReturnSuccess)
+			return EIO;
 		rv = ringRv;
 	} else {
 		rv = mwx_dma_reset_rings_locked(sc);
@@ -6802,6 +6878,67 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 	m_freem(m);
 }
 
+/*
+ * The runtime watchdog is not armed during attach. If the interrupt edge
+ * was lost, service the existing rings on the IRQ workloop. Only the normal
+ * MCU decoder can complete the waiter. Never resend an outstanding command.
+ */
+static void
+mwx_bootstrap_poll(struct mwx_softc *sc, uint32_t cmd, int seq, int remaining)
+{
+	if (remaining != 2990 && remaining % 100 != 0)
+		return;
+	auto *ih = (pci_intr_handle_t)sc->sc_ih;
+	if (!ih || !ih->workloop)
+		return;
+	struct Check {
+		mwx_softc *sc;
+		uint32_t cmd, generation;
+		int seq, remaining;
+	} check = {sc, cmd, sc->sc_dma_reset_gen, seq, remaining};
+	ih->workloop->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+		const auto &check = *static_cast<Check *>(arg);
+		auto *sc = check.sc;
+		const auto &slot = sc->sc_mcu_wait[check.seq];
+		if (!sc->sc_bootstrapping || !sc->sc_memh || sc->sc_detaching ||
+		    sc->sc_suspended || sc->sc_sys_suspended || sc->sc_dma_resetting ||
+		    sc->sc_dma_reset_gen != check.generation || slot.mcu_done ||
+		    slot.mcu_state != 1 || slot.mcu_cmd != check.cmd)
+			return kIOReturnSuccess;
+
+		const uint32_t sta = mwx_read(sc, MT_WFDMA0_HOST_INT_STA);
+		const uint32_t cfg = mwx_read(sc, MT_WFDMA0_GLO_CFG);
+		const uint32_t dma = MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
+		if (check.remaining == 2990 || !check.remaining) {
+			MWX_DEV_LOG(sc, "bootstrap cmd=0x%x seq=%d left=%d gen=%u sta=%08x ena=%08x "
+			    "pcie=%08x glo=%08x lpctl=%08x tx17=%u/%u rx0=%u/%u rx4=%u/%u\n",
+			    check.cmd, check.seq, check.remaining, check.generation, sta,
+			    mwx_read(sc, MT_WFDMA0_HOST_INT_ENA), mwx_read(sc, MT_PCIE_MAC_INT_ENABLE),
+			    cfg, mwx_read(sc, MT_CONN_ON_LPCTL),
+			    mwx_read(sc, MT_TX_MCU_RING_BASE + MT_DMA_CPU_IDX),
+			    mwx_read(sc, MT_TX_MCU_RING_BASE + MT_DMA_DMA_IDX),
+			    sc->sc_rxfwdlq.mq_cons, mwx_read(sc, MT_RX_FWDL_RING_BASE + MT_DMA_DMA_IDX),
+			    sc->sc_rxmcuq.mq_cons, mwx_read(sc, MT_RX_MCU_RING_BASE + MT_DMA_DMA_IDX));
+		}
+		if (sta == UINT32_MAX || cfg == UINT32_MAX || (cfg & dma) != dma)
+			return kIOReturnSuccess;
+		if (sta & sc->sc_intr_mask)
+			mwx_intr(sc);
+		/* An acknowledged interrupt can precede descriptor writeback.
+		 * The normal dequeue path checks both the index and DDONE. */
+		if (!slot.mcu_done && mwx_dma_rx_pending(sc, &sc->sc_rxfwdlq))
+			mwx_dma_rx_done(sc, &sc->sc_rxfwdlq);
+		if (!slot.mcu_done && mwx_dma_rx_pending(sc, &sc->sc_rxmcuq))
+			mwx_dma_rx_done(sc, &sc->sc_rxmcuq);
+		if (slot.mcu_done == 1 && !slot.mcu_error) {
+			++sc->sc_boot_replies;
+			MWX_DEV_LOG(sc, "bootstrap recovered reply cmd=0x%x seq=%d sta=%08x\n",
+			    check.cmd, check.seq, sta);
+		}
+		return kIOReturnSuccess;
+	}, ih, &check);
+}
+
 int
 mwx_mcu_wait_resp_int(struct mwx_softc *sc, uint32_t cmd, int seq,
     uint32_t *val, bool resetOnTimeout, unsigned timeoutMs)
@@ -6820,6 +6957,8 @@ mwx_mcu_wait_resp_int(struct mwx_softc *sc, uint32_t cmd, int seq,
 			remaining_ms -= 10;
 		}
 		tsleep_nsec(&sc->sc_mcu_wait[seq], 0, "mwxwait", ns);
+		if (sc->sc_bootstrapping && !deadline && !sc->sc_mcu_wait[seq].mcu_done)
+			mwx_bootstrap_poll(sc, cmd, seq, remaining_ms);
 	}
 	if (sc->sc_mcu_lock)
 		IOLockLock(sc->sc_mcu_lock);
@@ -6839,7 +6978,9 @@ mwx_mcu_wait_resp_int(struct mwx_softc *sc, uint32_t cmd, int seq,
 			return ENXIO;
 		sc->sc_mcu_timeouts++;
 		printf("%s: command %x timeout (seq=%d)\n", DEVNAME(sc), cmd, seq);
-		if (resetOnTimeout)
+		if (sc->sc_bootstrapping)
+			sc->sc_boot_last_timeout = cmd;
+		else if (resetOnTimeout)
 			mwx_reset(sc);
 		return ETIMEDOUT;
 	}
@@ -6876,6 +7017,8 @@ mwx_mcu_wait_resp_msg(struct mwx_softc *sc, uint32_t cmd, int seq,
 	while (sc->sc_mcu_wait[seq].mcu_done <= 0 && !sc->sc_detaching && remaining_ms > 0) {
 		tsleep_nsec(&sc->sc_mcu_wait[seq], 0, "mwxwait", MSEC_TO_NSEC(10));
 		remaining_ms -= 10;
+		if (sc->sc_bootstrapping && !sc->sc_mcu_wait[seq].mcu_done)
+			mwx_bootstrap_poll(sc, cmd, seq, remaining_ms);
 	}
 	if (sc->sc_mcu_lock)
 		IOLockLock(sc->sc_mcu_lock);
@@ -6889,7 +7032,10 @@ mwx_mcu_wait_resp_msg(struct mwx_softc *sc, uint32_t cmd, int seq,
 			return ENXIO;
 		sc->sc_mcu_timeouts++;
 		printf("%s: command %x timeout (seq=%d)\n", DEVNAME(sc), cmd, seq);
-		mwx_reset(sc);
+		if (sc->sc_bootstrapping)
+			sc->sc_boot_last_timeout = cmd;
+		else
+			mwx_reset(sc);
 		return ETIMEDOUT;
 	}
 	struct mbuf *resp = slot.mcu_m;
@@ -6933,7 +7079,7 @@ mwx_dma_disable(struct mwx_softc *sc, int force)
 
 	rv = mwx_poll(sc, MT_WFDMA0_GLO_CFG, 0,
 	    MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY, 100);
-	if (!force && rv != 0)
+	if (rv != 0 && (!force || rv == ENXIO))
 		return rv;
 
 	/* disable DMASHDL and set bypass */
@@ -6947,6 +7093,11 @@ mwx_dma_disable(struct mwx_softc *sc, int force)
 		mwx_set(sc, MT_WFDMA0_RST, MT_WFDMA0_RST_DMASHDL_ALL_RST |
 		    MT_WFDMA0_RST_LOGIC_RST);
 		delay(20);
+		/* A forced reset may clear a stale busy bit. Never publish new
+		 * ring addresses until the engine has actually stopped. */
+		if (sc->sc_bootstrapping)
+			return mwx_poll(sc, MT_WFDMA0_GLO_CFG, 0,
+			    MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY, 100);
 	}
 
 	return 0;
@@ -7140,10 +7291,32 @@ mwx_pci_flr(struct mwx_softc *sc, IOPCIDevice *dev)
 	dev->restoreDeviceState();
 	mwx_pci_ensure_d0(dev);
 	dev->setMemoryEnable(true);
-	dev->setBusMasterEnable(true);
+	if (!sc->sc_bootstrapping || sc->sc_hwtype != MWX_HW_MT7922)
+		dev->setBusMasterEnable(true);
+	else if (!mwx_pci_stop_master(sc))
+		return ENXIO;
 	mwx_pci_disable_aspm(sc, dev);
 	MWX_DEV_LOG(sc, "FLR done vendor=0x%04x\n", dev->configRead16(0));
 	return 0;
+}
+
+/* Attach runs in thread context. Leave the bus idle between samples and
+ * distinguish a disconnected BAR from a device that has yet to reply. */
+static int
+mwx_bootstrap_poll_reg(struct mwx_softc *sc, uint32_t reg, uint32_t mask,
+    uint32_t expected, unsigned timeoutMs)
+{
+	const uint64_t deadline = mwx_now_us() + timeoutMs * 1000ULL;
+	for (;;) {
+		const uint32_t value = mwx_read(sc, reg);
+		if (value == UINT32_MAX)
+			return ENXIO;
+		if ((value & mask) == expected)
+			return 0;
+		if (mwx_now_us() >= deadline)
+			return ETIMEDOUT;
+		IOSleep(1);
+	}
 }
 
 int
@@ -7153,17 +7326,14 @@ mwx_mcu_fw_pmctrl(struct mwx_softc *sc)
 
 	for (i = 0; i < MWX_MCU_INIT_RETRY_COUNT; i++) {
 		mwx_write(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_SET_OWN);
-		if (mwx_poll(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC,
-		    4, 50) == 0)
-			break;
+		const int rv = mwx_poll(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC,
+		    PCIE_LPCR_HOST_OWN_SYNC, 50);
+		if (rv != ETIMEDOUT)
+			return rv;
 	}
 
-	if (i == MWX_MCU_INIT_RETRY_COUNT) {
-		printf("%s: firmware own failed\n", DEVNAME(sc));
-		return EIO;
-	}
-
-	return 0;
+	printf("%s: firmware own failed\n", DEVNAME(sc));
+	return EIO;
 }
 
 int
@@ -7173,18 +7343,27 @@ mwx_mcu_drv_pmctrl(struct mwx_softc *sc)
 
 	for (i = 0; i < MWX_MCU_INIT_RETRY_COUNT; i++) {
 		mwx_write(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
+		if (sc->sc_bootstrapping && sc->sc_hwtype == MWX_HW_MT7922) {
+			/* Flush the posted request before allowing the link to wake. */
+			if (mwx_read(sc, MT_CONN_ON_LPCTL) == UINT32_MAX)
+				return ENXIO;
+			IOSleep(3);
+			/* Keep one long window for slow wakeups. */
+			const int rv = mwx_bootstrap_poll_reg(sc, MT_CONN_ON_LPCTL,
+			    PCIE_LPCR_HOST_OWN_SYNC, 0, i == 0 ? 500 : 50);
+			if (rv != ETIMEDOUT)
+				return rv;
+			continue;
+		}
 		delay(3000);
-		if (mwx_poll(sc, MT_CONN_ON_LPCTL, 0,
-		    PCIE_LPCR_HOST_OWN_SYNC, 500) == 0)
-			break;
+		const int rv = mwx_poll(sc, MT_CONN_ON_LPCTL, 0,
+		    PCIE_LPCR_HOST_OWN_SYNC, 500);
+		if (rv != ETIMEDOUT)
+			return rv;
 	}
 
-	if (i == MWX_MCU_INIT_RETRY_COUNT) {
-		printf("%s: driver own failed\n", DEVNAME(sc));
-		return EIO;
-	}
-
-	return 0;
+	printf("%s: driver own failed\n", DEVNAME(sc));
+	return EIO;
 }
 
 int
@@ -7200,7 +7379,23 @@ mwx_wfsys_reset(struct mwx_softc *sc)
 	    WFSYS_SW_INIT_DONE, 500);
 }
 
-static void
+static int
+mwx_bootstrap_wfsys_reset(struct mwx_softc *sc)
+{
+	int rv = mwx_wfsys_reset(sc);
+	if (rv || sc->sc_hwtype != MWX_HW_MT7922)
+		return rv;
+
+	/* INIT_DONE says nothing about who can program the DMA rings. */
+	const uint32_t lpctl = mwx_read(sc, MT_CONN_ON_LPCTL);
+	MWX_DEV_LOG(sc, "bootstrap WFSYS lpctl=0x%08x misc=0x%08x\n",
+	    lpctl, mwx_read(sc, MT_CONN_ON_MISC));
+	if (lpctl == UINT32_MAX)
+		return ENXIO;
+	return (lpctl & PCIE_LPCR_HOST_OWN_SYNC) ? mwx_mcu_drv_pmctrl(sc) : 0;
+}
+
+static int
 mwx_pci_d3_cycle(struct mwx_softc *sc, IOPCIDevice *dev)
 {
 	UInt8 pm_cap = 0;
@@ -7208,7 +7403,7 @@ mwx_pci_d3_cycle(struct mwx_softc *sc, IOPCIDevice *dev)
 	if (dev == NULL ||
 	    !dev->findPCICapability(kIOPCIPowerManagementCapability, &pm_cap) ||
 	    pm_cap == 0)
-		return;
+		return ENODEV;
 	UInt16 pmcsr = dev->configRead16((UInt8)(pm_cap + 0x04));
 	dev->saveDeviceState();
 	dev->configWrite16((UInt8)(pm_cap + 0x04), (UInt16)((pmcsr & ~0x0003U) | 0x0003U));
@@ -7218,53 +7413,253 @@ mwx_pci_d3_cycle(struct mwx_softc *sc, IOPCIDevice *dev)
 	dev->restoreDeviceState();
 	mwx_pci_ensure_d0(dev);
 	dev->setMemoryEnable(true);
-	dev->setBusMasterEnable(true);
+	if (!sc->sc_bootstrapping || sc->sc_hwtype != MWX_HW_MT7922)
+		dev->setBusMasterEnable(true);
+	else if (!mwx_pci_stop_master(sc))
+		return ENXIO;
 	mwx_pci_disable_aspm(sc, dev);
 	MWX_DEV_LOG(sc, "PCI D3hot->D0 cycle done vendor=0x%04x\n", dev->configRead16(0));
+	return 0;
+}
+
+/* A previous owner may have left either side of the DMA bridge busy.
+ * Sample all three indicators in the same pass before asserting reset. */
+static int
+mwx_bootstrap_wait_hif_idle(struct mwx_softc *sc)
+{
+	const uint64_t deadline = mwx_now_us() + 100000;
+	const uint32_t busy = MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY;
+	for (;;) {
+		const uint32_t cfg = mwx_read(sc, MT_WFDMA0_GLO_CFG);
+		const uint32_t inner = mwx_read(sc, MT7922_WFDMA_INT_HIF_MISC);
+		const uint32_t outer = mwx_read(sc, MT7922_WFDMA_EXT_HIF_MISC);
+		if (cfg == UINT32_MAX || inner == UINT32_MAX || outer == UINT32_MAX)
+			return ENXIO;
+		if (!(cfg & busy) && !((inner | outer) & MT7922_WFDMA_HIF_BUSY))
+			return 0;
+		if (mwx_now_us() >= deadline) {
+			MWX_DEV_LOG(sc, "bootstrap RGU busy cfg=0x%08x inner=0x%08x outer=0x%08x\n",
+			    cfg, inner, outer);
+			return EBUSY;
+		}
+		IOSleep(1);
+	}
+}
+
+/* Never deassert a reset owned by another function. If our own assertion
+ * was not observed, still issue the release while the mapping is valid. */
+static int
+mwx_bootstrap_rgu_toggle(struct mwx_softc *sc, uint32_t selected)
+{
+	const uint32_t window = MT7921_HIF_REMAP_BASE_L1 +
+	    MWX_HIF_REG_OFFSET(MT_CBTOP_RGU_WF_SUBSYS_RST);
+	sc->sc_boot_rgu_stage = "assert";
+	const uint32_t before = mwx_read(sc, window);
+	if (before == UINT32_MAX)
+		return ENXIO;
+	if (before & MT_WF_WHOLE_PATH_RST)
+		return EBUSY;
+
+	mwx_write(sc, window, before | MT_WF_WHOLE_PATH_RST);
+	const uint32_t posted = mwx_read(sc, window);
+	IOSleep(1);
+	sc->sc_boot_rgu_stage = "release";
+	const uint32_t current = mwx_read(sc, MT7921_HIF_REMAP_L1);
+	if (current != selected) {
+		/* Reset may have restored the default mapping while asserted. */
+		if (current == UINT32_MAX)
+			return ENXIO;
+		mwx_write(sc, MT7921_HIF_REMAP_L1, selected);
+		if (mwx_read(sc, MT7921_HIF_REMAP_L1) != selected)
+			return ENXIO;
+		delay(2);
+	}
+	const uint32_t asserted = mwx_read(sc, window);
+	mwx_write(sc, window, before);
+	if (mwx_bootstrap_poll_reg(sc, window, MT_WF_WHOLE_PATH_RST, 0, 5) != 0 ||
+	    posted == UINT32_MAX || asserted == UINT32_MAX)
+		return ENXIO;
+	if (!((posted | asserted) & MT_WF_WHOLE_PATH_RST)) {
+		sc->sc_boot_rgu_stage = "assert";
+		return EIO;
+	}
+	return 0;
+}
+
+/* Attach is the only remap user before the interrupt and worker queues
+ * exist. Keep the L1 selector stable across both edges of the pulse. */
+static int
+mwx_bootstrap_rgu_pulse(struct mwx_softc *sc)
+{
+	sc->sc_boot_rgu_stage = "map";
+	const uint32_t saved = mwx_read(sc, MT7921_HIF_REMAP_L1);
+	if (saved == UINT32_MAX)
+		return ENXIO;
+	const uint32_t selected = (saved & ~MT7921_HIF_REMAP_L1_MASK) |
+	    (MWX_HIF_REG_BASE(MT_CBTOP_RGU_WF_SUBSYS_RST) << MT7921_HIF_REMAP_L1_SHIFT);
+	mwx_write(sc, MT7921_HIF_REMAP_L1, selected);
+	const uint32_t mapped = mwx_read(sc, MT7921_HIF_REMAP_L1);
+	int rv = mapped == UINT32_MAX ? ENXIO : EIO;
+	if (mapped == selected) {
+		delay(2);
+		rv = mwx_bootstrap_rgu_toggle(sc, selected);
+	}
+	mwx_write(sc, MT7921_HIF_REMAP_L1, saved);
+	if (mwx_read(sc, MT7921_HIF_REMAP_L1) != saved) {
+		sc->sc_boot_rgu_stage = "restore";
+		return ENXIO;
+	}
+	return rv;
+}
+
+static int
+mwx_bootstrap_rgu_reclaim(struct mwx_softc *sc)
+{
+	sc->sc_boot_rgu_stage = "infra";
+	IOSleep(1);
+	int rv = mwx_bootstrap_poll_reg(sc, MT_CONN_INFRA_VERSION, UINT32_MAX,
+	    MT7922_CONN_INFRA_VERSION, 20);
+	if (rv)
+		return rv;
+	sc->sc_boot_rgu_stage = "init";
+	rv = mwx_bootstrap_poll_reg(sc, MT_CONN_INFRA_WFSYS_SW_RST_B,
+	    WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 100);
+	if (rv)
+		return rv;
+
+	/* INIT_DONE can precede LPCTL readiness. Reclaim ownership even if
+	 * SET was not observed, so the host never abandons a pending handoff. */
+	sc->sc_boot_rgu_stage = "own";
+	mwx_write(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_SET_OWN);
+	rv = mwx_bootstrap_poll_reg(sc, MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC,
+	    PCIE_LPCR_HOST_OWN_SYNC, 5);
+	if (rv == ENXIO)
+		return rv;
+	MWX_DEV_LOG(sc, "bootstrap RGU handoff error=%d\n", rv);
+	return mwx_mcu_drv_pmctrl(sc);
+}
+
+static int
+mwx_bootstrap_rgu_reset(struct mwx_softc *sc)
+{
+	sc->sc_boot_rgu_stage = "isolate";
+	if (!mwx_pci_stop_master(sc))
+		return ENXIO;
+	sc->sc_boot_rgu_stage = "version";
+	const uint32_t version = mwx_read(sc, MT_CONN_INFRA_VERSION);
+	MWX_DEV_LOG(sc, "bootstrap RGU CONN_INFRA version=0x%08x\n", version);
+	if (version != MT7922_CONN_INFRA_VERSION)
+		return version == UINT32_MAX ? ENXIO : ENODEV;
+
+	sc->sc_boot_rgu_stage = "halt";
+	const uint32_t ext = mwx_read(sc, MT_WFDMA0_GLO_CFG_EXT2);
+	if (ext == UINT32_MAX)
+		return ENXIO;
+	const uint32_t halt = MT_WFDMA0_CSR_TX_HALT_MODE;
+	mwx_write(sc, MT_WFDMA0_GLO_CFG_EXT2, ext | halt);
+	const uint32_t stopped = mwx_read(sc, MT_WFDMA0_GLO_CFG_EXT2);
+	if (stopped == UINT32_MAX)
+		return ENXIO;
+	if (!(stopped & halt))
+		return EIO;
+
+	sc->sc_boot_rgu_stage = "idle";
+	int rv = mwx_bootstrap_wait_hif_idle(sc);
+	if (!rv)
+		rv = mwx_bootstrap_rgu_pulse(sc);
+	if (!rv)
+		rv = mwx_bootstrap_rgu_reclaim(sc);
+
+	/* Preserve unrelated EXT2 changes. Release an inherited halt only
+	 * after successful recovery, before the new DMA rings can start. */
+	if (!rv || !(ext & halt)) {
+		const uint32_t current = mwx_read(sc, MT_WFDMA0_GLO_CFG_EXT2);
+		if (current == UINT32_MAX)
+			return ENXIO;
+		if (current & halt) {
+			mwx_write(sc, MT_WFDMA0_GLO_CFG_EXT2, current & ~halt);
+			if (mwx_read(sc, MT_WFDMA0_GLO_CFG_EXT2) & halt) {
+				sc->sc_boot_rgu_stage = "unhalt";
+				return ENXIO;
+			}
+		}
+	}
+	if (!rv)
+		sc->sc_boot_rgu_stage = "ok";
+	return rv;
 }
 
 int
 mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 {
-	uint32_t lpctl = mwx_read(sc, MT_CONN_ON_LPCTL);
-	if ((lpctl & PCIE_LPCR_HOST_OWN_SYNC) == 0) {
-		/*
-		 * If already host-owned on attach, cycle through firmware own
-		 * and back to driver own to ensure sleep state from warm reboot
-		 * is cleared.
-		 */
-		if (strcmp(ctx, "attach") == 0) {
-			mwx_mcu_fw_pmctrl(sc);
-			if (mwx_mcu_drv_pmctrl(sc) == 0)
-				return 0;
-		} else {
-			return 0;
+	const uint32_t lpctl = mwx_read(sc, MT_CONN_ON_LPCTL);
+	if (sc->sc_bootstrapping && lpctl == UINT32_MAX)
+		return ENXIO;
+	const bool hostOwn = !(lpctl & PCIE_LPCR_HOST_OWN_SYNC);
+	if (strcmp(ctx, "attach") == 0) {
+		const uint32_t misc = mwx_read(sc, MT_CONN_ON_MISC);
+		sc->sc_boot_entry_lpctl = lpctl;
+		sc->sc_boot_entry_misc = misc;
+		if (misc == UINT32_MAX)
+			return ENXIO;
+		/* A resident firmware may need a wake cycle. Giving an MT7922
+		 * still in ROM to an absent MCU can strand HOST_OWN_SYNC. */
+		const bool handoff = hostOwn && (sc->sc_hwtype != MWX_HW_MT7922 ||
+		    (misc & MT_TOP_MISC2_FW_N9_RDY) == MT_TOP_MISC2_FW_N9_RDY);
+		MWX_DEV_LOG(sc, "attach ownership entry lpctl=0x%08x misc=0x%08x handoff=%u\n",
+		    lpctl, misc, handoff ? 1U : 0U);
+		if (handoff) {
+			const int error = mwx_mcu_fw_pmctrl(sc);
+			if (error == ENXIO)
+				return error;
+			if (error)
+				MWX_DEV_LOG(sc, "attach firmware handoff failed error=%d\n", error);
 		}
+	} else if (hostOwn) {
+		return 0;
 	}
 
-	if (mwx_mcu_drv_pmctrl(sc) == 0)
-		return 0;
+	int rv = mwx_mcu_drv_pmctrl(sc);
+	if (!rv || rv == ENXIO)
+		return rv;
 
 	/*
 	 * A warm reboot, sleep/wake, or firmware coredump can leave LPCTL
-	 * wedged; escalate from WFSYS reset to PCIe FLR and D3hot->D0 before
-	 * giving up.
+	 * wedged. Try Wi-Fi resets before escalating to PCIe recovery.
 	 */
 	MWX_DEV_LOG(sc, "%s MCU power control failed lpctl=0x%08x misc=0x%08x, "
 	    "trying WFSYS reset\n", ctx, mwx_read(sc, MT_CONN_ON_LPCTL),
 	    mwx_read(sc, MT_CONN_ON_MISC));
 	int wfsys_rv = mwx_wfsys_reset(sc);
-	if (mwx_mcu_drv_pmctrl(sc) == 0) {
+	if (wfsys_rv == ENXIO || (rv = mwx_mcu_drv_pmctrl(sc)) == ENXIO)
+		return ENXIO;
+	if (rv == 0) {
 		MWX_DEV_LOG(sc, "%s MCU power control recovered wfsys_rv=%d\n",
 		    ctx, wfsys_rv);
 		return 0;
 	}
 
 	if (sc->sc_tag != NULL) {
+		/* Keep the deeper Wi-Fi reset out of live DMA, wake and teardown. */
+		if (sc->sc_hwtype == MWX_HW_MT7922 && sc->sc_bootstrapping &&
+		    !sc->sc_ih && !sc->sc_dma_started && !sc->sc_detaching &&
+		    !sc->sc_suspended && !sc->sc_boot_rgu_stage && !strcmp(ctx, "attach")) {
+			rv = mwx_bootstrap_rgu_reset(sc);
+			sc->sc_boot_rgu_error = rv;
+			MWX_DEV_LOG(sc, "bootstrap RGU stage=%s error=%d\n", sc->sc_boot_rgu_stage, rv);
+			if (!rv || rv == ENXIO)
+				return rv;
+		}
 		MWX_DEV_LOG(sc, "%s still failing lpctl=0x%08x wfsys_rv=%d, trying PCIe FLR\n",
 		    ctx, mwx_read(sc, MT_CONN_ON_LPCTL), wfsys_rv);
-		if (mwx_pci_flr(sc, sc->sc_tag) == 0) {
-			if (mwx_mcu_drv_pmctrl(sc) == 0) {
+		rv = mwx_pci_flr(sc, sc->sc_tag);
+		if (rv == ENXIO)
+			return rv;
+		if (rv == 0) {
+			rv = mwx_mcu_drv_pmctrl(sc);
+			if (rv == ENXIO)
+				return rv;
+			if (rv == 0) {
 				MWX_DEV_LOG(sc, "%s MCU power control recovered via FLR\n",
 				    ctx);
 				return 0;
@@ -7273,7 +7668,9 @@ mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 			    "%s post-FLR driver own failed lpctl=0x%08x, trying WFSYS reset\n",
 			    ctx, mwx_read(sc, MT_CONN_ON_LPCTL));
 			wfsys_rv = mwx_wfsys_reset(sc);
-			if (mwx_mcu_drv_pmctrl(sc) == 0) {
+			if (wfsys_rv == ENXIO || (rv = mwx_mcu_drv_pmctrl(sc)) == ENXIO)
+				return ENXIO;
+			if (rv == 0) {
 				MWX_DEV_LOG(sc,
 				    "%s MCU power control recovered via FLR+WFSYS wfsys_rv=%d\n",
 				    ctx, wfsys_rv);
@@ -7283,9 +7680,12 @@ mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 		MWX_DEV_LOG(sc,
 		    "%s still failing lpctl=0x%08x wfsys_rv=%d, trying D3hot->D0 cycle\n",
 		    ctx, mwx_read(sc, MT_CONN_ON_LPCTL), wfsys_rv);
-		mwx_pci_d3_cycle(sc, sc->sc_tag);
+		if (mwx_pci_d3_cycle(sc, sc->sc_tag) == ENXIO)
+			return ENXIO;
 		wfsys_rv = mwx_wfsys_reset(sc);
-		if (mwx_mcu_drv_pmctrl(sc) == 0) {
+		if (wfsys_rv == ENXIO || (rv = mwx_mcu_drv_pmctrl(sc)) == ENXIO)
+			return ENXIO;
+		if (rv == 0) {
 			MWX_DEV_LOG(sc,
 			    "%s MCU power control recovered via D3+WFSYS wfsys_rv=%d\n",
 			    ctx, wfsys_rv);
@@ -7386,13 +7786,14 @@ mwx_init_hardware(struct mwx_softc *sc)
 	int rv;
 
 	MWX_DEV_LOG(sc, "hardware init start\n");
-	/* reset dma */
-	rv = mwx_dma_reset(sc, 1);
-	if (rv != 0) {
-		MWX_DEV_LOG(sc, "hardware init dma reset failed error=%d\n", rv);
-		return rv;
+	if (!sc->sc_bootstrapping) {
+		rv = mwx_dma_reset(sc, 1);
+		if (rv != 0) {
+			MWX_DEV_LOG(sc, "hardware init dma reset failed error=%d\n", rv);
+			return rv;
+		}
+		MWX_DEV_LOG(sc, "hardware init dma reset ok\n");
 	}
-	MWX_DEV_LOG(sc, "hardware init dma reset ok\n");
 
 	/*
 	 * force firmware operation mode into normal state,
@@ -7433,7 +7834,8 @@ mwx_init_hardware(struct mwx_softc *sc)
 	return 0;
 
  fail:
-	/* reset dma */
+	if (sc->sc_bootstrapping)
+		return rv;
 	MWX_DEV_LOG(sc, "hardware init recovery dma reset start\n");
 	rv = mwx_dma_reset(sc, 1);
 	if (rv != 0) {
@@ -7442,6 +7844,41 @@ mwx_init_hardware(struct mwx_softc *sc)
 		return rv;
 	}
 	return EAGAIN;
+}
+
+/* Only retry a lost semaphore request across a completed WFSYS and ring
+ * reset. NIC_POWER_CTRL has no reply. Wait for TX consumption before
+ * inspecting the ROM state, which may already read PWR_ON at enqueue. */
+static int
+mwx_bootstrap_restart_download(struct mwx_softc *sc)
+{
+	if (!sc->sc_bootstrapping || !sc->sc_boot_restart_download)
+		return 0;
+	if (sc->sc_detaching || sc->sc_dma_resetting || sc->sc_boot_attempts < 2)
+		return ENXIO;
+	const uint32_t lpctl = mwx_read(sc, MT_CONN_ON_LPCTL);
+	if (lpctl == UINT32_MAX || (lpctl & PCIE_LPCR_HOST_OWN_SYNC))
+		return ENXIO;
+
+	uint8_t req[4] = { 1, 0, 0, 0 };
+	int rv = mwx_mcu_send_msg(sc, MCU_CMD_NIC_POWER_CTRL, req, sizeof(req), NULL);
+	if (rv == 0) {
+		const auto &q = sc->sc_txmcuq;
+		rv = mwx_bootstrap_poll_reg(sc, q.mq_regbase + MT_DMA_DMA_IDX,
+		    UINT32_MAX, q.mq_prod, 1000);
+		if (rv)
+			MWX_DEV_LOG(sc, "bootstrap ROM restart TX stalled error=%d\n", rv);
+	}
+	if (rv == 0)
+		rv = mwx_bootstrap_poll_reg(sc, MT_CONN_ON_MISC,
+		    MT_TOP_MISC_FW_STATE, MT_TOP_MISC2_FW_PWR_ON, 1000);
+	if (rv == 0 && (mwx_read(sc, MT_CONN_ON_LPCTL) & PCIE_LPCR_HOST_OWN_SYNC))
+		rv = ENXIO;
+	if (rv == 0)
+		sc->sc_boot_restart_download = false;
+	MWX_DEV_LOG(sc, "bootstrap ROM restart attempt=%u error=%d\n",
+	    sc->sc_boot_attempts, rv);
+	return rv;
 }
 
 int
@@ -7453,15 +7890,17 @@ mt7921_mcu_init(struct mwx_softc *sc)
 	/* this read is needed to make interrupts work */
 	(void) mwx_read(sc, MT_TOP_LPCR_HOST_BAND0);
 	mwx_write(sc, MT_TOP_LPCR_HOST_BAND0, MT_TOP_LPCR_HOST_DRV_OWN);
-	if (mwx_poll(sc, MT_TOP_LPCR_HOST_BAND0, 0, MT_TOP_LPCR_HOST_FW_OWN,
-	    5000) != 0) {
-	    MWX_DEV_LOG(sc, "MCU init timeout for driver own\n");
-	    return EIO;
+	rv = mwx_poll(sc, MT_TOP_LPCR_HOST_BAND0, 0, MT_TOP_LPCR_HOST_FW_OWN, 5000);
+	if (rv != 0) {
+		MWX_DEV_LOG(sc, "MCU init driver own poll failed error=%d\n", rv);
+		return rv == ETIMEDOUT ? EIO : rv;
 	}
 	MWX_DEV_LOG(sc, "MCU init driver own ok\n");
 
 	mwx_set(sc, MT_PCIE_MAC_PM, MT_PCIE_MAC_PM_L0S_DIS);
 
+	if ((rv = mwx_bootstrap_restart_download(sc)) != 0)
+		return rv;
 	if ((rv = mwx_load_firmware(sc)) != 0) {
 		MWX_DEV_LOG(sc, "MCU init firmware load failed error=%d\n", rv);
 		return rv;
@@ -7541,7 +7980,34 @@ mwx_load_firmware(struct mwx_softc *sc)
 
 	MWX_DEV_LOG(sc, "firmware load start hwtype=%s\n",
 	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
-	reg = mwx_read(sc, MT_CONN_ON_MISC) & MT_TOP_MISC2_FW_N9_RDY;
+	reg = mwx_read(sc, MT_CONN_ON_MISC);
+	if (reg == UINT32_MAX)
+		return ENXIO;
+	/* Ownership can precede ROM readiness after reset. N9 can also
+	 * become ready during the wait, in which case skip the download. */
+	if (reg == 0 && sc->sc_bootstrapping && sc->sc_hwtype == MWX_HW_MT7922) {
+		++sc->sc_boot_rom_waits;
+		const uint64_t deadline = mwx_now_us() + 500000ULL;
+		for (;;) {
+			if (sc->sc_detaching || sc->sc_dma_resetting)
+				return ENXIO;
+			reg = mwx_read(sc, MT_CONN_ON_MISC);
+			if (reg == UINT32_MAX ||
+			    (mwx_read(sc, MT_CONN_ON_LPCTL) & PCIE_LPCR_HOST_OWN_SYNC))
+				return ENXIO;
+			if ((reg & MT_TOP_MISC_FW_STATE) == MT_TOP_MISC2_FW_PWR_ON ||
+			    (reg & MT_TOP_MISC2_FW_N9_RDY) == MT_TOP_MISC2_FW_N9_RDY)
+				break;
+			if (mwx_now_us() >= deadline) {
+				++sc->sc_boot_rom_timeouts;
+				MWX_DEV_LOG(sc, "bootstrap ROM wait timeout attempt=%u misc=0x%08x\n",
+				    sc->sc_boot_attempts, reg);
+				return ETIMEDOUT;
+			}
+			IOSleep(1);
+		}
+	}
+	reg &= MT_TOP_MISC2_FW_N9_RDY;
 	if (reg == MT_TOP_MISC2_FW_N9_RDY) {
 		MWX_DEV_LOG(sc, "firmware already downloaded status=0x%08x\n", reg);
 		return 0;
@@ -7760,10 +8226,12 @@ load_wm:
 	    override, option);
 
 	/* XXX should not busy poll here */
-	if (mwx_poll(sc, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY,
-	    MT_TOP_MISC2_FW_N9_RDY, 1500) != 0) {
-		MWX_DEV_LOG(sc, "firmware ready poll timed out\n");
-		rv = EIO;
+	rv = mwx_poll(sc, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY,
+	    MT_TOP_MISC2_FW_N9_RDY, 1500);
+	if (rv != 0) {
+		MWX_DEV_LOG(sc, "firmware ready poll failed error=%d\n", rv);
+		if (rv == ETIMEDOUT)
+			rv = EIO;
 		goto fail;
 	}
 
@@ -7866,6 +8334,8 @@ mwx_mcu_patch_sem_ctrl(struct mwx_softc *sc, int semget)
 		return rv;
 
 	rv = mwx_mcu_wait_resp_int(sc, MCU_CMD_PATCH_SEM_CONTROL, seq, &sem, false);
+	if (semget && rv == ETIMEDOUT && sc->sc_bootstrapping && sc->sc_hwtype == MWX_HW_MT7922)
+		sc->sc_boot_restart_download = true;
 	if (rv != 0)
 		return rv;
 
@@ -11197,13 +11667,85 @@ MtkMwx::attach(IOPCIDevice *device)
 	strlcpy(com->sc_dev.dv_xname, "mwx0", sizeof(com->sc_dev.dv_xname));
 	MWX_LOG("HAL attach pci_id=0x%08x workloop=%p\n",
 	    pci->pa_id, (void *)pci->workloop);
-	if (!mwx_attach(NULL, (struct device *)com, pci)) {
+	com->sc_bootstrapping = true;
+	com->sc_boot_entry_lpctl = UINT32_MAX;
+	com->sc_boot_entry_misc = UINT32_MAX;
+	const bool attached = mwx_attach(NULL, (struct device *)com, pci);
+	com->sc_bootstrapping = false;
+	char boot[256];
+	snprintf(boot, sizeof(boot), "attached=%u attempts=%u polledReplies=%u timeouts=%u lastTimeout=0x%x "
+	    "entryLPCTL=0x%x entryMISC=0x%x rgu=%s rguError=%d romWaits=%u romTimeouts=%u",
+	    attached ? 1U : 0U, com->sc_boot_attempts, com->sc_boot_replies,
+	    com->sc_mcu_timeouts, com->sc_boot_last_timeout,
+	    com->sc_boot_entry_lpctl, com->sc_boot_entry_misc,
+	    com->sc_boot_rgu_stage ? com->sc_boot_rgu_stage : "unused", com->sc_boot_rgu_error,
+	    com->sc_boot_rom_waits, com->sc_boot_rom_timeouts);
+	device->setProperty("MtkWiFiBootstrap", boot);
+	if (!attached) {
 		MWX_LOG("HAL attach failed inside mwx_attach\n");
 		detach(device);
 		return false;
 	}
 	MWX_LOG("HAL attach complete\n");
 	return true;
+}
+
+/* Only touch Wi-Fi registers while the host owns an active device. PCI
+ * bus mastering can still be disabled when the MCU no longer responds. */
+static void
+mwx_halt_wifi(struct mwx_softc *sc)
+{
+	bool idle = !sc->sc_dma_started;
+	if (sc->sc_memh && sc->sc_dma_started && !sc->sc_suspended &&
+	    !(mwx_read(sc, MT_CONN_ON_LPCTL) & PCIE_LPCR_HOST_OWN_SYNC)) {
+		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+		mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0);
+		idle = mwx_dma_disable(sc, 0) == 0;
+		if (idle && !(mwx_read(sc, MT_CONN_ON_LPCTL) & PCIE_LPCR_HOST_OWN_SYNC)) {
+			const int rv = mwx_wfsys_reset(sc);
+			MWX_DEV_LOG(sc, "Wi-Fi halt WFSYS error=%d\n", rv);
+		}
+	}
+	if (mwx_pci_stop_master(sc) || idle)
+		sc->sc_dma_started = false;
+}
+
+void
+MtkMwx::shutdownWiFi()
+{
+	auto *gate = getMainCommandGate();
+	if (!gate)
+		return;
+
+	/* A worker may need the gate to finish an MCU transaction. Release
+	 * it between attempts and never wait for a worker while holding it. */
+	const uint64_t deadline = mwx_now_us() + 100000;
+	do {
+		const IOReturn rv = gate->attemptAction([](OSObject *, void *arg,
+		    void *, void *, void *) -> IOReturn {
+			auto *sc = static_cast<MtkMwx *>(arg)->com;
+			if (!sc || sc->sc_hwtype != MWX_HW_MT7922 || !sc->sc_tag ||
+			    sc->sc_bootstrapping || sc->sc_detaching || !sc->sc_dma_started)
+				return kIOReturnSuccess;
+			if (sc->sc_resetting || sc->sc_stopping || sc->sc_dma_resetting ||
+			    sc->sc_syspm_req != sc->sc_syspm_done)
+				return kIOReturnBusy;
+			const bool idle = taskq_stop(sc->sc_nswq);
+			if (!taskq_stop(systq) || !idle)
+				return kIOReturnBusy;
+			sc->sc_detaching = true;
+			sc->sc_dma_resetting = 1;
+			sc->sc_ic.ic_if.if_flags &= ~IFF_RUNNING;
+			OSSynchronizeIO();
+			mwx_halt_wifi(sc);
+			sc->sc_suspended = 1;
+			return kIOReturnSuccess;
+		}, this);
+		if (rv != kIOReturnCannotLock && rv != kIOReturnBusy)
+			return;
+		IOSleep(1);
+	} while (mwx_now_us() < deadline);
+	MWX_LOG("Wi-Fi halt skipped: work still in progress\n");
 }
 
 void
@@ -11255,7 +11797,10 @@ MtkMwx::detach(IOPCIDevice *device)
         reorder.clear([](const MtkAwdl::ReorderEntry<mbuf_t> &e) { mwx_awdl_rx_free_chain(e.packet); });
 #endif
     timeout_free(&com->sc_amsdu_to);
-    if (com->sc_memh) {
+    /* A failed attach has no live power callback to quiesce the chip. */
+    if (com->sc_tag && com->sc_hwtype == MWX_HW_MT7922) {
+        mwx_halt_wifi(com);
+    } else if (com->sc_memh && com->sc_dma_started) {
         mwx_write(com, MT_WFDMA0_HOST_INT_ENA, 0);
         mwx_dma_disable(com, 1);
 #if defined(MTK_AWDL_HAL)
@@ -11273,8 +11818,14 @@ MtkMwx::detach(IOPCIDevice *device)
     taskq_destroy(com->sc_nswq);
     com->sc_nswq = NULL;
     if (taskQueueOwned) { taskq_destroy(systq); taskQueueOwned = false; }
-    mwx_txwi_free(com);
-    mwx_dma_free(com);
+    if (com->sc_hwtype == MWX_HW_MT7922 && com->sc_dma_started) {
+        /* Both engine idle and PCI isolation failed. The device may
+         * still access these pages, so they cannot return to the allocator. */
+        MWX_LOG("HAL detach: retaining DMA buffers for an unisolated device\n");
+    } else {
+        mwx_txwi_free(com);
+        mwx_dma_free(com);
+    }
     if (com->sc_memh) {
         bus_space_unmap(com->sc_st, com->sc_memh, com->sc_mems);
         com->sc_memh = 0;

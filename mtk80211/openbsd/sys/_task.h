@@ -57,6 +57,8 @@ TAILQ_HEAD(task_list, task);
 extern struct taskq *const systq;
 
 bool taskq_init();
+/* Reject submissions and discard queued tasks. True once all callbacks have drained. */
+bool taskq_stop(struct taskq *);
 void taskq_quiesce(struct taskq *);
 bool taskq_on_thread(struct taskq *);
 bool taskq_is_running(struct taskq *);

@@ -94,6 +94,8 @@ public:
 
 public:
     virtual bool initWithController(IOEthernetController *controller, IOWorkLoop *workloop, IOCommandGate *commandGate);
+    // Drop the binding only after the hardware and all callbacks are detached.
+    void releaseController();
     
 protected:
     

@@ -46,6 +46,8 @@ struct mwx_softc {
     IOLock *sc_mcu_lock = nullptr;
     struct Wait { int mcu_done; mbuf_t mcu_m; uint32_t mcu_int; uint32_t mcu_cmd; int mcu_error; uint8_t mcu_state; } sc_mcu_wait[16]{};
     unsigned sc_mcu_timeouts = 0, sc_awdl_mcu_timeouts = 0;
+    bool sc_bootstrapping = false;
+    unsigned sc_boot_last_timeout = 0;
     uint16_t sc_offchan_late_mask = 0;
     uint64_t sc_offchan_late_until[16]{};
     uint8_t sc_awdl_late_seq = 0;
@@ -99,6 +101,7 @@ static uint64_t mwx_now_us() { return now; }
 static uint32_t mwx_read(mwx_softc *, uint32_t) { return 0; }
 static void mwx_write(mwx_softc *, uint32_t, uint32_t) {}
 static void mwx_reset(mwx_softc *) { ++resets; }
+static void mwx_bootstrap_poll(mwx_softc *, uint32_t, int, int) { assert(false); }
 static unsigned sleptMs;
 static void tsleep_nsec(void *, int, const char *, uint64_t ns) {
     // Simulate an early wake during a custom deadline.

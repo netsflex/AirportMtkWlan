@@ -91,6 +91,8 @@ public:
 #endif
 
     static bool mwx_match(IOPCIDevice *device);
+    static bool isMT7922Product(uint16_t product);
+    void shutdownWiFi();
 
     IOEthernetController *mwxController();
     int mwxSleepNsec(void *ident, int priority, const char *wmesg, uint64_t timo);

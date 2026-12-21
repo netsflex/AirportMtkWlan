@@ -123,27 +123,33 @@ tsleep_nsec(void *ident, int priority, const char *wmesg, uint64_t timo)
 }
 
 void MtkHalService::
+releaseController()
+{
+    if (inner_lock) {
+        lck_mtx_free(inner_lock, inner_gp);
+        inner_lock = nullptr;
+    }
+    if (inner_gp) {
+        lck_grp_free(inner_gp);
+        inner_gp = nullptr;
+    }
+    if (inner_gp_attr) {
+        lck_grp_attr_free(inner_gp_attr);
+        inner_gp_attr = nullptr;
+    }
+    if (inner_attr) {
+        lck_attr_free(inner_attr);
+        inner_attr = nullptr;
+    }
+    OSSafeReleaseNULL(mainCommandGate);
+    OSSafeReleaseNULL(mainWorkLoop);
+    OSSafeReleaseNULL(controller);
+}
+
+void MtkHalService::
 free()
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
-    if (this->mainWorkLoop) {
-        this->mainWorkLoop->release();
-    }
-    this->mainWorkLoop = NULL;
-    if (this->mainCommandGate) {
-        this->mainCommandGate->release();
-    }
-    this->mainCommandGate = NULL;
-    if (this->controller) {
-        this->controller->release();
-    }
-    if (this->inner_lock) {
-        lck_attr_free(this->inner_attr);
-        lck_mtx_free(this->inner_lock, this->inner_gp);
-        lck_grp_free(this->inner_gp);
-        lck_grp_attr_free(this->inner_gp_attr);
-        this->inner_lock = NULL;
-    }
-    this->controller = NULL;
+    releaseController();
     super::free();
 }

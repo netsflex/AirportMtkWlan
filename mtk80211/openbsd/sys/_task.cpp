@@ -42,7 +42,8 @@ struct taskq {
     struct task_list work;
     bool stopping;
     int inflight;   /* invocations scheduled and not yet returned, under lock (replaces thread_call_cancel_wait) */
-    thread_t running_thread; /* worker thread currently inside work.t_func(), or NULL */
+    thread_t running_thread; /* includes the idle hook, which must not wait on itself */
+    bool running_task;
     void (*idle_hook)(void *);
     void *idle_arg;
 };
@@ -56,6 +57,7 @@ static void taskq_run(thread_call_param_t arg, thread_call_param_t)
         IORecursiveLockLock(q->lock);
         struct task *item = TAILQ_FIRST(&q->work);
         if (q->stopping || item == NULL) {
+            q->running_thread = NULL;
             q->inflight--;
             IORecursiveLockUnlock(q->lock);
             return;
@@ -64,10 +66,11 @@ static void taskq_run(thread_call_param_t arg, thread_call_param_t)
         item->t_flags &= ~TASK_ONQUEUE;
         struct task work = *item;
         q->running_thread = current_thread();
+        q->running_task = true;
         IORecursiveLockUnlock(q->lock);
         work.t_func(work.t_arg);
         IORecursiveLockLock(q->lock);
-        q->running_thread = NULL;
+        q->running_task = false;
         void (*hook)(void *) = q->idle_hook;
         void *hook_arg = q->idle_arg;
         IORecursiveLockUnlock(q->lock);
@@ -84,6 +87,7 @@ static bool taskq_setup(struct taskq *q)
     q->stopping = false;
     q->inflight = 0;
     q->running_thread = NULL;
+    q->running_task = false;
     q->idle_hook = NULL;
     q->idle_arg = NULL;
     q->call = thread_call_allocate_with_options(taskq_run, q,
@@ -113,9 +117,9 @@ struct taskq *taskq_create(const char *, unsigned int nthreads, int, unsigned in
     return q;
 }
 
-void taskq_quiesce(struct taskq *q)
+bool taskq_stop(struct taskq *q)
 {
-    if (!q || !q->lock) return;
+    if (!q || !q->lock) return true;
     IORecursiveLockLock(q->lock);
     q->stopping = true;
     struct task *item;
@@ -123,9 +127,14 @@ void taskq_quiesce(struct taskq *q)
         TAILQ_REMOVE(&q->work, item, t_entry);
         item->t_flags &= ~TASK_ONQUEUE;
     }
-    const bool onSelf = (q->running_thread == current_thread());
+    const bool drained = q->inflight == 0;
     IORecursiveLockUnlock(q->lock);
-    if (onSelf) return;
+    return drained;
+}
+
+void taskq_quiesce(struct taskq *q)
+{
+    if (taskq_stop(q) || taskq_on_thread(q)) return;
     /* task_add and resubmission are now rejected under the same lock. */
     /* thread_call_cancel_wait is private KPI (kmutil refuses to link it). thread_call_cancel returns TRUE when it
        removed a scheduled invocation (also a running ONCE call's reschedule); then wait until every invocation that
@@ -161,7 +170,7 @@ bool taskq_is_running(struct taskq *q)
 {
     if (!q || !q->lock) return false;
     IORecursiveLockLock(q->lock);
-    bool busy = (q->running_thread != NULL);
+    bool busy = q->running_task;
     IORecursiveLockUnlock(q->lock);
     return busy;
 }
