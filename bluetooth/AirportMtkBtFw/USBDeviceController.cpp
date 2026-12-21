@@ -355,6 +355,9 @@ controlRequest(uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue, uint16_
     };
 
     IOReturn result = m_pDevice->deviceRequest(m_pClient, request, data, actualLength, timeout);
+    // Register reads and writes must transfer the whole value.
+    if (result == kIOReturnSuccess && actualLength != length)
+        result = actualLength < length ? kIOReturnUnderrun : kIOReturnOverrun;
     if (data && length >= 4 && (bmRequestType & 0x80) && result == kIOReturnSuccess) {
         uint32_t val = 0;
         memcpy(&val, data, 4);

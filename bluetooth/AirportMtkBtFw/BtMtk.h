@@ -138,6 +138,8 @@ public:
     virtual void free() override;
 
     bool setup();
+    bool needsRecovery() const { return m_transportTimeout; }
+    bool resetForRecovery();
     bool shutdown();
     bool getFirmwareName(char *fwname, size_t len);
     /* Human-readable label of the furthest setup step reached (for IORegistry). */
@@ -152,10 +154,10 @@ private:
 
     bool readDeviceId(u32 reg, u32 *value);
     bool regRead(u32 reg, u32 *value);
-    bool uhwRegRead(u32 reg, u32 *value);
+    bool uhwRegRead(u32 reg, u32 *value, u32 timeout = HCI_INIT_TIMEOUT);
     bool uhwRegWrite(u32 reg, u32 value);
     bool subsystemReset(u32 devId);
-    bool resetDone();
+    bool waitForReset();
     bool enableBluetoothProtocol(bool enable);
     bool verifyHciController();
 
@@ -169,6 +171,7 @@ private:
     u32 m_fwFlavor {0};
     char m_loadedFirmwareName[64] {};
     const char *m_status {"init"};
+    bool m_transportTimeout {false};
 };
 
 #endif /* BtMtk_h */

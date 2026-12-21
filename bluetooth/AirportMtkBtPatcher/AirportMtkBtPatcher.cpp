@@ -23,28 +23,34 @@
 #include "AirportMtkBtPatcher.hpp"
 #include "MtkBtIds.hpp"
 
-/*
- * IORegistry-readable bring-up log. SYSLOG only lands in the unified log,
- * which rotates away; mirror the BT-specific patcher events (VID:PID remap,
- * routed patches, HCI opcodes) into "MtkBtPatcherLog" on the BT service so a
- * single boot shows the whole sequence:
- *     ioreg -w0 -r -l | grep -o '"MtkBtPatcherLog[^;]*'
- */
+// A USB reset can replace the provider between callbacks. Keep the last
+// published snapshot for comparison, never a pointer to the USB service.
 static char       g_btPatchLog[8192];
 static size_t     g_btPatchLogLen = 0;
 static IOLock    *g_btPatchLogLock = nullptr;
-static IOService *g_btPatchLogSvc = nullptr;
+static OSString  *g_btPatchSnapshot = nullptr;
 
-static void btPatchLogSetService(IOService *svc)
+static IOService *btPatchLogTarget(IOService *dev)
 {
-    if (!g_btPatchLogLock)
-        g_btPatchLogLock = IOLockAlloc();
-    g_btPatchLogSvc = svc;
+    if (!dev) return nullptr;
+    const auto number = [dev](const char *key) {
+        auto *value = dev->copyProperty(key);
+        auto *n = OSDynamicCast(OSNumber, value);
+        const uint32_t result = n ? n->unsigned32BitValue() : 0;
+        OSSafeReleaseNULL(value);
+        return result;
+    };
+    const auto vid = number("idVendor");
+    if (MtkBtIds::isKnownMtkBtUsbId(vid, number("idProduct"))) return dev;
+    // Match the firmware driver's generic USB Bluetooth personality.
+    return vid == 0x0e8d && number("bDeviceClass") == 0xe0 &&
+        number("bDeviceSubClass") == 1 && number("bDeviceProtocol") == 1 ? dev : nullptr;
 }
 
-static void btPatchLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void btPatchLog(const char *fmt, ...)
+static void btPatchLog(IOService *dev, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void btPatchLog(IOService *dev, const char *fmt, ...)
 {
+    if (!dev) return;
     char line[400];
     va_list ap;
     va_start(ap, fmt);
@@ -56,6 +62,8 @@ static void btPatchLog(const char *fmt, ...)
     if (!g_btPatchLogLock)
         return;
     IOLockLock(g_btPatchLogLock);
+    if (!g_btPatchSnapshot || dev->getProperty("MtkBtPatcherLog") != g_btPatchSnapshot)
+        g_btPatchLogLen = 0;
     size_t n = strlen(line);
     if (g_btPatchLogLen + n + 1 >= sizeof(g_btPatchLog)) {
         size_t keep = sizeof(g_btPatchLog) / 2;
@@ -65,13 +73,10 @@ static void btPatchLog(const char *fmt, ...)
     memcpy(g_btPatchLog + g_btPatchLogLen, line, n);
     g_btPatchLogLen += n;
     g_btPatchLog[g_btPatchLogLen] = '\0';
-    if (g_btPatchLogSvc) {
-        OSString *s = OSString::withCString(g_btPatchLog);
-        if (s) {
-            g_btPatchLogSvc->setProperty("MtkBtPatcherLog", s);
-            s->release();
-        }
-    }
+    OSSafeReleaseNULL(g_btPatchSnapshot);
+    g_btPatchSnapshot = OSString::withCString(g_btPatchLog);
+    if (g_btPatchSnapshot)
+        dev->setProperty("MtkBtPatcherLog", g_btPatchSnapshot);
     IOLockUnlock(g_btPatchLogLock);
 }
 
@@ -164,26 +169,20 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
 
     auto *vidObj = OSDynamicCast(OSNumber, dev->getProperty("idVendor"));
     auto *pidObj = OSDynamicCast(OSNumber, dev->getProperty("idProduct"));
-    if (!vidObj || !pidObj) {
-        btPatchLog("interface %s: no VID/PID on provider\n", newService->getName());
+    if (!vidObj || !pidObj)
         return true;
-    }
 
     uint32_t vid = vidObj->unsigned32BitValue();
     uint32_t pid = pidObj->unsigned32BitValue();
-    // Publish the bring-up log on the MediaTek controller only. Every USB
-    // interface publishes through here, and binding to the first one (e.g. a
-    // Logitech receiver) hides the HCI trace we need.
-    if (MtkBtIds::isKnownMtkBtUsbId(vid, pid))
-        btPatchLogSetService(dev);
-    btPatchLog("interface published vid=0x%04x pid=0x%04x dev=%s\n",
+    auto *logDevice = btPatchLogTarget(dev);
+    btPatchLog(logDevice, "interface published vid=0x%04x pid=0x%04x dev=%s\n",
                vid, pid, dev->getName());
     if (MtkBtIds::shouldRemapBamUsbId(vid, pid, !gSkipMt7921Srs)) {
         setUsbVidPidProperties(dev);
         setUsbVidPidProperties(newService);
         SYSLOG(DRV_NAME, "[BAM] Remapped IORegistry 0x%04x:0x%04x -> 0x%04x:0x%04x on %s",
                vid, pid, MtkBtIds::kBamMt7922Vid, MtkBtIds::kBamMt7922Pid, dev->getName());
-        btPatchLog("  -> remapped to 0x%04x:0x%04x\n",
+        btPatchLog(logDevice, "  -> remapped to 0x%04x:0x%04x\n",
                    MtkBtIds::kBamMt7922Vid, MtkBtIds::kBamMt7922Pid);
     } else {
         auto *ifVidObj = OSDynamicCast(OSNumber, newService->getProperty("idVendor"));
@@ -585,6 +584,8 @@ bool CAirportMtkBtPatcher::init()
         SYSLOG(DRV_NAME, "[DIAG] -mtkbtextscan enabled: native ext scan + HCI hex trace");
     if (!gHciStateLock)
         gHciStateLock = IOLockAlloc();
+    if (!g_btPatchLogLock)
+        g_btPatchLogLock = IOLockAlloc();
     if (getKernelVersion() < KernelVersion::Monterey) {
         lilu.onKextLoadForce(&AirportMtkBtPatcher_IOBluetoothInfo, 1,
         [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
@@ -613,6 +614,11 @@ void CAirportMtkBtPatcher::free()
         IOLockFree(gHciStateLock);
         gHciStateLock = nullptr;
     }
+    if (g_btPatchLogLock) {
+        IOLockFree(g_btPatchLogLock);
+        g_btPatchLogLock = nullptr;
+    }
+    OSSafeReleaseNULL(g_btPatchSnapshot);
 }
 
 static bool routeIfSafe(KernelPatcher &patcher, size_t index, KernelPatcher::RouteRequest &request,
@@ -792,13 +798,10 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     const bool isOutHciReq = ((request.bmRequestType & 0xE0) == 0x20) &&
                              request.bRequest == 0 &&
                              isTargetMtkBtHostDevice(that);
-    // -mtkbtextscan: log every HCI (bRequest == 0) control request that reaches
-    // the patcher, with its data/descriptor state, so we can see whether the LE
-    // scan/connection commands are issued at all and why the HCI peek is skipped.
-    if (gExtScanDiag && request.bRequest == 0) {
-        btPatchLog("REQ bmReq=0x%02x wLen=%u data=%p desc=%p target=%d\n",
-                   request.bmRequestType, request.wLength, data, descriptor,
-                   isTargetMtkBtHostDevice(that) ? 1 : 0);
+    auto *logDevice = isOutHciReq ? btPatchLogTarget(static_cast<IOService *>(that)) : nullptr;
+    if (gExtScanDiag && logDevice) {
+        btPatchLog(logDevice, "REQ bmReq=0x%02x wLen=%u data=%d desc=%d\n",
+                   request.bmRequestType, request.wLength, data != nullptr, descriptor != nullptr);
     }
     if (isOutHciReq) {
         if (data == nullptr) {
@@ -839,16 +842,16 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
 
     if (hdr && hdrLen >= 3) {
         // In diagnostic mode suppress the 0xFC6F (WMT event read) flood so the
-        // LE scan/connection DIAG entries below survive in the 16 KiB ring.
+        // LE scan/connection DIAG entries below survive in the 8 KiB ring.
         if (!gExtScanDiag || hdr->opcode != 0xFC6F)
-            btPatchLog("HCI op=0x%04x len=%u bmReq=0x%02x\n",
+            btPatchLog(logDevice, "HCI op=0x%04x len=%u bmReq=0x%02x\n",
                        hdr->opcode, hdr->len, request.bmRequestType);
         // -mtkbtextscan: hex-dump the first HCI commands (bounded) so the native
         // extended-scan / WMT-vendor-scan parameters can be captured and compared
         // against Linux hci_le_set_ext_scan_param_sync. Logging every command
         // (not just LE opcodes) reveals whether MTK uses WMT vendor scan.
         static uint32_t sDiagHexCount = 0;
-        if (gExtScanDiag && sDiagHexCount < 80) {
+        if (gExtScanDiag && logDevice && sDiagHexCount < 80) {
             ++sDiagHexCount;
             static const char kHexDig[] = "0123456789abcdef";
             const uint8_t *raw = reinterpret_cast<const uint8_t *>(hdr);
@@ -861,7 +864,7 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
                 hex[p++] = kHexDig[raw[i] & 0xF];
             }
             hex[p] = 0;
-            btPatchLog("DIAG op=0x%04x len=%u:%s\n", hdr->opcode, hdrLen, hex);
+            btPatchLog(logDevice, "DIAG op=0x%04x len=%u:%s\n", hdr->opcode, hdrLen, hex);
         }
         bool doHexLog = false;
         uint32_t logSeq = 0;
@@ -1033,7 +1036,7 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
                 IOReturn ret = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(
                     that, provider, maskReq, nullptr, maskDesc, maskLen, nullptr, maskTimeout);
                 maskDesc->complete(kIODirectionOut);
-                btPatchLog("LE event mask: set LE Extended Advertising Report bit ret=0x%x\n", ret);
+                btPatchLog(logDevice, "LE event mask: set LE Extended Advertising Report bit ret=0x%x\n", ret);
             }
             maskDesc->release();
         }

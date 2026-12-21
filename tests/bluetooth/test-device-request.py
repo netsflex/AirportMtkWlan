@@ -5,7 +5,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = (ROOT / "bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp").read_text()
-IDS = (ROOT / "bluetooth/AirportMtkBtPatcher/MtkBtIds.hpp").read_text()
+IDS = (ROOT / "include/HAL/MtkBtIds.hpp").read_text()
 
 
 def extract_function(text: str, signature: str) -> str:

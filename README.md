@@ -167,6 +167,7 @@ Accepts either `<string>` or `<data>` (`mtk-*` and `nmx-*` prefixes both work):
 | `-mtkwcldbg` | off | Enables verbose WCL / 802.1X / DPS association trace logging (silenced by default) |
 | `bt_pcie_srs=1 bt-transport-override=0` | required on Tahoe | Enables native `SRS_7922` extended Continuity BLE advertising for `AirportMtkBt*` |
 | `-mtkbtno7921srs` / `-smbtcompatoff` | off | Falls back non-BAM MT7921 BT to BCM mode / disables `AirportMtkBtPatcher` |
+| `-mtkbtfwresetoff` | off | Disable timeout recovery in AirportMtkBtFw. Wi-Fi leaves Bluetooth alone by default. See [Bluetooth recovery](docs/bluetooth-recovery.md) for per-board options and diagnostics. |
 | `-mtkbt2mphy` | off | Opt-in LE 2M default connection PHY (`HCI_OP_LE_SET_DEFAULT_PHY`) |
 | `-mtknoawdl` | off | Keeps `awdl0` disabled when running the Full Suite kext |
 | `-mtkawdl=1` | off | Opt-in Sequoia 15.8.3 (`24H241`) native `awdl0` / AirDrop (`PR #61`) |

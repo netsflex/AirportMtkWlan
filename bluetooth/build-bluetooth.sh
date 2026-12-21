@@ -42,6 +42,7 @@ fw_flags=(
 
 fw_incs=(
     -I "$sdkhdr"
+    -I "$here/include/HAL"
     -I "$here/bluetooth/AirportMtkBtFw"
 )
 
@@ -106,6 +107,7 @@ patch_flags=(
 patch_incs=(
     -I "$sdkhdr"
     -I "$here/include/Lilu"
+    -I "$here/include/HAL"
     -I "$here/bluetooth/AirportMtkBtPatcher"
 )
 

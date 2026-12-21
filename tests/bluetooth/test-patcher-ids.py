@@ -5,7 +5,7 @@ import plistlib
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-HDR = ROOT / "bluetooth/AirportMtkBtPatcher/MtkBtIds.hpp"
+HDR = ROOT / "include/HAL/MtkBtIds.hpp"
 PLIST = ROOT / "bluetooth/AirportMtkBtFw/Info.plist"
 
 # 1. Verify every non-BAM MT7921/MT7922 ID has an explicit or vendor match in AirportMtkBtFw/Info.plist,
@@ -41,6 +41,13 @@ static bool inPlist(uint16_t v, uint16_t p) {{
 
 int main() {{
     using namespace MtkBtIds;
+
+    // A supported USB identity must suppress PCI-side recovery, including
+    // native BAM devices that the Bluetooth patcher deliberately leaves alone.
+    for (const auto &e : kPlistPairs)
+        assert(isKnownMtkBtUsbId(e.v, e.p));
+    assert(!isKnownMtkBtUsbId(0x13D3, 0xFFFF));
+    assert(!isKnownMtkBtUsbId(0x0489, 0x0001));
 
     // All non-BAM IDs must be explicitly covered in AirportMtkBtFw/Info.plist.
     for (const auto &e : kNonBamMt7922Ids)

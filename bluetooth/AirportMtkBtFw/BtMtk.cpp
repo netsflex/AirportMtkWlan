@@ -68,6 +68,7 @@ bool BtMtk::getFirmwareName(char *fwname, size_t len)
 
 bool BtMtk::setupUsb()
 {
+    m_transportTimeout = false;
     u32 devId = 0;
     u32 fwVersion = 0;
     u32 fwFlavor = 0;
@@ -111,21 +112,8 @@ bool BtMtk::setupUsb()
                 return false;
             }
             m_status = "fw-upload";
-            if (!setup79xxOnce(fwname, devId)) {
-                /*
-                 * Linux btusb_mtk_reset(): toggle BTSYS over the USB UHW pipe.
-                 * The MTK core then yanks itself off the bus; retrying the
-                 * firmware download synchronously here would run against the
-                 * now-stale handle (the warm-reboot 8x connect/dead loop).
-                 * Return false and let AirportMtkBtFw::start() force USB
-                 * re-enumeration so a fresh probe runs on the reset core.
-                 */
-                XYLog("MediaTek BT setup failed for 0x%04x, resetting BTSYS for re-enumeration\n",
-                      devId);
-                m_status = "reset-for-reenum";
-                (void)subsystemReset(devId);
+            if (!setup79xxOnce(fwname, devId))
                 return false;
-            }
             strncpy(m_loadedFirmwareName, fwname, sizeof(m_loadedFirmwareName) - 1);
             m_loadedFirmwareName[sizeof(m_loadedFirmwareName) - 1] = '\0';
             m_status = "ok";
@@ -136,6 +124,15 @@ bool BtMtk::setupUsb()
             m_status = "fail-unsupported";
             return false;
     }
+}
+
+bool BtMtk::resetForRecovery()
+{
+    if (!m_transportTimeout || (m_devId != 0x7922 && m_devId != 0x7961))
+        return false;
+    const bool reset = subsystemReset(m_devId);
+    m_transportTimeout = false;
+    return reset;
 }
 
 bool BtMtk::setup79xxOnce(const char *fwname, u32 devId)
@@ -280,6 +277,7 @@ bool BtMtk::setupFirmware79xx(const char *fwname, u32 devId)
         }
 
         if (retry == 0) {
+            m_transportTimeout = true;
             XYLog("WMT patch metadata retry exhausted for section %u\n", i);
             ret = false;
             goto done;
@@ -332,6 +330,12 @@ done:
     return ret;
 }
 
+static bool btTransportTimeout(IOReturn status)
+{
+    return status == kIOReturnTimeout || status == kIOUSBTransactionTimeout ||
+           status == kIOReturnNotResponding;
+}
+
 bool BtMtk::hciWmtSync(btmtk_hci_wmt_params *params)
 {
     if (!params) {
@@ -365,6 +369,7 @@ bool BtMtk::hciWmtSync(btmtk_hci_wmt_params *params)
     if (ret != kIOReturnSuccess) {
         XYLog("Failed to send WMT HCI command: %s %d\n",
               m_pUSBDeviceController->stringFromReturn(ret), ret);
+        m_transportTimeout = btTransportTimeout(ret);
         return false;
     }
 
@@ -372,6 +377,7 @@ bool BtMtk::hciWmtSync(btmtk_hci_wmt_params *params)
     if (ret != kIOReturnSuccess) {
         XYLog("Failed to read WMT event: %s %d\n",
               m_pUSBDeviceController->stringFromReturn(ret), ret);
+        m_transportTimeout = btTransportTimeout(ret);
         return false;
     }
     if (evtLen < sizeof(btmtk_hci_wmt_evt)) {
@@ -479,6 +485,7 @@ bool BtMtk::verifyHciController()
         IOReturn result = m_pUSBDeviceController->sendHCIRequest(&command, HCI_CMD_TIMEOUT);
         if (result != kIOReturnSuccess) {
             XYLog("HCI handoff command 0x%04x failed: 0x%x\n", opcodes[i], result);
+            m_transportTimeout = btTransportTimeout(result);
             return false;
         }
         XYLog("HCI verify send op=0x%04x ok, waiting event\n", opcodes[i]);
@@ -489,6 +496,7 @@ bool BtMtk::verifyHciController()
             clock_get_uptime(&now);
             if (now >= deadline) {
                 XYLog("HCI handoff command 0x%04x timed out\n", opcodes[i]);
+                m_transportTimeout = true;
                 return false;
             }
             absolutetime_to_nanoseconds(deadline - now, &remaining);
@@ -498,6 +506,7 @@ bool BtMtk::verifyHciController()
                 event, sizeof(event), &length, (u32)(remaining / 1000000 + 1));
             if (result != kIOReturnSuccess) {
                 XYLog("HCI handoff event 0x%04x failed: 0x%x\n", opcodes[i], result);
+                m_transportTimeout = btTransportTimeout(result);
                 return false;
             }
             if (length < sizeof(HciEventHdr) || length != event[1] + sizeof(HciEventHdr))
@@ -604,13 +613,13 @@ bool BtMtk::regRead(u32 reg, u32 *value)
     return true;
 }
 
-bool BtMtk::uhwRegRead(u32 reg, u32 *value)
+bool BtMtk::uhwRegRead(u32 reg, u32 *value, u32 timeout)
 {
     if (!value) {
         return false;
     }
     IOReturn ret = m_pUSBDeviceController->controlRequest(0xDE, 0x01, reg >> 16, reg & 0xffff,
-                                                         value, sizeof(*value), HCI_INIT_TIMEOUT);
+                                                         value, sizeof(*value), timeout);
     if (ret != kIOReturnSuccess) {
         XYLog("Failed to read uhw reg 0x%08x: %s %d\n",
               reg, m_pUSBDeviceController->stringFromReturn(ret), ret);
@@ -629,18 +638,42 @@ bool BtMtk::uhwRegWrite(u32 reg, u32 value)
     if (ret != kIOReturnSuccess) {
         XYLog("Failed to write uhw reg 0x%08x: %s %d\n",
               reg, m_pUSBDeviceController->stringFromReturn(ret), ret);
+        m_transportTimeout = btTransportTimeout(ret);
         return false;
     }
     return true;
 }
 
-bool BtMtk::resetDone()
+bool BtMtk::waitForReset()
 {
-    u32 value = 0;
-    if (!uhwRegRead(MTK_BT_MISC, &value)) {
-        return false;
+    // Reset can detach the device. Stop on the first failed transfer and
+    // include time spent in USB requests in the polling budget.
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+    for (unsigned i = 0; i < 50; ++i) {
+        uint64_t now = 0, remaining = 0;
+        clock_get_uptime(&now);
+        if (now >= deadline)
+            break;
+        absolutetime_to_nanoseconds(deadline - now, &remaining);
+        const u32 ms = static_cast<u32>(remaining / kMillisecondScale);
+        if (!ms) // A zero USB timeout waits indefinitely.
+            break;
+        u32 value = 0;
+        if (!uhwRegRead(MTK_BT_MISC, &value, ms < 100 ? ms : 100))
+            return false;
+        clock_get_uptime(&now);
+        if (now >= deadline)
+            break;
+        if (value & MTK_BT_RST_DONE)
+            return true;
+        absolutetime_to_nanoseconds(deadline - now, &remaining);
+        if (remaining < 20 * kMillisecondScale)
+            break;
+        IOSleep(20);
     }
-    return (value & MTK_BT_RST_DONE) != 0;
+    XYLog("Timed out waiting for BT subsystem reset completion\n");
+    return false;
 }
 
 bool BtMtk::subsystemReset(u32 devId)
@@ -698,17 +731,8 @@ bool BtMtk::subsystemReset(u32 devId)
         }
     }
 
-    bool didReset = false;
-    for (int i = 0; i < 50; i++) {
-        if (resetDone()) {
-            didReset = true;
-            break;
-        }
-        IOSleep(20);
-    }
-    if (!didReset) {
-        XYLog("Timed out waiting for BT subsystem reset completion\n");
-    }
+    if (!waitForReset())
+        return false;
 
     if (devId == 0x7922 && !uhwRegWrite(MTK_UDMA_INT_STA_BT, 0x000000FF)) {
         return false;
@@ -719,7 +743,7 @@ bool BtMtk::subsystemReset(u32 devId)
         return false;
     }
 
-    return true;
+    return value == devId;
 }
 
 OSData *BtMtk::firmwareConvertion(OSData *originalFirmware)
