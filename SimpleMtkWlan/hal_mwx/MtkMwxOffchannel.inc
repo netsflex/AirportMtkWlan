@@ -69,6 +69,9 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
         auto &v = sc->sc_offchan;
         bzero(v.slots, sizeof(v.slots));
         v.syncEnabled = false;
+        v.guardServicePeers = false;
+        v.llwGeneration = 0;
+        v.homePair = {};
         mwx_awdl_standalone_leave(sc);
         v.setOwner(nullptr);
         v.lastAwayData = v.urgentUntil = v.homeBusyUntil = 0;
@@ -506,7 +509,11 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
     v.disallowCh149 = !mwx_offchan_allowed(sc, 149);
     mwx_awdl_standalone_sync(sc, slots != nullptr);
     v.setOwner(slots && intent && intent->hasOwner ? intent->ownerMac : nullptr);
+    v.guardServicePeers = slots && intent && intent->guardServicePeers;
+    v.llwGeneration = v.guardServicePeers ? intent->llwGeneration : 0;
+    if (v.llwGeneration) memcpy(v.llwPeer, intent->llwPeer, sizeof(v.llwPeer));
     if (!slots || !v.enabled) intent = nullptr;
+    v.homePair = intent && !v.llwGeneration ? intent->homePair : MtkAwdl::HomePair{};
     const auto now = mwx_now_us();
     const bool wasAligned = v.alignedVisit;
     const bool wasBoosted = v.discoveryBoost;

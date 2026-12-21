@@ -58,7 +58,11 @@ struct mwx_softc {
     uint8_t sc_awdl_standalone_chan = 0, sc_awdl_radio_primary = 0;
     struct { uint8_t code, center; } sc_awdl_radio_width{};
     int sc_nswq = 0, sc_offchan_task = 0;
-    struct { struct { struct { unsigned inFlight; } tx; } llw; } sc_awdl_peer{};
+    struct Station {
+        unsigned generation, inFlight, dataInFlight;
+        struct { unsigned inFlight; } ba;
+        struct { struct { unsigned inFlight; } tx; } llw;
+    } sc_awdl_peer{}, sc_awdl_second{};
     uint32_t sc_offchan_filter_bits = 0;
     uint16_t sc_offchan_late_mask = 0;
     struct { int mcu_done; } sc_mcu_wait[16]{};
@@ -80,6 +84,9 @@ struct mwx_softc {
         std::fill_n(sc_offchan.slots,16,149);
     }
 };
+static mwx_softc::Station &mwx_awdl_slot(mwx_softc *sc, bool second) {
+    return second ? sc->sc_awdl_second : sc->sc_awdl_peer;
+}
 struct Command { int cmd, seq; uint8_t bytes[76]; };
 struct Simulation {
     uint64_t now = 1000000, moveUS = 457;
@@ -208,11 +215,68 @@ static void visitAccounting() {
             assert(!old.mt_awdl_visit && !v.awayMgmtInFlight && !sc.sc_awdl_completions.dataInFlight);
         }
     }
-    assign(&sc,&old,MwxAwdlTx::Data);
-    old.mt_llw7=true;
-    sc.sc_awdl_peer.llw.tx.inFlight=1;
-    release(&sc,&old);
-    assert(!old.mt_llw7 && !sc.sc_awdl_peer.llw.tx.inFlight);
+    // Management traffic holds a station reference. Fallback and group
+    // data consume only the shared radio budget.
+    for (bool second : {false,true}) {
+        v.phase = Phase::Home;
+        auto &station = mwx_awdl_slot(&sc,second);
+        auto &other = mwx_awdl_slot(&sc,!second);
+        station.generation = 5;
+        other.generation = 6;
+        Txwi management{}, fallback{}, group{}, data{}, concurrent{};
+        assign(&sc,&management,MwxAwdlTx::UnicastMI);
+        dedicate(&sc,&management,second);
+        assign(&sc,&group,MwxAwdlTx::GroupData);
+        assign(&sc,&fallback,MwxAwdlTx::Data);
+        assign(&sc,&data,MwxAwdlTx::Data);
+        dedicate(&sc,&data,second);
+        assign(&sc,&concurrent,MwxAwdlTx::Data);
+        dedicate(&sc,&concurrent,!second);
+        assert(sc.sc_awdl_completions.dataInFlight == 4);
+        assert(station.inFlight == 2 && station.dataInFlight == 1);
+        assert(other.inFlight == 1 && other.dataInFlight == 1);
+        release(&sc,&management);
+        assert(station.inFlight == 1 && station.dataInFlight == 1);
+        release(&sc,&data);
+        release(&sc,&data);
+        assert(sc.sc_awdl_completions.dataInFlight == 3);
+        assert(!station.inFlight && !station.dataInFlight);
+        assert(other.inFlight == 1 && other.dataInFlight == 1);
+        release(&sc,&fallback);
+        release(&sc,&group);
+        release(&sc,&concurrent);
+        assert(!sc.sc_awdl_completions.dataInFlight && !other.inFlight && !other.dataInFlight);
+    }
+    // TX-free can arrive after a visit or station replacement. Always
+    // release the radio budget and only debit the original generation.
+    for (bool second : {false,true}) {
+        for (bool stale : {false,true}) {
+            for (bool voice : {false,true}) {
+                v.phase = Phase::Home;
+                assign(&sc,&old,MwxAwdlTx::Data);
+                old.mt_llw7 = voice;
+                old.mt_awdl_aggregate = !voice;
+                auto &station = mwx_awdl_slot(&sc,second);
+                auto &other = mwx_awdl_slot(&sc,!second);
+                station = {};
+                station.generation = 5;
+                dedicate(&sc,&old,second);
+                assert(station.dataInFlight == 1 && station.inFlight == 1 && old.mt_awdl_generation == 5);
+                station.generation = stale ? 6 : 5;
+                other.generation = 5;
+                station.llw.tx.inFlight = station.ba.inFlight = 1;
+                other.dataInFlight = other.inFlight = other.llw.tx.inFlight = other.ba.inFlight = 1;
+                v.phase = Phase::Away;
+                release(&sc,&old);
+                assert(!sc.sc_awdl_completions.dataInFlight);
+                assert(!old.mt_llw7 && !old.mt_awdl_peer && !old.mt_awdl_second && !old.mt_awdl_aggregate);
+                assert(station.inFlight == unsigned(stale) && station.dataInFlight == unsigned(stale));
+                assert(station.llw.tx.inFlight == unsigned(stale || !voice));
+                assert(station.ba.inFlight == unsigned(stale || voice));
+                assert(other.inFlight == 1 && other.dataInFlight == 1 && other.llw.tx.inFlight == 1 && other.ba.inFlight == 1);
+            }
+        }
+    }
     assign(&sc, &old, MwxAwdlTx::BaAction);
     v.clearManagement();
     Txwi current{};

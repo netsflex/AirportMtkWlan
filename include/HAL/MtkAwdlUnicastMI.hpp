@@ -31,6 +31,7 @@ struct UnicastMI {
     Frame frames[capacity]{};
     unsigned inFlight = capacity, next = 0, pending = 0;
     unsigned submitted = 0, ok = 0, noAck = 0, expired = 0, cancelled = 0;
+    unsigned shared = 0, queuedTimeout = 0;
     unsigned invalid = 0, refused = 0, failed = 0, lastError = 0;
     bool dirty = false;
 
@@ -119,6 +120,7 @@ struct UnicastMI {
         for (auto &f : frames) {
             if (f.phase == Phase::Free) continue;
             if (now >= f.acceptedUS && now - f.acceptedUS < completionTimeoutUS) continue;
+            if (f.phase == Phase::Queued) ++queuedTimeout;
             ++expired;
             finish(f, false, event);
             return true;

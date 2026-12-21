@@ -187,6 +187,20 @@ struct VisitPeerWindow {
     }
 };
 
+// A snapshot of two unicast data paths on the same home channel.
+// The older observation limits the lifetime of the whole pair.
+struct HomePair {
+    uint8_t primary[6], candidate[6], channel;
+    uint32_t generation;
+    uint64_t confirmedUS;
+
+    bool matches(const uint8_t *first, uint32_t gen, const uint8_t *other, uint8_t ch, uint64_t now) const {
+        return generation && generation == gen && channel && channel == ch && confirmedUS && now >= confirmedUS &&
+            now - confirmedUS < sessionHomeYieldUS &&
+            !memcmp(primary, first, 6) && !memcmp(candidate, other, 6);
+    }
+};
+
 struct VisitIntent {
     VisitPeerWindow peer{};
     uint64_t urgentUntil = 0;
@@ -200,6 +214,10 @@ struct VisitIntent {
     bool suppressHomeBusyBlock = false;
     uint8_t ownerMac[6] = {};
     bool hasOwner = false;
+    bool guardServicePeers = false;
+    uint8_t llwPeer[6] = {};
+    uint32_t llwGeneration = 0;
+    HomePair homePair{};
 };
 
 inline bool discoveryBoostActive(const uint8_t (&slots)[16], uint8_t infraChannel, bool twoGHz,

@@ -288,6 +288,29 @@ struct BaTrace {
     bool operator==(const BaTrace &o) const { return gen == o.gen; }
 };
 
+// A station's agreements are valid only for its own unicast traffic.
+struct PeerTxView {
+    uint64_t lastAckUS = 0;
+    uint8_t mac[6] = {};
+    uint16_t wcid = 0, window = 0;
+    uint8_t channel = 0, bw = 20, rxMask = 0, rateIdx = 0;
+    PeerBaState ba = PeerBaState::Idle;
+    bool active = false, amsdu = false, llwFallback = false;
+    uint32_t generation = 0, inFlight = 0;
+
+    bool matches(const uint8_t *destination) const {
+        return active && !memcmp(mac, destination, sizeof(mac));
+    }
+
+    bool sameState(const PeerTxView &other) const {
+        return active == other.active && wcid == other.wcid && generation == other.generation &&
+            channel == other.channel && bw == other.bw && ba == other.ba &&
+            window == other.window && amsdu == other.amsdu &&
+            rxMask == other.rxMask && rateIdx == other.rateIdx && llwFallback == other.llwFallback &&
+            !memcmp(mac, other.mac, sizeof(mac));
+    }
+};
+
 struct AnnouncementCompletions {
     uint32_t umiIssued=0, umiDone=0, umiStatus=0;
     VisitTraffic awayAck{};
@@ -312,6 +335,7 @@ struct AnnouncementCompletions {
     uint32_t unicastLastFailStatus = 0;
     uint32_t peerTxSampleRequests = 0;
     uint32_t peerAggTxSent = 0;
+    uint32_t secondAggTxSent = 0;
     uint32_t peerAggTxFailed = 0;
     uint32_t peerAggTxAway = 0;
     uint32_t peerAggTxHome = 0;
@@ -334,6 +358,7 @@ struct AnnouncementCompletions {
     uint32_t peerRaFixedStatus = 0;
     uint32_t peerTuneGen = 0;
     uint32_t dataInFlight = 0;
+    uint32_t peerGeneration = 0, peerDataInFlight = 0;
     uint8_t txRateIdx = 0;
     uint8_t peerBw = 20;
     uint8_t radioBw = 20;
@@ -378,8 +403,32 @@ struct AnnouncementCompletions {
     uint32_t peerWcidEvicts = 0;
     uint32_t peerWcidLastError = 0;
     uint8_t peerWcidFailStep = 0;
+    bool dualWcid = false;
+    bool concurrentWcid = false;
+    uint32_t ordinaryAdds = 0;
+    uint32_t secondAdds = 0, secondRemoves = 0, secondErrors = 0;
+    PeerTxView second;
     RxBaDiag rxBaDiag;
     BaTrace baTrace;
+
+    PeerTxView primary() const {
+        PeerTxView tx;
+        tx.active = peerWcidActive;
+        tx.wcid = peerWcid;
+        tx.channel = peerChannel;
+        tx.bw = peerBw;
+        tx.rateIdx = txRateIdx;
+        tx.lastAckUS = peerLastDataAckUS;
+        memcpy(tx.mac, peerMac, sizeof(tx.mac));
+        tx.ba = peerBaState;
+        tx.window = peerBaWinSize;
+        tx.amsdu = peerBaAmsdu;
+        tx.rxMask = peerBaRxActiveTidMask;
+        tx.llwFallback = llwBa.fallback;
+        tx.generation = peerGeneration;
+        tx.inFlight = peerDataInFlight;
+        return tx;
+    }
 };
 
 struct PeerTuneRequest {

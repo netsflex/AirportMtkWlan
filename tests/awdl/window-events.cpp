@@ -4,6 +4,7 @@
 #include <vector>
 #include <HAL/Awdl/AWDLVisitPlan.hpp>
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
+#include <HAL/MtkAwdlServicePeers.hpp>
 #include <cstdint>
 
 using IOReturn = int;
@@ -67,6 +68,10 @@ struct IOTimerEventSource {
     IOReturn setTimeoutUS(unsigned us) { delay = us; ++arms; return result; }
 };
 struct MtkAWDLInterface : IO80211AWDLProtocol {
+    bool peerControlEnabled = false;
+    uint64_t requestedMac = 2;
+    bool canShareHome(const uint8_t *, uint64_t, bool) const;
+    MtkAwdl::ServicePeers servicePeers;
     bool inactive = false;
     bool isInactive() const { return inactive; }
     IOTimerEventSource timer, *awWindowTimer = &timer;
@@ -79,8 +84,9 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     MtkAwdl::VisitTraffic heldVisit{};
     struct {
         MtkAwdl::VisitTraffic awayAck;
-        bool offchan = true, offchan2g = false, peerWcidActive = false;
+        bool offchan = true, offchan2g = false, peerWcidActive = false, concurrentWcid = false;
         bool ch149Allowed = true, ch44Allowed = true, ch6Allowed = true;
+        uint32_t peerGeneration = 0;
         uint8_t radioBw = 80, peerChannel = 0;
         uint8_t peerMac[6]{};
         uint64_t peerLastDataAckUS = 0;
@@ -189,6 +195,16 @@ static void visitIntent() {
     assert(submit() && i.controller.intent.peer.mask == 2);
     assert(i.controller.intent.hasOwner && i.controller.intent.ownerMac[5] == 2);
     assert(i.timingPeer[5] == 2);
+    assert(!i.controller.intent.guardServicePeers);
+    i.peerControlEnabled = true;
+    assert(submit() && !i.controller.intent.guardServicePeers);
+    const uint8_t camera[6] = {2,1,2,3,4,5};
+    i.servicePeers.bind(camera,true);
+    assert(submit() && i.controller.intent.guardServicePeers);
+    assert(i.controller.intent.ownerMac[5] == 2 && i.timingPeer[5] == 2);
+    assert(!i.controller.intent.llwGeneration);
+    i.servicePeers.reset();
+    assert(submit() && !i.controller.intent.guardServicePeers);
     // Secondary social ch 44 sparse Low-Power trickle (S44-04: 149x4, 44x1, 6x1) with drx1s=0
     // must NOT lock HomeSession(visits=0) and must set suppressHomeBusyBlock in Discovery.
     {

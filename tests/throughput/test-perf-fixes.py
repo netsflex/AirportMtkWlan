@@ -309,7 +309,7 @@ struct mwx_softc {
     int sc_stopping = 0;
     ieee80211com sc_ic;
     int sc_ns_state = 0;
-    struct { bool active = false; bool bssMayExist = false; uint64_t lastDataAckUS = 0, lastDataRxUS = 0; } sc_awdl_peer;
+    struct { bool active = false; bool bssMayExist = false; uint64_t lastDataAckUS = 0, lastDataRxUS = 0; } sc_awdl_peer, sc_awdl_second;
     bool sc_awdl_peer_busy = false;
     void *sc_nswq = nullptr;
     int sc_offchan_task = 0;
@@ -694,6 +694,10 @@ static void test_edca_and_bgscan() {
     awdl.sc_awdl_completions.dataInFlight = 1;
     assert(mwx_bgscan(&awdl.sc_ic) == EBUSY && awdl.sc_awdl_completions.bgScanDeferred == 3);
     awdl.sc_awdl_completions.dataInFlight = 0;
+    awdl.sc_awdl_second.active = true;
+    awdl.sc_awdl_second.lastDataRxUS = g_fake_ns / 1000;
+    assert(mwx_bgscan(&awdl.sc_ic) == EBUSY && awdl.sc_awdl_completions.bgScanDeferred == 4);
+    awdl.sc_awdl_second.active = false;
     assert(mwx_bgscan(&awdl.sc_ic) == 0 && g_hw_scan_calls == 3);
     awdl.sc_flags = 0;
     awdl.sc_awdl_peer.lastDataRxUS = g_fake_ns / 1000;

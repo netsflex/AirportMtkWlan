@@ -6,7 +6,9 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 src = (root / "AirportMtkWlan/MtkAwdlInterface.cpp").read_text()
 methods = []
-for signature in ("void MtkAWDLInterface::servicePeerControl(",
+for signature in ("bool MtkAWDLInterface::canShareHome(",
+                  "void MtkAWDLInterface::servicePeerControl(",
+                  "IOReturn MtkAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(",
                   "void MtkAWDLInterface::resetPeerControl(",
                   "IOReturn MtkAWDLInterface::setLLW_PARAMS(",
                   "IOReturn MtkAWDLInterface::setPEER_CACHE_CONTROL(",

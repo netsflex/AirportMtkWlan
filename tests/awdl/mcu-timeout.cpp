@@ -25,7 +25,9 @@ using OSObject = void;
 using mbuf_t = void *;
 constexpr int kIOReturnSuccess = 0, IFF_RUNNING = 1, MWX_FLAG_SCANNING = 1, MWX_FLAG_BGSCAN = 2;
 struct Loop {
-    template<typename F> void runAction(F f, void *owner, void *arg) { f(owner, arg, nullptr, nullptr, nullptr); }
+    template<typename F> void runAction(F f, void *owner, void *arg, void *options = nullptr) {
+        f(owner, arg, options, nullptr, nullptr);
+    }
 };
 struct InterruptHandle { Loop *workloop; };
 using pci_intr_handle_t = InterruptHandle *;
@@ -42,6 +44,7 @@ struct Controller {
 struct IOLock {};
 static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
+struct mwx_node { uint16_t wcid; };
 struct mwx_softc {
     IOLock *sc_mcu_lock = nullptr;
     struct Wait { int mcu_done; mbuf_t mcu_m; uint32_t mcu_int; uint32_t mcu_cmd; int mcu_error; uint8_t mcu_state; } sc_mcu_wait[16]{};
@@ -69,19 +72,30 @@ struct mwx_softc {
         uint8_t mac[6];
         uint8_t channel;
         bool valid;
-    } sc_awdl_pending_rx_ba{};
-    struct ieee80211_node { int unused = 0; };
+    } sc_awdl_pending_rx_ba[MwxAwdlPeer::rxBaTids]{}, sc_awdl_second_pending_rx_ba[MwxAwdlPeer::rxBaTids]{};
+    struct ieee80211_node { uint8_t ni_macaddr[6]{}; };
     struct { unsigned ic_state = 4, ic_caps = 0; ieee80211_node *ic_bss = nullptr; struct { uint16_t tx_mcs_80 = 0xfffa; } ic_he_mcs_nss_supp; struct { unsigned if_flags = IFF_RUNNING; } ic_if; } sc_ic;
     struct { uint8_t num_streams = 2, antenna_mask = 3; } sc_capa;
-    struct { uint8_t wmm_idx = 0; struct { ieee80211_node ni; } vif_mn; } sc_vif;
+    struct {
+        uint8_t wmm_idx = 0, idx = 0, omac_idx = 0;
+        struct { ieee80211_node ni; uint16_t wcid = MWX_WTBL_RESERVED; } vif_mn;
+    } sc_vif;
     MwxAwdlPeer::StationConfig sc_awdl_station_config{};
     MwxAwdlPeer::HeLink sc_awdl_he{};
     pci_intr_handle_t sc_ih;
-    MwxAwdlPeer::Slot sc_awdl_peer{};
+    MwxAwdlPeer::Slot sc_awdl_peer{}, sc_awdl_second{};
+    bool sc_awdl_dual = false;
+    bool sc_awdl_concurrent = false;
+    MwxAwdlPeer::SecondaryRequest sc_awdl_second_request{};
+    uint16_t sc_awdl_llw_sample_wcid = 0;
+    uint64_t sc_awdl_second_retry_us = 0, sc_awdl_second_idle_us = 0;
+    MwxAwdlPeer::Failure sc_awdl_peer_last_failure{};
     MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<mbuf_t>> sc_awdl_reorder[MwxAwdlPeer::rxBaTids]{};
+    MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<mbuf_t>> sc_awdl_second_reorder[MwxAwdlPeer::rxBaTids]{};
     MwxAwdlPeer::ChannelWidth sc_awdl_width{CMD_CBW_80MHZ,155};
     uint8_t sc_awdl_peer_requested[6] = {2,1,2,3,4,5};
     uint8_t sc_awdl_peer_requested_channel = 157, sc_awdl_tx_channel = 157;
+    uint8_t sc_awdl_standalone_chan = 0;
     MtkAwdl::AnnouncementCompletions sc_awdl_completions{};
     bool sc_awdl_peer_wtbl_prera_valid = false;
     uint32_t sc_awdl_peer_wtbl_prera[16]{};
@@ -94,7 +108,8 @@ static int mwx_awdl_ba_send(mwx_softc *, mwx_softc::ieee80211_node *, const uint
     ++delbaSent;
     return 0;
 }
-static unsigned sent, failAt, rejectAt, resets;
+static unsigned sent, failAt, rejectAt, resets, changeOwnerAt, changeBindingAt, changePrimaryAt;
+static unsigned updateBaAt;
 static std::vector<std::vector<uint8_t>> requests;
 static uint64_t now;
 static uint64_t mwx_now_us() { return now; }
@@ -111,14 +126,32 @@ static void tsleep_nsec(void *, int, const char *, uint64_t ns) {
 }
 static void m_freem(mbuf_t) {}
 static void mwx_awdl_rx_free_chain(mbuf_t) {}
-static void mwx_awdl_amsdu_drop_tid(mwx_softc *, uint8_t) {}
+static void mwx_awdl_amsdu_drop_tid(mwx_softc *, uint8_t, bool) {}
 static void mwx_awdl_rx_deliver(mwx_softc *, mbuf_t, uint8_t, uint64_t = 0) {}
+static int mt7921_mcu_awdl_dev_update(mwx_softc *sc, const uint8_t *, int enable) {
+    assert(!enable && !sc->sc_awdl_peer.bssMayExist && !sc->sc_awdl_second.staMayExist);
+    return 0;
+}
+static void mwx_offchan_release_filter(mwx_softc *) {}
 static void IOLog(const char *, ...) {}
 static void mwx_awdl_peer_unlock(mwx_softc *sc) { sc->sc_awdl_peer_busy = false; }
 static void mwx_awdl_peer_error(mwx_softc *, MwxAwdlPeer::Failure e) { assert(e.code == ETIMEDOUT); }
 static uint8_t mwx_mcu_next_seq(mwx_softc *);
 static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t, void *payload, size_t len, int *seq) {
     ++sent;
+    if (changeOwnerAt == sent) {
+        const uint8_t other[6] = {6,5,4,3,2,1};
+        sc->sc_offchan.setOwner(other);
+    }
+    if (changeBindingAt == sent) ++sc->sc_offchan.llwGeneration;
+    if (changePrimaryAt == sent) ++sc->sc_awdl_peer.generation;
+    if (updateBaAt == sent) {
+        // A new ADDBA reaches the installed WCID during the HE update.
+        assert(sc->sc_awdl_peer.active);
+        auto &rx = sc->sc_awdl_peer.rxBa[6];
+        rx.pendingRequest = {12, 6, 219, 64, true, false};
+        rx.pending = true;
+    }
     *seq = mwx_mcu_next_seq(sc);
     const auto *p = static_cast<uint8_t *>(payload);
     requests.emplace_back(p, p+len);
@@ -126,6 +159,7 @@ static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t, void *payload, size_t len, 
     return 0;
 }
 #define KASSERT(x) assert(x)
+#define IEEE80211_ADDR_EQ(a,b) (!memcmp((a), (b), 6))
 #define nitems(x) int(sizeof(x) / sizeof(x[0]))
 #define DEVNAME(sc) "test"
 #define MSEC_TO_NSEC(x) (uint64_t(x) * 1000000)
@@ -139,6 +173,7 @@ struct mbuf { std::vector<uint8_t> bytes; };
 static size_t mbuf_len(mbuf *m) { return m->bytes.size(); }
 static size_t mbuf_pkthdr_len(mbuf *m) { return m->bytes.size(); }
 static void task_add(int, int *pending) { ++*pending; }
+static void wakeup(void *) {}
 int mwx_mcu_wait_resp_int(mwx_softc *, uint32_t, int, uint32_t *, bool, unsigned = 0);
 #include "mcu.inc"
 
@@ -158,7 +193,19 @@ static void testHeTransactions() {
         he.caps.phy[0] = 0xfe; he.caps.phy[1] = IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
         he.caps.phy[7] = 0xff;
         failAt = sent = 0; rejectAt = reject; requests.clear();
+        if (!reject) {
+            auto &early = sc.sc_awdl_pending_rx_ba[6];
+            early = {{11, 6, 144, 64, true, false}, {}, 157, true};
+            memcpy(early.mac, he.observedMac, 6);
+            updateBaAt = 7;
+        }
         mwx_awdl_peer_task(&sc);
+        if (!reject) {
+            updateBaAt = 0;
+            const auto &rx = sc.sc_awdl_peer.rxBa[6];
+            assert(rx.pending && rx.pendingRequest.token == 12 && rx.pendingRequest.ssn == 219);
+            assert(!sc.sc_awdl_pending_rx_ba[6].valid);
+        }
         assert(sc.sc_awdl_peer.active && !sc.sc_hard_reset && !resets && !ctl.count);
         assert(he.active == !reject && he.ready == (!reject || reject == 7));
         assert(he.fixedMcs == (reject ? 0 : 11));
@@ -290,14 +337,15 @@ static void testOffchannelPeerInstallAndPendingRxBa() {
     now = 10000;
     sc.sc_offchan.visitEnd = now + 80000;
     sc.sc_awdl_peer_requested_channel = 149;
-    sc.sc_awdl_pending_rx_ba = {{7, 0, 42, 64, true, false}, {}, 149, true};
-    memcpy(sc.sc_awdl_pending_rx_ba.mac, sc.sc_awdl_peer_requested, 6);
+    auto &bulk = sc.sc_awdl_pending_rx_ba[0];
+    bulk = {{7, 0, 42, 64, true, false}, {}, 149, true};
+    memcpy(bulk.mac, sc.sc_awdl_peer_requested, 6);
     failAt = rejectAt = sent = 0; requests.clear();
     mwx_awdl_peer_task(&sc);
     assert(sc.sc_awdl_peer.active && sc.sc_awdl_peer.channel == 149);
     assert(sc.sc_awdl_peer.width.code == CMD_CBW_20MHZ && sc.sc_awdl_peer.width.mhz() == 20);
     assert(sc.sc_awdl_completions.peerBw == 20);
-    assert(!sc.sc_awdl_pending_rx_ba.valid);
+    assert(!bulk.valid);
     assert(sc.sc_awdl_peer.rxBa[0].pending && sc.sc_awdl_peer.rxBa[0].pendingRequest.ssn == 42);
     assert(sc.sc_awdl_ba_task == 0 && !resets && !ctl.count);
 
@@ -310,9 +358,22 @@ static void testOffchannelPeerInstallAndPendingRxBa() {
     dual.sc_offchan.enabled = true;
     dual.sc_offchan.phase = Phase::Home;
     dual.sc_awdl_peer_requested_channel = 157;
+    for (uint8_t tid : {0, 6, 7}) {
+        auto &req = dual.sc_awdl_pending_rx_ba[tid];
+        req = {{9, tid, uint16_t(70 + tid), 64, true, false}, {}, 157, true};
+        memcpy(req.mac, dual.sc_awdl_peer_requested, 6);
+        if (tid == 6) req.mac[1] ^= 1;
+    }
     sent = 0; requests.clear();
     mwx_awdl_peer_task(&dual);
     assert(dual.sc_awdl_peer.active && dual.sc_awdl_peer.width.code == CMD_CBW_80MHZ && dual.sc_awdl_he.requested);
+    assert(dual.sc_awdl_ba_task == 1 && !dual.sc_awdl_peer.rxBa[6].pending);
+    for (uint8_t tid : {0, 7}) {
+        auto &rx = dual.sc_awdl_peer.rxBa[tid];
+        assert(rx.pending && rx.pendingRequest.ssn == 70 + tid);
+        rx.pending = false;
+    }
+    for (const auto &req : dual.sc_awdl_pending_rx_ba) assert(!req.valid);
     dual.sc_awdl_peer.ba.state = MtkAwdl::PeerBaState::Active;
     dual.sc_offchan.phase = Phase::Away;
     dual.sc_offchan.away = 149;
@@ -328,7 +389,673 @@ static void testOffchannelPeerInstallAndPendingRxBa() {
     assert(dual.sc_awdl_peer.usableOnChannel(dual.sc_awdl_peer.mac, 157, true));
 }
 
+static void testStalePeerRequest() {
+    Loop loop; InterruptHandle ih{&loop}; Controller ctl;
+    mwx_softc sc{};
+    sc.sc_ih=&ih;
+    sc.sc_awdl_controller=&ctl;
+    sc.sc_offchan.guardServicePeers=sc.sc_offchan.syncEnabled=true;
+    const uint8_t other[6] = {6,5,4,3,2,1};
+    sent=failAt=rejectAt=0;
+    now=10000000;
+    auto &peer = sc.sc_awdl_peer;
+    peer.channel=157;
+    peer.active=peer.staMayExist=peer.bssMayExist=true;
+    memcpy(peer.mac,other,6);
+    peer.rxBa[7].active=true;
+    auto &pending=sc.sc_awdl_pending_rx_ba[0];
+    pending.valid=true;
+    pending.channel=157;
+    memcpy(pending.mac,sc.sc_awdl_peer_requested,6);
+    sc.sc_awdl_pending_rx_ba[7] = pending;
+    sc.sc_awdl_pending_rx_ba[7].request.tid = 7;
+    const auto delba=delbaSent;
+    // The original peer became owner after the replacement request.
+    sc.sc_offchan.setOwner(other);
+    mwx_awdl_peer_task(&sc);
+    assert(!pending.valid && !sent && delbaSent==delba && peer.matchesPeer(other));
+    assert(!sc.sc_awdl_pending_rx_ba[7].valid);
+    // The original peer resumed receiving while the request was waiting.
+    sc.sc_offchan.setOwner(sc.sc_awdl_peer_requested);
+    sc.sc_awdl_peer_requested_channel=157;
+    peer.lastDataRxUS=now-1;
+    mwx_awdl_peer_task(&sc);
+    assert(!sent && delbaSent==delba && peer.rxBa[7].active && !sc.sc_awdl_completions.peerWcidEvicts);
+    now+=MwxAwdlPeer::Slot::stickyGraceUS;
+    sc.sc_awdl_peer_requested_channel=157;
+    mwx_awdl_peer_task(&sc);
+    assert(sent && peer.matchesPeer(sc.sc_awdl_peer_requested) && sc.sc_awdl_completions.peerWcidEvicts==1);
+
+    // Losing ownership during firmware setup cannot publish a stale WCID.
+    for (unsigned step : {1u,2u,3u,4u}) {
+        mwx_softc next{};
+        next.sc_ih=&ih;
+        next.sc_awdl_controller=&ctl;
+        next.sc_offchan.guardServicePeers=next.sc_offchan.syncEnabled=true;
+        sent=0;
+        changeOwnerAt=step;
+        mwx_awdl_peer_task(&next);
+        assert(sent>=step && !next.sc_awdl_peer.active && !next.sc_awdl_peer_busy);
+        assert(!next.sc_awdl_peer.bssMayExist && !next.sc_awdl_peer.staMayExist);
+    }
+    changeOwnerAt=0;
+}
+
+namespace {
+constexpr uint8_t secondMac[] = {10, 4, 3, 2, 1, 0};
+constexpr uint8_t thirdMac[] = {14, 1, 2, 3, 4, 5};
+
+struct DualFixture {
+    Loop loop;
+    InterruptHandle ih{&loop};
+    Controller ctl;
+    mwx_softc sc{};
+
+    DualFixture(bool llwFirst = false) {
+        sent = failAt = rejectAt = changeOwnerAt = changeBindingAt = changePrimaryAt = 0;
+        now = 10000000;
+        sc.sc_ih = &ih;
+        sc.sc_awdl_controller = &ctl;
+        sc.sc_awdl_station_config = MwxAwdlPeer::defaultStationConfig();
+        sc.sc_awdl_dual = true;
+        auto &v = sc.sc_offchan;
+        v.syncEnabled = v.guardServicePeers = v.enabled = true;
+        v.sessionMode = MtkAwdl::SessionMode::HomeSession;
+        v.setOwner(sc.sc_awdl_peer_requested);
+        mwx_awdl_peer_task(&sc);
+        assert(sc.sc_awdl_peer.active && sc.sc_awdl_peer.bssMayExist && sent == 4);
+        sc.sc_awdl_peer.ba.state = MtkAwdl::PeerBaState::Active;
+        sc.sc_awdl_peer.lastDataRxUS = now;
+        memcpy(v.llwPeer, llwFirst ? sc.sc_awdl_peer.mac : secondMac, 6);
+        v.llwGeneration = 17;
+        if (llwFirst) v.setOwner(secondMac);
+        sent = 0;
+        requests.clear();
+    }
+
+    void queue() {
+        mwx_awdl_request_peer(&sc, secondMac, 157);
+        assert(sc.sc_awdl_peer_requested_channel == 157);
+        assert(sc.sc_awdl_second_request);
+        assert(sc.sc_awdl_second_request.primaryGeneration == sc.sc_awdl_peer.generation);
+        assert(sc.sc_awdl_second_request.llwGeneration == sc.sc_offchan.llwGeneration);
+    }
+
+    void install() {
+        queue();
+        const uint8_t tid = sc.sc_offchan.llwGeneration ? 7 : 6;
+        auto &pending = sc.sc_awdl_second_pending_rx_ba[tid];
+        pending = {{9, tid, 42, 64, true, false}, {}, 157, true};
+        memcpy(pending.mac, secondMac, 6);
+        auto &bulk = sc.sc_awdl_second_pending_rx_ba[0];
+        bulk = pending;
+        bulk.request.tid = 0;
+        bulk.request.ssn = 100;
+        mwx_awdl_peer_task(&sc);
+        assert(!bulk.valid && sc.sc_awdl_second.rxBa[0].pending);
+        assert(sc.sc_awdl_second.rxBa[0].pendingRequest.ssn == 100);
+        sc.sc_awdl_second.rxBa[0].pending = false;
+        assert(!sc.sc_awdl_peer_busy && !pending.valid && sc.sc_awdl_ba_task == 1);
+        assert(sc.sc_awdl_second.rxBa[tid].pending && sc.sc_awdl_second.rxBa[tid].pendingRequest.ssn == 42);
+        assert(!sc.sc_awdl_peer.rxBa[tid].pending && sc.sc_awdl_peer.ba.active());
+        assert(mwx_awdl_use_second(&sc, secondMac, 157) && !mwx_awdl_use_second(&sc, secondMac, 149));
+        assert(sc.sc_awdl_completions.secondAdds == 1 && !sc.sc_awdl_completions.peerWcidEvicts);
+        assert(sc.sc_awdl_completions.ordinaryAdds == unsigned(!sc.sc_offchan.llwGeneration));
+        assert(sent == 2 && requests[0][1] == MwxAwdlPeer::secondWcid &&
+               requests[1][1] == MwxAwdlPeer::secondWcid);
+        assert(!sc.sc_awdl_second_request);
+        sc.sc_awdl_second.rxBa[tid].pending = false;
+        sent = 0;
+        requests.clear();
+    }
+};
+
+struct ConcurrentFixture : DualFixture {
+    ConcurrentFixture() {
+        sc.sc_awdl_concurrent = true;
+        auto &v = sc.sc_offchan;
+        v.guardServicePeers = false;
+        v.llwGeneration = 0;
+        memcpy(v.homePair.primary, sc.sc_awdl_peer.mac, 6);
+        memcpy(v.homePair.candidate, secondMac, 6);
+        v.homePair.generation = sc.sc_awdl_peer.generation;
+        v.homePair.channel = v.dataChannel = v.home = 157;
+        v.homePair.confirmedUS = now;
+        v.allowHomeData = true;
+    }
+};
+
+static void testStationAccounting() {
+    ConcurrentFixture f;
+    f.install();
+    auto &sc = f.sc;
+    auto &first = sc.sc_awdl_peer;
+    auto &second = sc.sc_awdl_second;
+    first.inFlight = 8;
+    first.dataInFlight = 7;
+    second.inFlight = 33;
+    second.dataInFlight = 31;
+    sc.sc_awdl_completions.dataInFlight = 40;
+    const auto both = snapshot(&sc, 157);
+    assert(both.primary().active && both.primary().inFlight == 7);
+    assert(both.second.active && both.second.inFlight == 31);
+    assert(both.primary().generation == first.generation && both.second.generation == second.generation);
+    assert(both.dataInFlight == 40);
+    // Radio debt follows TXWIs, including stations ineligible on the current channel.
+    const auto unavailable = snapshot(&sc, 0);
+    assert(!unavailable.primary().active && !unavailable.primary().inFlight && !unavailable.primary().generation);
+    assert(!unavailable.second.active && !unavailable.second.inFlight && !unavailable.second.generation);
+    assert(unavailable.dataInFlight == 40);
+    second.reset();
+    assert(!second.inFlight && !second.dataInFlight && !second.active);
+    f.queue();
+    mwx_awdl_peer_task(&sc);
+    const auto next = snapshot(&sc, 157);
+    assert(next.second.active && next.second.generation != both.second.generation);
+    assert(!next.second.inFlight && next.primary().inFlight == 7 && next.dataInFlight == 40);
+
+    mwx_awdl_reset_stations(&sc);
+    assert(!first.active && !second.active && !first.inFlight && !second.inFlight);
+    assert(first.generation == next.primary().generation && second.generation == next.second.generation);
+    assert(!sc.sc_offchan.homePair.generation && sc.sc_awdl_completions.dataInFlight == 40);
+}
+
+static void testConcurrentAdmission() {
+    auto blocked = [](auto invalidate) {
+        ConcurrentFixture f;
+        auto &sc = f.sc;
+        invalidate(sc, sc.sc_offchan);
+        mwx_awdl_request_peer(&sc, secondMac, 157);
+        assert(!sc.sc_awdl_peer_requested_channel && !sc.sc_awdl_second_request);
+        assert(!sent && sc.sc_awdl_peer.ba.active());
+    };
+    blocked([](auto &sc, auto &) { sc.sc_awdl_concurrent = false; });
+    blocked([](auto &sc, auto &) { sc.sc_awdl_dual = false; });
+    blocked([](auto &sc, auto &) { sc.sc_flags = MWX_FLAG_SCANNING; });
+    blocked([](auto &sc, auto &) { sc.sc_offchan_bgscan = true; });
+    blocked([](auto &, auto &v) { v.enabled = false; });
+    blocked([](auto &, auto &v) { v.syncEnabled = false; });
+    blocked([](auto &, auto &v) { v.allowHomeData = false; });
+    blocked([](auto &, auto &v) { v.dataChannel = 149; });
+    blocked([](auto &, auto &v) { v.phase = Phase::Entering; });
+    blocked([](auto &, auto &v) { v.sessionMode = MtkAwdl::SessionMode::Discovery; });
+    blocked([](auto &, auto &v) { v.sessionMode = MtkAwdl::SessionMode::OffChannelSession; });
+    blocked([](auto &, auto &v) { v.setOwner(thirdMac); });
+    blocked([](auto &, auto &v) { v.setOwner(nullptr); });
+    blocked([](auto &, auto &v) { v.homePair.primary[1] ^= 1; });
+    blocked([](auto &, auto &v) { v.homePair.candidate[1] ^= 1; });
+    blocked([](auto &, auto &v) { v.homePair.channel = 149; });
+    blocked([](auto &, auto &v) { v.homePair.confirmedUS -= MtkAwdl::sessionHomeYieldUS; });
+    blocked([](auto &, auto &v) { ++v.homePair.confirmedUS; });
+    blocked([](auto &sc, auto &) {
+        sc.sc_awdl_peer.lastDataRxUS = 0;
+        sc.sc_awdl_peer.awayAck = {149, now};
+        sc.sc_awdl_peer.lastDataAckUS = now;
+    });
+    blocked([](auto &sc, auto &) { sc.sc_awdl_peer.generation = 0; });
+    blocked([](auto &sc, auto &) { ++sc.sc_awdl_peer.generation; });
+    for (bool secondaryOwner : {false, true}) {
+        ConcurrentFixture f;
+        auto &sc = f.sc;
+        auto &v = sc.sc_offchan;
+        if (secondaryOwner) {
+            v.setOwner(secondMac);
+            v.sessionMode = MtkAwdl::SessionMode::HomeOnly;
+            sc.sc_awdl_peer.lastDataRxUS = 0;
+            sc.sc_awdl_peer.homeAck = {157, now};
+        }
+        f.install();
+        const auto generation = sc.sc_awdl_second.generation;
+        sc.sc_awdl_second.ba.state = MtkAwdl::PeerBaState::Active;
+        // A different confirmed pair cannot replace an installed station.
+        memcpy(v.homePair.candidate, thirdMac, 6);
+        v.setOwner(sc.sc_awdl_peer.mac);
+        mwx_awdl_request_peer(&sc, thirdMac, 157);
+        assert(!sc.sc_awdl_peer_requested_channel && !sc.sc_awdl_second_request);
+        // LLW may subsequently bind to either station without tearing down TID 0.
+        v.guardServicePeers = true;
+        v.llwGeneration = 1;
+        memcpy(v.llwPeer, secondaryOwner ? sc.sc_awdl_peer.mac : secondMac, 6);
+        if (secondaryOwner) v.setOwner(secondMac);
+        mwx_awdl_request_peer(&sc, secondMac, 157);
+        assert(!mwx_awdl_second_idle(&sc, now));
+        assert(!sc.sc_awdl_peer_requested_channel && !sent && sc.sc_awdl_peer.ba.active());
+        assert(sc.sc_awdl_second.ba.active() && sc.sc_awdl_second.generation == generation);
+    }
+}
+
+static void testConcurrentCancellation() {
+    // A worker can consume the task while another MCU transaction owns
+    // the gate. The next eligible packet must be able to schedule it again.
+    ConcurrentFixture retry;
+    retry.queue();
+    auto &blocked = retry.sc;
+    auto &early = blocked.sc_awdl_second_pending_rx_ba[6];
+    early = {{3, 6, 27, 64, true, false}, {}, 157, true};
+    memcpy(early.mac, secondMac, 6);
+    blocked.sc_awdl_peer_task = 0;
+    blocked.sc_awdl_peer_busy = true;
+    mwx_awdl_peer_task(&blocked);
+    blocked.sc_awdl_peer_busy = false;
+    retry.queue();
+    assert(blocked.sc_awdl_peer_task == 1);
+    mwx_awdl_peer_task(&blocked);
+    assert(blocked.sc_awdl_second.matches(secondMac, 157) && blocked.sc_awdl_peer.ba.active());
+    assert(!early.valid && blocked.sc_awdl_second.rxBa[6].pendingRequest.ssn == 27);
+
+    // A replacement binding to the same address must retire old requests.
+    DualFixture rebound;
+    rebound.queue();
+    auto &pending = rebound.sc.sc_awdl_second_pending_rx_ba[7];
+    pending.valid = true;
+    ++rebound.sc.sc_offchan.llwGeneration;
+    rebound.queue();
+    assert(!pending.valid);
+
+    ConcurrentFixture stale;
+    stale.queue();
+    now += MtkAwdl::sessionHomeYieldUS;
+    mwx_awdl_peer_task(&stale.sc);
+    assert(!sent && !stale.sc.sc_awdl_second_request && stale.sc.sc_awdl_peer.ba.active());
+    // An ordinary primary replacement must be rechecked even without UMI registrations.
+    ConcurrentFixture resumed;
+    auto &active = resumed.sc;
+    active.sc_offchan.setOwner(secondMac);
+    now += MwxAwdlPeer::Slot::stickyGraceUS;
+    mwx_awdl_request_peer(&active, secondMac, 157);
+    assert(active.sc_awdl_peer_requested_channel == 157 && !active.sc_awdl_second_request);
+    active.sc_awdl_peer.lastDataRxUS = now;
+    const auto delba = delbaSent;
+    mwx_awdl_peer_task(&active);
+    assert(!sent && delbaSent == delba && active.sc_awdl_peer.ba.active());
+    for (unsigned step : {1u, 2u}) {
+        for (auto *change : {&changeBindingAt, &changePrimaryAt, &changeOwnerAt}) {
+            ConcurrentFixture f;
+            auto &sc = f.sc;
+            // Even an LLW binding to this exact MAC is a new transaction.
+            if (change == &changeBindingAt) sc.sc_offchan.guardServicePeers = true;
+            f.queue();
+            sc.sc_awdl_second_pending_rx_ba[6].valid = true;
+            *change = step;
+            mwx_awdl_peer_task(&sc);
+            *change = 0;
+            assert(sent == step + 1 && !sc.sc_awdl_second.staMayExist);
+            assert(!sc.sc_awdl_second_pending_rx_ba[6].valid && !sc.sc_awdl_second_request);
+            assert(sc.sc_awdl_peer.ba.active() && sc.sc_awdl_peer.bssMayExist);
+            assert(!sc.sc_awdl_peer_busy && !sc.sc_awdl_completions.secondAdds);
+            for (const auto &wire : requests) assert(wire[1] == MwxAwdlPeer::secondWcid);
+        }
+    }
+}
+
+static void testConcurrentRecovery() {
+    using namespace MwxAwdlPeer;
+    ConcurrentFixture f;
+    auto &sc = f.sc;
+    f.queue();
+    rejectAt = 1;
+    mwx_awdl_peer_task(&sc);
+    rejectAt = 0;
+    assert(!sc.sc_awdl_second.staMayExist && sc.sc_awdl_peer.ba.active());
+    assert(sc.sc_awdl_second_retry_us > now && !sc.sc_awdl_second_request);
+    mwx_awdl_request_peer(&sc, secondMac, 157);
+    assert(!sc.sc_awdl_peer_requested_channel && !sc.sc_awdl_completions.peerWcidEvicts);
+    now = sc.sc_awdl_second_retry_us;
+    sc.sc_offchan.homePair.confirmedUS = sc.sc_awdl_peer.lastDataRxUS = now;
+    sent = 0;
+    requests.clear();
+    f.install();
+    const auto oldPair = sc.sc_offchan.homePair;
+    sc.sc_offchan.homePair = {};
+    sc.sc_awdl_second.lastDataRxUS = now;
+    assert(!mwx_awdl_second_idle(&sc, now));
+    now += Slot::stickyGraceUS;
+    assert(!mwx_awdl_second_idle(&sc, now));
+    now += Slot::stickyGraceUS;
+    mwx_awdl_peer_task(&sc);
+    assert(sent == 1 && requests[0][1] == secondWcid);
+    assert(!sc.sc_awdl_second.staMayExist && sc.sc_awdl_peer.ba.active());
+
+    // Once the first peer has gone idle, ordinary single-station replacement
+    // must still work even if a stale pair is refreshed by the caller.
+    sc.sc_offchan.homePair = oldPair;
+    sc.sc_offchan.homePair.confirmedUS = now;
+    sc.sc_offchan.setOwner(secondMac);
+    mwx_awdl_request_peer(&sc, secondMac, 157);
+    assert(sc.sc_awdl_peer_requested_channel == 157 && !sc.sc_awdl_second_request);
+    mwx_awdl_peer_task(&sc);
+    assert(sc.sc_awdl_peer.matches(secondMac, 157) && !sc.sc_awdl_second.active);
+}
+
+static void testDualAdmission() {
+    DualFixture f;
+    auto &sc = f.sc;
+    auto &v = sc.sc_offchan;
+    auto blocked = [&] {
+        mwx_awdl_request_peer(&sc, secondMac, 157);
+        assert(!sc.sc_awdl_peer_requested_channel && !sc.sc_awdl_second_request);
+    };
+    sc.sc_awdl_dual = false;
+    blocked();
+    sc.sc_awdl_dual = true;
+    sc.sc_awdl_station_config.apRole = false;
+    blocked();
+    sc.sc_awdl_station_config.apRole = true;
+    sc.sc_awdl_station_config.raFixed = 1;
+    blocked();
+    sc.sc_awdl_station_config.raFixed = 0;
+    v.llwGeneration = 0;
+    blocked();
+    v.llwGeneration = 18;
+    v.allowHomeData = true;
+    v.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+    blocked();
+    v.sessionMode = MtkAwdl::SessionMode::HomeOnly;
+    f.queue();
+    ++v.llwGeneration;
+    mwx_awdl_peer_task(&sc);
+    assert(!sc.sc_awdl_second.active && !sent && sc.sc_awdl_peer.ba.active());
+    f.install();
+
+    // Disabling visits clears the visit scheduler's session mode. The
+    // interface still supplies the verified home-channel LLW binding.
+    DualFixture home;
+    auto &local = home.sc.sc_offchan;
+    local.enabled = false;
+    local.sessionMode = MtkAwdl::SessionMode::Discovery;
+    home.install();
+}
+
+static void testDualStations() {
+    using namespace MwxAwdlPeer;
+    for (bool llwFirst : {true, false}) {
+        DualFixture f(llwFirst);
+        auto &sc = f.sc;
+        f.install();
+        MwxAwdlPeerFirmware fw{&sc};
+        fw.second = true;
+        auto &seven = sc.sc_awdl_second.llw.tx;
+        seven.request(129, now);
+        seven.window = 32;
+        seven.firmwareMayExist = true;
+        assert(!fw.programBa(seven, true, 157) && seven.activate(0));
+        auto &rx = sc.sc_awdl_second.rxBa[7];
+        rx.tid = 7;
+        rx.window = 32;
+        rx.active = rx.firmwareMayExist = true;
+        assert(!fw.programRxBa(rx, secondMac, true, 157));
+        assert(sent == 4);
+        for (const auto &wire : requests)
+            assert(wire[1] == secondWcid);
+        assert(requests[1][sizeof(sta_req_hdr) + offsetof(sta_rec_ba, tid)] == 7);
+        assert(sc.sc_awdl_peer.ba.active() && !sc.sc_awdl_peer.rxBa[7].active);
+        requests.clear();
+        sent = 0;
+
+        // A third peer cannot evict either live station. After the grace
+        // period, replace only the station that is not bound to LLW.
+        sc.sc_awdl_second.lastDataRxUS = now;
+        sc.sc_offchan.setOwner(thirdMac);
+        mwx_awdl_request_peer(&sc, thirdMac, 157);
+        assert(!sc.sc_awdl_peer_requested_channel);
+        now += Slot::stickyGraceUS;
+        const auto generation = sc.sc_awdl_second.generation;
+        mwx_awdl_request_peer(&sc, thirdMac, 157);
+        mwx_awdl_peer_task(&sc);
+        if (llwFirst) {
+            assert(sc.sc_awdl_peer.matches(sc.sc_offchan.llwPeer, 157) && sc.sc_awdl_peer.ba.active());
+            assert(sc.sc_awdl_second.matches(thirdMac, 157) && sc.sc_awdl_second.generation != generation);
+            assert(sc.sc_awdl_completions.secondRemoves == 1 && sent == 7);
+            for (const auto &wire : requests) assert(wire[1] == secondWcid);
+            continue;
+        }
+        assert(sc.sc_awdl_peer.matches(thirdMac, 157) && sent == 3);
+        for (const auto &wire : requests) assert(wire[1] == wcid);
+        assert(sc.sc_awdl_second.generation == generation && sc.sc_awdl_second.matches(secondMac, 157));
+        assert(rx.active && seven.active() && sc.sc_awdl_completions.secondRemoves == 0);
+    }
+}
+
+static void testDualRetune() {
+    using namespace MwxAwdlPeer;
+    for (bool visit : {true, false}) {
+        DualFixture f;
+        auto &sc = f.sc;
+        auto &v = sc.sc_offchan;
+        f.install();
+        if (visit) {
+            v.phase = Phase::Away;
+            v.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+            v.away = 149;
+            v.visitEnd = now + 80000;
+        } else {
+            sc.sc_awdl_width = {CMD_CBW_40MHZ, 159};
+        }
+        assert(!mwx_awdl_use_second(&sc, secondMac, 157));
+        const auto channel = visit ? 149 : 157;
+        mwx_awdl_request_peer(&sc, sc.sc_awdl_peer.mac, channel);
+        mwx_awdl_peer_task(&sc);
+        assert(!sc.sc_awdl_second.staMayExist && sc.sc_awdl_completions.secondRemoves == 1);
+        assert(sc.sc_awdl_peer.ba.active() && sc.sc_awdl_peer.channel == channel);
+        assert(sc.sc_awdl_peer.width.mhz() == (visit ? 20 : 40));
+        // Secondary deletion must precede the RLM and primary associate updates.
+        assert(sent == 3 && requests[0][1] == secondWcid && requests[2][1] == wcid);
+        assert(requests[0][sizeof(sta_req_hdr) + offsetof(sta_rec_basic, conn_state)] == CONN_STATE_DISCONNECT);
+        assert(requests[1].size() == sizeof(RlmRequest) && requests[1][4] == UNI_BSS_INFO_RLM);
+    }
+}
+
+static void testDualCancellation() {
+    for (unsigned step : {1u, 2u}) {
+        for (bool ownerChange : {true, false}) {
+            DualFixture f(ownerChange);
+            auto &sc = f.sc;
+            f.queue();
+            if (ownerChange) changeOwnerAt = step;
+            else changeBindingAt = step;
+            mwx_awdl_peer_task(&sc);
+            assert(sent == step + 1 && !sc.sc_awdl_second.active && !sc.sc_awdl_second.staMayExist);
+            assert(sc.sc_awdl_peer.ba.active() && !sc.sc_awdl_peer_busy && !sc.sc_awdl_completions.secondAdds);
+            for (const auto &wire : requests) assert(wire[1] == MwxAwdlPeer::secondWcid);
+        }
+    }
+    changeOwnerAt = changeBindingAt = 0;
+}
+
+static void testDualFailure() {
+    for (unsigned step : {1u, 2u}) {
+        DualFixture f;
+        auto &sc = f.sc;
+        f.queue();
+        failAt = step;
+        mwx_awdl_peer_task(&sc);
+        assert(!sc.sc_awdl_second.active && sc.sc_awdl_second.staMayExist && sent == step);
+        assert(sc.sc_awdl_peer.active && sc.sc_awdl_peer.ba.active() && !sc.sc_awdl_peer_busy);
+        assert(sc.sc_awdl_completions.secondErrors == 1 && mwx_awdl_retry_pending(&sc));
+        mwx_awdl_request_peer(&sc, secondMac, 157);
+        assert(!sc.sc_awdl_peer_requested_channel);
+        now += awdlPeerRetryUS;
+        f.queue();
+        mwx_awdl_peer_task(&sc);
+        assert(sent == step + 3 && sc.sc_awdl_second.active && sc.sc_awdl_peer.ba.active());
+        assert(sc.sc_awdl_completions.secondAdds == 1 && sc.sc_awdl_completions.secondRemoves == 1);
+        for (const auto &wire : requests) assert(wire[1] == MwxAwdlPeer::secondWcid);
+    }
+    // A failed secondary delete must block a retune of the shared BSS.
+    DualFixture f;
+    auto &sc = f.sc;
+    f.install();
+    sc.sc_awdl_width = {CMD_CBW_40MHZ, 159};
+    failAt = 1;
+    mwx_awdl_request_peer(&sc, sc.sc_awdl_peer.mac, 157);
+    mwx_awdl_peer_task(&sc);
+    assert(sent == 1 && sc.sc_awdl_second.staMayExist && !sc.sc_awdl_second.active);
+    assert(sc.sc_awdl_peer.active && sc.sc_awdl_peer.width.mhz() == 80 && sc.sc_awdl_peer.ba.active());
+    failAt = 0;
+}
+
+static void testDualRetirement() {
+    DualFixture f(true);
+    auto &sc = f.sc;
+    f.install();
+    assert(!mwx_awdl_second_idle(&sc, now));
+    sc.sc_offchan.llwGeneration = 0;
+    sc.sc_awdl_second.lastDataRxUS = now;
+    assert(!mwx_awdl_second_idle(&sc, now));
+    now += 4000000;
+    assert(!mwx_awdl_second_idle(&sc, now));
+    now += 4000000;
+    assert(mwx_awdl_second_idle(&sc, now));
+    sc.sc_awdl_second.inFlight = 1;
+    mwx_awdl_peer_task(&sc);
+    assert(sc.sc_awdl_second.active && !sent);
+    sc.sc_awdl_second.inFlight = 0;
+    assert(!mwx_awdl_second_idle(&sc, now));
+    now += 4000000;
+    mwx_awdl_peer_task(&sc);
+    assert(!sc.sc_awdl_second.staMayExist && sc.sc_awdl_peer.ba.active());
+    assert(sent == 1 && requests[0][1] == MwxAwdlPeer::secondWcid);
+    mwx_awdl_request_peer(&sc, secondMac, 157);
+    assert(sc.sc_awdl_peer_requested_channel == 157 && !sc.sc_awdl_second_request);
+    mwx_awdl_peer_task(&sc);
+    assert(sc.sc_awdl_peer.matches(secondMac, 157));
+}
+
+static void testDualIdlePendingBa() {
+    constexpr auto grace = MwxAwdlPeer::Slot::stickyGraceUS;
+    for (bool reply : {false, true}) {
+        DualFixture f(true);
+        auto &sc = f.sc;
+        f.install();
+        auto &v = sc.sc_offchan;
+        auto &rx = sc.sc_awdl_second.rxBa[7];
+        rx.pending = !reply;
+        rx.active = rx.responsePending = reply;
+        v.llwGeneration = 0;
+        // A serviceable agreement and recent traffic both protect the slot.
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        v.sessionMode = MtkAwdl::SessionMode::Discovery;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace;
+        sc.sc_awdl_second.lastDataRxUS = now;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace - 1;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        ++now;
+        assert(mwx_awdl_second_idle(&sc, now));
+        // Recheck the binding if it returns before the queued work runs.
+        v.llwGeneration = 18;
+        mwx_awdl_peer_task(&sc);
+        assert(sc.sc_awdl_second.active && !sent);
+        v.llwGeneration = 0;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        now += grace;
+        mwx_awdl_peer_task(&sc);
+        assert(!sc.sc_awdl_second.staMayExist && !rx.pending && !rx.responsePending);
+        assert(sc.sc_awdl_peer.ba.active() && sent == 1);
+    }
+}
+
+static void testDualFallback() {
+    DualFixture f(true);
+    auto &sc = f.sc;
+    f.queue();
+    rejectAt = 1;
+    mwx_awdl_peer_task(&sc);
+    assert(!sc.sc_awdl_second.staMayExist && sc.sc_awdl_second_retry_us > now);
+    assert(sc.sc_awdl_peer.ba.active() && sc.sc_awdl_completions.secondErrors == 1);
+    now += MwxAwdlPeer::Slot::stickyGraceUS;
+    mwx_awdl_request_peer(&sc, secondMac, 157);
+    assert(sc.sc_awdl_peer_requested_channel == 157 && !sc.sc_awdl_second_request);
+    mwx_awdl_peer_task(&sc);
+    assert(sc.sc_awdl_peer.matches(secondMac, 157) && !sc.sc_awdl_second.active);
+    rejectAt = 0;
+
+    // At the deadline the owner can retry the secondary without evicting LLW.
+    DualFixture retry(true);
+    auto &next = retry.sc;
+    retry.queue();
+    rejectAt = 1;
+    mwx_awdl_peer_task(&next);
+    assert(sent == 2 && !next.sc_awdl_second.staMayExist);
+    rejectAt = 0;
+    now += awdlPeerRetryUS;
+    retry.queue();
+    mwx_awdl_peer_task(&next);
+    assert(next.sc_awdl_second.matches(secondMac, 157) && next.sc_awdl_peer.ba.active());
+    assert(next.sc_awdl_peer.matchesPeer(next.sc_offchan.llwPeer));
+    assert(!next.sc_awdl_completions.peerWcidEvicts && sent == 4);
+}
+
+static void testDualDeleteBackoff() {
+    for (bool shutdown : {false, true}) {
+        DualFixture f;
+        auto &sc = f.sc;
+        f.install();
+        sc.sc_awdl_width = {CMD_CBW_40MHZ, 159};
+        auto retune = [&]() {
+            mwx_awdl_request_peer(&sc, sc.sc_awdl_peer.mac, 157);
+            mwx_awdl_peer_task(&sc);
+        };
+        rejectAt = 1;
+        retune();
+        assert(sent == 1 && sc.sc_awdl_second.staMayExist && !mwx_awdl_retry_pending(&sc));
+        rejectAt = 0;
+        now += awdlPeerRetryUS - 1;
+        retune();
+        assert(sent == 1 && sc.sc_awdl_second.staMayExist && !sc.sc_awdl_peer_busy);
+        assert(sc.sc_awdl_peer.ba.active() && sc.sc_awdl_peer.width.mhz() == 80);
+        if (shutdown) {
+            assert(!mwx_awdl_peer_shutdown(&sc, true, true, 1));
+            assert(!sc.sc_awdl_dev_active && !sc.sc_awdl_peer.bssMayExist);
+        } else {
+            ++now;
+            retune();
+            assert(sc.sc_awdl_peer.ba.active() && sc.sc_awdl_peer.width.mhz() == 40);
+        }
+        assert(!sc.sc_awdl_second.staMayExist && sent == 4);
+        assert(requests[1][1] == MwxAwdlPeer::secondWcid);
+    }
+}
+
+static void testDualShutdown() {
+    DualFixture f;
+    auto &sc = f.sc;
+    f.install();
+    failAt = 1;
+    assert(mwx_awdl_peer_shutdown(&sc, true, true, 1) == ETIMEDOUT);
+    assert(!sc.sc_awdl_peer.active && !sc.sc_awdl_second.active && sc.sc_awdl_dev_active);
+    assert(sc.sc_awdl_second.staMayExist && sc.sc_awdl_peer.staMayExist && sc.sc_awdl_peer.bssMayExist);
+    assert(mwx_awdl_peer_shutdown(&sc, true, true, 1) == EAGAIN && sent == 1);
+    now += awdlPeerRetryUS;
+    assert(!mwx_awdl_peer_shutdown(&sc, true, true, 1) && sent == 4);
+    assert(requests[1][1] == MwxAwdlPeer::secondWcid && requests[2][1] == MwxAwdlPeer::wcid);
+    assert(requests[3].size() == sizeof(MwxAwdlPeer::BssRequest) && !sc.sc_awdl_dev_active);
+    assert(!sc.sc_awdl_peer_busy && !sc.sc_awdl_peer.staMayExist);
+    failAt = 0;
+}
+}
+
 int main() {
+    testStationAccounting();
+    testConcurrentAdmission();
+    testConcurrentCancellation();
+    testConcurrentRecovery();
+    testDualAdmission();
+    testDualStations();
+    testDualRetune();
+    testDualCancellation();
+    testDualFailure();
+    testDualShutdown();
+    testDualRetirement();
+    testDualIdlePendingBa();
+    testDualFallback();
+    testDualDeleteBackoff();
+    testStalePeerRequest();
     testOffchannelPeerInstallAndPendingRxBa();
     testBssHeTimeout();
     testHeTransactions();
