@@ -338,6 +338,7 @@ struct AnnouncementCompletions {
     uint8_t peerBw = 20;
     uint8_t radioBw = 20;
     uint8_t awayBw = 20;
+    uint8_t standaloneChannel = 0;
     bool peerFixedBa = false;
     PeerTxStatus peerTxStatus;
     uint16_t peerWcid = 0;

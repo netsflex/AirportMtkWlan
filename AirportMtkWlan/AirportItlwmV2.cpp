@@ -2556,19 +2556,21 @@ void AirportItlwm::observeAwdlAction(mbuf_t packet, uint32_t channel, int32_t rs
     IOLockUnlock(awdlRegistrationLock);
 }
 
-void mtkAwdlObserveData(IOEthernetController *owner, mbuf_t packet, uint32_t channel, bool batch, uint64_t rxTimeUS)
+void mtkAwdlObserveData(IOEthernetController *owner, mbuf_t packet, uint32_t channel, bool batch,
+                        uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *timing, bool *llwEnqueued)
 {
     if (auto *controller = OSDynamicCast(AirportItlwm, owner))
-        controller->observeAwdlData(packet, channel, batch, rxTimeUS);
+        controller->observeAwdlData(packet, channel, batch, rxTimeUS, timing, llwEnqueued);
 }
 
-void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel, bool batch, uint64_t rxTimeUS)
+void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel, bool batch,
+                                  uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *timing, bool *llwEnqueued)
 {
     if (!_fWorkloop || !_fWorkloop->inGate() || !awdlRegistrationLock ||
         !IOLockTryLock(awdlRegistrationLock))
         return;
     if (mtk_awdl_diagnostics_enabled() && fAwdlIf && !fAwdlIf->isInactive())
-        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel, batch, rxTimeUS);
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel, batch, rxTimeUS, timing, llwEnqueued);
     IOLockUnlock(awdlRegistrationLock);
 }
 

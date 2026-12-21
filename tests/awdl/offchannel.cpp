@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <functional>
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -23,6 +24,7 @@ using std::min;
 #define __MAC_26_0 260000
 #endif
 enum { MWX_HW_MT7922 = 1, MWX_HW_MT7921 = 99, IEEE80211_M_STA = 2, IEEE80211_S_RUN = 3,
+       IEEE80211_S_INIT = 0, IEEE80211_S_SCAN = 1, IFF_UP = 2,
        IFF_RUNNING = 1, LINK_STATE_UP = 1, IEEE80211_CHAN_5GHZ = 1,
        IEEE80211_CHAN_DFS = 2, IEEE80211_CHAN_PASSIVE = 4, MWX_FLAG_SCANNING = 1, MWX_FLAG_BGSCAN = 2 };
 struct ieee80211_channel { int ic_freq, ic_flags; };
@@ -33,6 +35,8 @@ struct Ic {
     int ic_state = IEEE80211_S_RUN, ic_opmode = IEEE80211_M_STA;
     If ic_if;
     bool ic_wcl_scan_requested = false;
+    bool ic_wcl_scan_idle = false, ic_wcl_scan_active = false;
+    bool ic_wcl_join_requested = false, ic_wcl_mac_reconfig = false;
     Node *ic_bss;
     ieee80211_channel ic_channels[256]{}, *ic_ibss_chan;
 };
@@ -47,6 +51,13 @@ struct mwx_softc {
     int sc_stopping = 0;
     uint64_t sc_awdl_peer_retry_us = 0, sc_offchan_late_until[16]{};
     bool sc_awdl_want_dev = true;
+    bool sc_awdl_standalone_enabled = true, sc_awdl_standalone_busy = false;
+    bool sc_dma_resetting = false;
+    uint32_t sc_scan_gen = 0, sc_assoc_gen = 0, sc_awdl_standalone_gen = 0;
+    uint64_t sc_awdl_standalone_retry_us = 0;
+    uint8_t sc_awdl_standalone_chan = 0, sc_awdl_radio_primary = 0;
+    struct { uint8_t code, center; } sc_awdl_radio_width{};
+    int sc_nswq = 0, sc_offchan_task = 0;
     struct { struct { struct { unsigned inFlight; } tx; } llw; } sc_awdl_peer{};
     uint32_t sc_offchan_filter_bits = 0;
     uint16_t sc_offchan_late_mask = 0;
@@ -79,6 +90,7 @@ struct Simulation {
     bool pmAck = true, noAck = false, preempt = false;
     std::vector<int> errors, timing, channels;
     std::vector<Command> commands;
+    std::function<void(mwx_softc *, int)> duringTune;
 };
 static Simulation sim;
 uint64_t mwx_now_us() { return sim.now; }
@@ -101,7 +113,15 @@ int mwx_mcu_wait_resp_int(mwx_softc *, int, int seq, uint32_t *, bool reset, int
     sim.now += error == ETIMEDOUT ? 500000 : sim.moveUS;
     return error;
 }
-int mwx_awdl_send_command(mwx_softc *, int, void *, size_t, const char *) { assert(false); return 1; }
+int mwx_awdl_send_command(mwx_softc *sc, int cmd, void *data, size_t n, const char *step) {
+    assert(sc->sc_awdl_standalone_busy && !strcmp(step, "standalone-channel"));
+    int seq;
+    mwx_mcu_send_msg(sc, cmd, data, n, &seq);
+    if (sim.duringTune) sim.duringTune(sc, seq);
+    return unsigned(seq) <= sim.errors.size() ? sim.errors[seq-1] : 0;
+}
+static bool mwx_awdl_retry_pending(mwx_softc *sc) { return sim.now < sc->sc_awdl_peer_retry_us; }
+static void task_add(int, int *task) { ++*task; }
 int mwx_mcu_send_wait(mwx_softc *, int, void *, size_t) { assert(false); return 1; }
 int mwx_send_null_pm(mwx_softc *sc, int pm) {
     assert(bool(pm) == sc->sc_offchan_tag_pm);
@@ -548,7 +568,119 @@ static void command(unsigned n, int cmd, unsigned primary, unsigned center, unsi
     assert(c.bytes[3] == 2 && c.bytes[4] == (path ? 3 : 2) && c.bytes[5] == (path ? 0 : 9));
     assert(c.bytes[10] == (primary <= 14 ? 0 : 1) && c.bytes[17] == width && c.bytes[18] == center);
 }
+static void standalone() {
+    auto idle = [](mwx_softc &sc) {
+        sim = {};
+        sc.sc_awdl_dev_active = sc.sc_awdl_want_dev = false;
+        sc.sc_ic.ic_if.if_flags |= IFF_UP;
+        sc.sc_ic.ic_if.if_link_state = 0;
+        sc.sc_ic.ic_bss = nullptr;
+        sc.sc_ns_state = sc.sc_ic.ic_state = IEEE80211_S_SCAN;
+        sc.sc_ic.ic_wcl_scan_idle = sc.sc_ic.ic_wcl_scan_active = true;
+        for (int ch : {36,40,44,48,149,153,157,161})
+            sc.sc_ic.ic_channels[ch] = {5000+5*ch, IEEE80211_CHAN_5GHZ};
+    };
+    mwx_softc sc;
+    idle(sc);
+    auto &ic = sc.sc_ic;
+    mwx_awdl_standalone_sync(&sc, false);
+    mwx_awdl_standalone_tune(&sc);
+    assert(!sc.sc_offchan_task && sim.commands.empty());
+    // A previous active scan leaves its probe type set even when WCL is idle.
+    mwx_awdl_standalone_sync(&sc, true);
+    assert(sc.sc_offchan_task == 1 && !mwx_awdl_standalone_channel(&sc));
+    mwx_awdl_standalone_tune(&sc);
+    assert(mwx_awdl_standalone_channel(&sc) == 149 && sim.commands.size() == 2);
+    assert(sim.commands[0].cmd == MCU_EXT_CMD_SET_RX_PATH && sim.commands[1].cmd == MCU_EXT_CMD_CHANNEL_SWITCH);
+    for (auto &cmd : sim.commands)
+        assert(cmd.bytes[0] == 149 && cmd.bytes[1] == 155 && cmd.bytes[2] == CMD_CBW_80MHZ &&
+               cmd.bytes[5] == CH_SWITCH_NORMAL);
+    assert(!sim.nulls[0] && !sim.nulls[1] && !ic.ic_ibss_chan && !mwx_offchan_ready(&sc));
+    mwx_awdl_standalone_sync(&sc, true);
+    mwx_awdl_standalone_tune(&sc);
+    assert(sc.sc_offchan_task == 1 && sim.commands.size() == 2);
+    ic.ic_wcl_scan_requested = true;
+    assert(!mwx_awdl_standalone_channel(&sc));
+    mwx_awdl_standalone_sync(&sc, true);
+    assert(!sc.sc_awdl_standalone_chan && sim.rf == sim.savedFilter);
+    ic.ic_wcl_scan_requested = false;
+    for (auto flag : {MWX_FLAG_SCANNING, MWX_FLAG_BGSCAN}) {
+        sc.sc_flags = flag;
+        assert(!mwx_awdl_standalone_idle(&sc));
+    }
+    sc.sc_flags = 0;
+    for (auto *block : {&ic.ic_wcl_join_requested, &ic.ic_wcl_mac_reconfig,
+                        &sc.sc_suspended, &sc.sc_sys_suspended, &sc.sc_resetting, &sc.sc_dma_resetting,
+                        &sc.sc_detaching, &sc.sc_offchan_bgscan, &sc.sc_hard_reset}) {
+        *block = true;
+        assert(!mwx_awdl_standalone_idle(&sc));
+        *block = false;
+    }
+    ic.ic_wcl_scan_idle = false;
+    assert(!mwx_awdl_standalone_idle(&sc));
+    sc.sc_ns_state = IEEE80211_S_INIT;
+    assert(!mwx_awdl_standalone_idle(&sc));
+    ic.ic_state = IEEE80211_S_INIT;
+    sc.sc_offchan.enabled = false;
+    memcpy(sc.sc_alpha2,"JP",3);
+    mwx_awdl_standalone_tune(&sc);
+    assert(mwx_awdl_standalone_channel(&sc) == 44 && sc.sc_awdl_radio_width.center == 42);
+    mwx_awdl_standalone_sync(&sc, false);
+    assert(!sc.sc_awdl_standalone_chan && sim.rf == sim.savedFilter);
+    ic.ic_channels[44].ic_flags |= IEEE80211_CHAN_PASSIVE;
+    mwx_awdl_standalone_sync(&sc, true);
+    mwx_awdl_standalone_tune(&sc);
+    assert(mwx_awdl_standalone_channel(&sc) == 6 && sc.sc_awdl_radio_width.code == CMD_CBW_20MHZ);
+    mwx_awdl_standalone_leave(&sc);
+    sc.sc_awdl_standalone_enabled = false;
+    assert(!mwx_awdl_standalone_idle(&sc));
+
+    for (int step : {1,2}) {
+        for (int event = 0; event < 7; ++event) {
+            mwx_softc t;
+            idle(t);
+            sim.duringTune = [step,event](mwx_softc *s, int seq) {
+                if (seq != step) return;
+                switch (event) {
+                    case 0: s->sc_ic.ic_wcl_scan_requested = true; break;
+                    case 1: s->sc_ic.ic_wcl_join_requested = true; break;
+                    case 2: ++s->sc_scan_gen; break;
+                    case 3: ++s->sc_assoc_gen; break;
+                    case 4: memcpy(s->sc_alpha2,"JP",3); break;
+                    case 5: mwx_awdl_standalone_sync(s,false); mwx_awdl_standalone_sync(s,true); break;
+                    case 6: s->sc_suspended = true; break;
+                }
+            };
+            mwx_awdl_standalone_tune(&t);
+            assert(sim.commands.size() == unsigned(step) && !t.sc_awdl_standalone_busy &&
+                   !t.sc_awdl_standalone_chan && !t.sc_offchan_filter_bits && sim.timing.empty());
+            assert(sim.rf == (t.sc_suspended ? 0 : sim.savedFilter));
+        }
+        mwx_softc failed;
+        idle(failed);
+        sim.errors.resize(step);
+        sim.errors.back() = EIO;
+        mwx_awdl_standalone_tune(&failed);
+        mwx_awdl_standalone_sync(&failed,true);
+        assert(!failed.sc_offchan_task && !failed.sc_awdl_standalone_chan && sim.rf == sim.savedFilter);
+        sim.now += 500000;
+        mwx_awdl_standalone_sync(&failed,true);
+        assert(failed.sc_offchan_task == 1);
+    }
+    // An associated STA and a real visit must never schedule standalone commands.
+    sim = {};
+    mwx_softc linked;
+    linked.sc_ic.ic_if.if_flags |= IFF_UP;
+    for (auto phase : {Phase::Home,Phase::Entering,Phase::Away,Phase::Leaving}) {
+        linked.sc_offchan.phase = phase;
+        mwx_awdl_standalone_sync(&linked,true);
+        mwx_awdl_standalone_tune(&linked);
+        assert(!linked.sc_offchan_task && sim.commands.empty() && linked.sc_offchan.home == 157);
+    }
+}
+
 int main() {
+    standalone();
     visitAccounting();
     schedule();
     adaptivePacing();

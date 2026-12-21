@@ -112,6 +112,8 @@ struct MtkAWDLInterface : IO80211SkywalkInterface {
     LLWSetup llwSetup{};
     LLWFlows llwFlows{};
     uint8_t llwBinding[6]{};
+    unsigned handoffResets = 0;
+    void resetLLWRxHandoff() { ++handoffResets; }
     struct Loop { bool inGate() const { return true; } } gate, *workLoop=&gate;
     struct Config {
         struct { int set(apple80211_peer_cache_control *) { return 0; } } peerCache;
@@ -202,10 +204,13 @@ static void testControl() {
     assert(iface.peerCache.live==2);
     timeUS+=60000000;
     iface.bind(a,true);
+    iface.bind(a,true);
+    assert(iface.handoffResets == 1);
     auto &flows=iface.llwFlows;
     memcpy(flows.entries[0].peer,a.bytes,6); flows.entries[0].sent=timeUS;
     memcpy(flows.entries[1].peer,b.bytes,6); flows.entries[1].sent=timeUS;
     iface.bind(a,false);
+    assert(iface.handoffResets == 2);
     assert(!iface.llwSetup.enabled && !flows.entries[0].sent && flows.entries[1].sent);
     assert(iface.peerCache.live==2 && !iface.peerCache.depth);
 

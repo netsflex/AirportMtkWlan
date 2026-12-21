@@ -260,6 +260,7 @@ IOReturn MtkAWDLInterface::setLLW_PARAMS(apple80211_llw_params *data)
         if (peerControlEnabled && workLoop && workLoop->inGate()) {
             const bool enabled = llwSetup.enabled && MtkAwdl::electionAddress(llwSetup.paramPeer);
             if (!enabled || memcmp(llwBinding, llwSetup.paramPeer, 6)) {
+                resetLLWRxHandoff();
                 if (MtkAwdl::electionAddress(llwBinding)) {
                     llwFlows.forgetPeer(llwBinding);
                 }
@@ -1849,10 +1850,18 @@ void MtkAWDLInterface::publishLLWSetup(const MtkAwdl::AnnouncementCompletions &c
     setProperty("MtkLLWBa7",text);
 }
 
+void MtkAWDLInterface::resetLLWRxHandoff()
+{
+    if (auto *controller = OSDynamicCast(AirportItlwm, getProvider()))
+        if (auto *hal = OSDynamicCast(MtkMwx, controller->fHalService))
+            hal->resetLLWRxHandoff();
+}
+
 void MtkAWDLInterface::resetPeerControl()
 {
     peerCache.reset();
     unicastMI.reset();
+    resetLLWRxHandoff();
     memset(llwBinding, 0, sizeof(llwBinding));
 }
 
@@ -1976,6 +1985,10 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     lastCompletions.offchan = counts.offchan;
     lastCompletions.offchan2g = counts.offchan2g;
     lastCompletions.visitsAvailable = counts.visitsAvailable;
+    if (counts.standaloneChannel != lastCompletions.standaloneChannel) {
+        lastCompletions.standaloneChannel = counts.standaloneChannel;
+        setProperty("MtkAwdlStandaloneChannel", counts.standaloneChannel, 32);
+    }
     const bool regChanged = lastCompletions.ch149Allowed != counts.ch149Allowed ||
         lastCompletions.ch44Allowed != counts.ch44Allowed ||
         lastCompletions.ch6Allowed != counts.ch6Allowed;
@@ -2606,6 +2619,7 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
         llwAudit.flushed += llwQueued;
         llwQueued = 0;
         llwFlows.clear();
+        resetLLWRxHandoff();
         urgentChannel = 0;
         urgentUntil = 0;
         heldVisit = {};
@@ -3403,7 +3417,8 @@ void MtkAWDLInterface::flushRxBatch()
     }
 }
 
-void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, uint64_t rxTimeUS)
+void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch,
+                                   uint64_t rxTimeUS, MtkAwdl::LLWRxTiming *timing, bool *llwEnqueued)
 {
     if (!mbuf)
         return;
@@ -3474,7 +3489,12 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, ui
             if (snap) ++llwSnapRx;
             else ++llwAppleRx;
             if (frame[1] & 0x80) ++llwHT;
-            llw->receive(view);
+            // The HAL preserves the original arrival time across reorder releases.
+            auto *sample = timing ? timing->packet(rxTimeUS, view.source, view.wifiSequence,
+                frame[0] == 0x88 ? frame[24] & 15 : 16, (frame[1] & 8) != 0) : nullptr;
+            if (sample) sample->readyUS = clockUS();
+            if (llw->receive(view, sample ? &sample->enqueueUS : nullptr) && llwEnqueued)
+                *llwEnqueued = true;
         }
         return;
     }
@@ -3709,6 +3729,7 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     setProperty("MtkAwdlTargetSchedules", UInt64(0), 32);
     setProperty("MtkAwdlMIServiceRecordStatus", "waiting for native template");
     setProperty("MtkAwdlInfraChannel", UInt64(0), 32);
+    setProperty("MtkAwdlStandaloneChannel", UInt64(0), 32);
     setProperty("MtkAwdlActiveChannel", UInt64(0), 32);
     setProperty("MtkAwdlRadioSyncActive", false);
     setProperty("MtkAwdlNativeKeepalives", UInt64(0), 32);
@@ -3771,7 +3792,7 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         int mixed = 0;
         PE_parse_boot_argn("amtk_llw_mixed",&mixed,sizeof(mixed));
         llwMixed = mixed == 1;
-        setProperty("MtkLLWBuild", "peer-cache-v1-clean");
+        setProperty("MtkLLWBuild", GIT_COMMIT);
         llwLock = IOLockAlloc();
         if (llwLock)
             llwCall = thread_call_allocate_with_options(llwWorker, this, THREAD_CALL_PRIORITY_KERNEL,
