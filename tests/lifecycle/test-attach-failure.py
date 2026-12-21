@@ -20,7 +20,9 @@ checks = attach[attach.index("error = mwx_preinit(sc);"):]
 hal = function(driver, "bool\nMtkMwx::attach(IOPCIDevice *device)")
 finish = hal[hal.index('MWX_LOG("HAL attach pci_id='):]
 start = airport.index("if (!fHalService->attach(pciNub))")
-failure = airport[start:airport.index("\n    }", start) + 6]
+cleanup_start = airport.index("auto failStart = [&]")
+cleanup = airport[cleanup_start:airport.index("\n    };", cleanup_start) + 7]
+failure = airport[start:airport.index("attached = true;", start) + len("attached = true;")]
 bindings = "\n".join(function(service, signature) for signature in (
     "bool MtkHalService::\ninitWithController(",
     "void MtkHalService::\nreleaseController()",
@@ -37,6 +39,7 @@ source = r"""
 #define MWX_DEV_LOG(...) ((void)0)
 #define MWX_LOG(...) ((void)0)
 #define XYLog(...) ((void)0)
+#define AIRPORT_WCL 1
 #define IEEE80211_ADDR_EQ(a,b) (!memcmp(a,b,6))
 #define IEEE80211_IS_MULTICAST(a) ((a)[0] & 1)
 #define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p)=nullptr; } while (0)
@@ -85,7 +88,12 @@ struct Ref {
 using IOEthernetController = Ref;
 using IOWorkLoop = Ref;
 using IOCommandGate = Ref;
-int *lck_attr_alloc_init() { ++allocations; return new int; }
+int failLock = 0, lockAttempt = 0;
+int *lck_attr_alloc_init() {
+    if (++lockAttempt == failLock) return nullptr;
+    ++allocations;
+    return new int;
+}
 int *lck_grp_attr_alloc_init() { return lck_attr_alloc_init(); }
 int *lck_grp_alloc_init(const char *, int *) { return lck_attr_alloc_init(); }
 int *lck_mtx_alloc_init(int *, int *) { return lck_attr_alloc_init(); }
@@ -134,20 +142,60 @@ struct Hal : MtkHalService {
         queueOwned = true;
         """ + finish + r"""
 };
-struct Airport : super {
+struct Interface {
+    bool stopped = false, detached = false, released = false;
+    void stopWCL() { assert(!stopped); stopped = true; }
+    void detach(void *) { assert(!detached && !released); detached = true; }
+    void release() { assert(!released && !queueOwned); released = true; }
+};
+using AirportItlwmSkywalkInterface = Interface;
+struct IONetworkController : super {
+    void detachInterface(Interface *iface, bool sync) {
+        assert(sync);
+        iface->detach(this);
+    }
+};
+struct Airport : IONetworkController {
     Hal *fHalService;
     Pci *pciNub;
     void *provider = nullptr;
     explicit Airport(Hal *hal): fHalService(hal), pciNub(&hal->nub) {}
-    void releaseAll() { assert(!fHalService->controller && !allocations); }
-    bool start() {
+    Interface skywalk, bsd;
+    Interface *fNetIf = nullptr, *bsdInterface = nullptr;
+    bool timersStopped = false, interfaceDetached = false;
+    void stopControllerTimers() { assert(!timersStopped); timersStopped = true; }
+    void detachInterface(Interface *iface, bool sync) {
+        assert(iface == &skywalk && skywalk.stopped && timersStopped && sync);
+        if (bsdInterface) assert(bsd.detached && !bsd.released);
+        interfaceDetached = true;
+        iface->detach(this);
+    }
+    void releaseAll() { assert(!fHalService->controller && !allocations && timersStopped); }
+    bool start(int stage = -1) {
+        bool bound = true, attached = false;
+        bool serviceAttached = false, interfaceAttached = false;
+        """ + cleanup + r"""
         """ + failure + r"""
-        return true;
+        if (stage < 0) return true;
+        if (stage >= 1) fNetIf = &skywalk;
+        serviceAttached = stage >= 2;
+        interfaceAttached = stage >= 3;
+        if (stage >= 4) bsdInterface = &bsd;
+        return failStart();
     }
 };
 int main() {
     Hal hal;
     Ref loop;
+    for (failLock = 1; failLock <= 4; ++failLock) {
+        Ref controller, gate;
+        lockAttempt = 0;
+        assert(!hal.initWithController(&controller, &loop, &gate));
+        assert(!allocations && !hal.controller);
+        hal.releaseController();
+        assert(controller.refs == 1 && gate.refs == 1 && loop.refs == 1);
+    }
+    failLock = 0;
     struct Case { int result; bool firmware; unsigned char address; };
     const Case cases[] = {{ETIMEDOUT, false, 0}, {EIO, true, 2}, {0, false, 2},
                           {0, true, 0}, {0, true, 1}, {0, true, 255}};
@@ -167,6 +215,21 @@ int main() {
     preinitResult = 0;
     loaded = true;
     firstByte = 2;
+    for (int stage = 0; stage <= 4; ++stage) {
+        int before = detaches;
+        assert(hal.initWithController(&controller, &loop, &gate));
+        assert(!hal.initWithController(&controller, &loop, &gate));
+        Airport airport(&hal);
+        assert(!airport.start(stage));
+        assert(airport.skywalk.stopped == (stage >= 1));
+        assert(airport.skywalk.released == (stage >= 1));
+        assert(airport.skywalk.detached == (stage >= 2));
+        assert(airport.interfaceDetached == (stage >= 3));
+        assert(airport.bsd.detached == (stage >= 4) && airport.bsd.released == (stage >= 4));
+        assert(!airport.bsdInterface && !airport.fNetIf);
+        assert(detaches == before + 1 && !queueOwned);
+        assert(controller.refs == 1 && gate.refs == 1 && loop.refs == 1 && !allocations);
+    }
     assert(hal.initWithController(&controller, &loop, &gate));
     assert(Airport(&hal).start() && queueOwned && allocations == 4);
     assert(!hal.com->sc_bootstrapping && hal.nub.attached);

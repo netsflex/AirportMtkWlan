@@ -57,6 +57,8 @@ TAILQ_HEAD(task_list, task);
 extern struct taskq *const systq;
 
 bool taskq_init();
+/* Stop a private queue and systq together only when both are idle. */
+bool taskq_try_stop_with_system(struct taskq *);
 /* Reject submissions and discard queued tasks. True once all callbacks have drained. */
 bool taskq_stop(struct taskq *);
 void taskq_quiesce(struct taskq *);

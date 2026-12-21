@@ -16,12 +16,10 @@
 #define super IOService
 OSDefineMetaClassAndStructors(IOPCIEDeviceWrapper, IOService);
 
-#define  PCI_MSI_FLAGS        2    /* Message Control */
 #define  PCI_CAP_ID_MSI        0x05    /* Message Signalled Interrupts */
 #define  PCI_MSIX_FLAGS        2    /* Message Control */
 #define  PCI_CAP_ID_MSIX    0x11    /* MSI-X */
 #define  PCI_MSIX_FLAGS_ENABLE    0x8000    /* MSI-X enable */
-#define  PCI_MSI_FLAGS_ENABLE    0x0001    /* MSI feature enabled */
 
 static IOPMPowerState powerStateArray[2] =
 {
@@ -39,7 +37,7 @@ static void pciMsiXClearAndSet(IOPCIDevice *device, UInt8 msixCap, UInt16 clear,
     device->configWrite16(msixCap + PCI_MSIX_FLAGS, ctrl);
 }
 
-extern IOWorkLoop *_fWorkloop;
+extern IO80211WorkQueue *_fWorkloop;
 
 IOWorkLoop *IOPCIEDeviceWrapper::getWorkLoop() const
 {
@@ -66,6 +64,8 @@ probe(IOService *provider, SInt32 *score)
         isMatch = true;
         if (!fHalService)
             fHalService = new MtkMwx;
+        if (!fHalService)
+            return NULL;
     }
     if (isMatch) {
         XYLog("%s Found\n", __FUNCTION__);
@@ -96,14 +96,19 @@ bool IOPCIEDeviceWrapper::
 start(IOService *provider)
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
+    // Both the work queue and the net80211 task queue are singletons.
+    if (_fWorkloop)
+        return false;
+    _fWorkloop = IO80211WorkQueue::workQueue();
     if (!_fWorkloop)
-        _fWorkloop = IO80211WorkQueue::workQueue();
+        return false;
     if (!super::start(provider)) {
+        OSSafeReleaseNULL(_fWorkloop);
         return false;
     }
     IOLog("%s::super start succeed\n", getName());
     UInt8 builtIn = 0;
-    setProperty("built-in", OSData::withBytes(&builtIn, sizeof(builtIn)));
+    setProperty("built-in", &builtIn, sizeof(builtIn));
     PMinit();
     registerPowerDriver(this, powerStateArray, 2);
     provider->joinPMtree(this);
@@ -158,6 +163,13 @@ stop(IOService *provider)
         _fWorkloop = NULL;
     }
     super::stop(provider);
+}
+
+void IOPCIEDeviceWrapper::free()
+{
+    // The controller drops its probe reference separately.
+    OSSafeReleaseNULL(fHalService);
+    super::free();
 }
 
 IOReturn IOPCIEDeviceWrapper::

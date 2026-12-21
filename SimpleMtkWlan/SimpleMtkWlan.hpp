@@ -91,6 +91,7 @@ public:
     virtual IOReturn setWakeOnMagicPacket( bool active ) override;
     
     void releaseAll();
+    void stopWatchdog();
     void joinSSID(const char *ssid, const char *pwd);
     void associateSSID(const char *ssid, const char *pwd);
     void watchdogAction(IOTimerEventSource *timer);
@@ -111,7 +112,6 @@ public:
     IOInterruptEventSource* fInterrupt;
     IOTimerEventSource *watchdogTimer;
     IOPCIDevice *pciNub;
-    IONetworkStats *fpNetStats;
     IOEthernetInterface *fNetIf;
     IOWorkLoop *fWatchdogWorkLoop;
     MtkHalService *fHalService;
