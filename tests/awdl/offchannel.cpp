@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 #include <HAL/CountryLocale.hpp>
+#include <HAL/MtkAwdlTid6Trace.hpp>
 #include "MtkMwxOffchannel.hpp"
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
 #include <cstdio>
@@ -42,6 +43,7 @@ struct Ic {
 };
 struct mwx_softc {
     MwxOffchannel::State sc_offchan{};
+    MtkAwdl::Tid6Trace sc_tid6{};
     Ic sc_ic{};
     Node node{&sc_ic.ic_channels[157]};
     int sc_hwtype = MWX_HW_MT7922, sc_ns_state = IEEE80211_S_RUN, sc_flags = 0;
@@ -375,6 +377,277 @@ static void schedule() {
     v.slots[0] = 0; assert(!due());
     v.slots[0] = 157; assert(!due());
 }
+static void crossBandDrain() {
+    using namespace MwxOffchannel;
+    constexpr uint64_t start = 18 * MtkAwdl::visitPeriodUS;
+    constexpr uint64_t dueUS = start - 26000;
+    auto setup = [](mwx_softc &sc) {
+        sim = {};
+        sim.now = dueUS - HomeDrain::maxLeadUS;
+        sc.sc_ic.ic_channels[1] = {2412, 0};
+        sc.node.ni_chan = &sc.sc_ic.ic_channels[1];
+        auto &v = sc.sc_offchan;
+        v.home = 1;
+        v.normalSwitch = true;
+        v.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+        v.peer = {0, start + 2000000, 65536, 0xc4c4, 149, 0, 80};
+    };
+    Visit next{};
+    mwx_softc sc;
+    setup(sc);
+    auto &v = sc.sc_offchan;
+    auto &d = v.drain;
+    auto due = [&] { return mwx_offchan_due(&sc, next); };
+    // A fresh association does not give up airtime until there is
+    // evidence of slow completions. A long tail is bounded at 10 ms.
+    assert(!due() && !d.holdUntil && !d.leadUS);
+    d.adjust(2000);
+    assert(!d.leadUS);
+    d.adjust(4000);
+    assert(d.leadUS == 2000);
+    d.adjust(0);
+    assert(!d.leadUS);
+    d.adjust(50000);
+    assert(d.leadUS == HomeDrain::maxLeadUS);
+    --sim.now;
+    assert(!due() && !d.holding(sim.now));
+    Txwi llw{}, shared{};
+    assign(&sc, &llw, MwxAwdlTx::Data);
+    llw.mt_llw_flags = LLWVisitTx::home;
+    ++d.llwInFlight;
+    assign(&sc, &shared, MwxAwdlTx::SharedData);
+    ++sim.now;
+    assert(!due() && d.holding(sim.now) && !d.waiting);
+    assert(d.early == 1 && d.preBusy == 1);
+    const auto limit = d.holdUntil;
+    sim.now = dueUS;
+    assert(!due() && d.waiting && d.pending == 1);
+    // Both lanes drain at home. No PM frame or infrastructure queue
+    // suspension is needed while firmware still owns the descriptors.
+    sim.now += 4000;
+    release(&sc, &shared);
+    assert(!sc.sc_offchan_task && !due() && d.holdUntil == limit);
+    sim.now += 3000;
+    assert(v.physical() == 1 && !sc.sc_ic.ic_if.if_snd && !sim.nulls[1]);
+    release(&sc, &llw);
+    assert(sc.sc_offchan_task == 1 && !d.llwInFlight && d.holding(sim.now));
+    assert(due() && next.txStartUS == start && d.drained == 1 && d.armed == 1);
+    assert(d.leadUS == HomeDrain::maxLeadUS);
+    MwxVisitRadio radio{&sc};
+    sc.sc_tid6.enabled = true;
+    v.visit(radio, {1, 0, 1}, next, {149, CMD_CBW_80MHZ, 155});
+    assert(sc.sc_tid6.data.radioSerial == 4);
+    auto &rf = sc.sc_tid6.data.radio;
+    assert(rf[0].phase == uint8_t(Phase::Entering) && rf[0].home == 1 && rf[0].away == 149);
+    assert(rf[1].phase == uint8_t(Phase::Away) && rf[1].enters == 1);
+    assert(rf[2].phase == uint8_t(Phase::Leaving) && rf[3].phase == uint8_t(Phase::Home));
+    assert(rf[0].timeUS < rf[1].timeUS && rf[1].timeUS < rf[2].timeUS && rf[2].timeUS < rf[3].timeUS);
+    assert(v.enters == 1 && v.returns == 1 && !v.fails && !d.hardWait && !d.holdUntil);
+    assert(sim.nulls[1] == 1 && sim.nulls[0] == 1 && !sc.sc_ic.ic_if.if_snd);
+
+    // No completion: the timer eventually hands off to the final drain.
+    // A real timeout must never issue PM=1 or move with data outstanding.
+    mwx_softc stuck;
+    setup(stuck);
+    auto &s = stuck.sc_offchan;
+    sim.now = dueUS;
+    Txwi group{};
+    assign(&stuck, &group, MwxAwdlTx::GroupData);
+    assert(!mwx_offchan_due(&stuck, next));
+    for (unsigned i = 1; i < 10; ++i) {
+        sim.now = dueUS + i * 1000;
+        assert(!mwx_offchan_due(&stuck, next) && s.drain.holding(sim.now));
+    }
+    sim.now = dueUS + HomeDrain::extraUS;
+    assert(mwx_offchan_due(&stuck, next) && s.drain.expired == 1);
+    assert(s.drain.leadUS == HomeDrain::maxLeadUS);
+    MwxVisitRadio blocked{&stuck};
+    stuck.sc_tid6.enabled = true;
+    s.visit(blocked, {1, 0, 1}, next);
+    assert(stuck.sc_tid6.data.radioSerial == 2);
+    assert(stuck.sc_tid6.data.radio[0].phase == uint8_t(Phase::Entering));
+    assert(stuck.sc_tid6.data.radio[1].phase == uint8_t(Phase::Home));
+    assert(s.lastErr == EBUSY && s.drain.hardBusy == 1 && s.drain.busyOther == 1);
+    assert(!s.drain.busyLlw && !s.drain.busyShared && !s.drain.holdUntil);
+    assert(!sim.nulls[1] && sim.commands.empty() && s.retryAfter == sim.now + 25000);
+    release(&stuck, &group);
+    assert(!stuck.sc_offchan_task && !mwx_offchan_due(&stuck, next) && !s.drain.holdUntil);
+    sim.now = s.retryAfter - HomeDrain::maxLeadUS;
+    assert(!mwx_offchan_due(&stuck, next) && s.drain.holding(sim.now));
+    sim.now = s.retryAfter;
+    assert(mwx_offchan_due(&stuck, next) && s.drain.leadUS == 8000);
+    assert(mwx_offchan_due(&stuck, next) && s.drain.leadUS == 8000);
+    s.visit(blocked, {1, 0, 1}, next, {149, CMD_CBW_80MHZ, 155});
+    assert(s.enters == 1 && s.returns == 1 && s.fails == 1);
+    assert(s.drain.leadUS == 8000 && !s.drain.holdUntil);
+
+    // A short remaining run cannot afford a soft wait. A delayed worker
+    // cannot indefinitely extend the hold by re-evaluating the same plan.
+    mwx_softc late;
+    setup(late);
+    sim.now = start + MtkAwdl::visitPeriodUS - 31000;
+    late.sc_awdl_completions.dataInFlight = 1;
+    assert(mwx_offchan_due(&late, next) && late.sc_offchan.drain.expired == 1);
+    const auto until = late.sc_offchan.drain.holdUntil;
+    assert(until && !late.sc_offchan.drain.holding(until));
+    late.sc_offchan.peer.mask = 0xffff;
+    sim.now = until;
+    assert(mwx_offchan_due(&late, next) && !late.sc_offchan.drain.holding(sim.now));
+
+    // A scan, peer change, PM backoff, disabled sync, or invalid window
+    // immediately releases the gate. Discovery and other radios bypass it.
+    mwx_softc changed;
+    setup(changed);
+    auto &c = changed.sc_offchan;
+    c.drain.leadUS = HomeDrain::maxLeadUS;
+    auto check = [&] { mwx_offchan_due(&changed, next); return c.drain.holding(sim.now); };
+    assert(check());
+    changed.sc_ic.ic_wcl_scan_requested = true;
+    assert(!check());
+    changed.sc_ic.ic_wcl_scan_requested = false;
+    c.retryAfter = dueUS + 1;
+    assert(!check());
+    c.retryAfter = 0;
+    c.homeSince = dueUS - 59999;
+    assert(!check());
+    --c.homeSince;
+    assert(check());
+    c.setOwner(changed.sc_awdl_mac);
+    assert(!c.drain.holdUntil && check());
+    c.syncEnabled = false;
+    assert(!check());
+    c.syncEnabled = true;
+    c.paused = true;
+    assert(!check());
+    c.paused = false;
+    c.normalSwitch = false;
+    assert(!check());
+    c.normalSwitch = true;
+    c.sessionMode = MtkAwdl::SessionMode::Discovery;
+    assert(!check());
+    c.sessionMode = MtkAwdl::SessionMode::HomeSession;
+    assert(!check());
+    c.peer.supplemental = true;
+    assert(!check()); // HomeSession defaults to a 100 ms home gap.
+    c.minHomeGapMs = 60;
+    assert(check());
+    changed.sc_hwtype = MWX_HW_MT7921;
+    assert(!check());
+    changed.sc_hwtype = MWX_HW_MT7922;
+    changed.sc_ic.ic_channels[149].ic_flags |= IEEE80211_CHAN_DFS;
+    assert(!check());
+    changed.sc_ic.ic_channels[149].ic_flags &= ~IEEE80211_CHAN_DFS;
+    c.peer.validUntilUS = dueUS;
+    assert(!check());
+    c.peer.validUntilUS = dueUS + 100000;
+    c.home = 157;
+    changed.node.ni_chan = &changed.sc_ic.ic_channels[157];
+    sim.now = start - MtkAwdl::visitLeadUS;
+    assert(mwx_offchan_due(&changed, next) && !c.drain.holdUntil);
+}
+static void jointResidence() {
+    using namespace MtkAwdl;
+    constexpr auto slot = visitPeriodUS;
+    mwx_softc sc;
+    auto &v = sc.sc_offchan;
+    sim = {};
+    sim.moveUS = 5500;
+    sc.sc_ic.ic_channels[1] = {2412, 0};
+    sc.node.ni_chan = &sc.sc_ic.ic_channels[1];
+    v.home = 1;
+    v.sessionMode = SessionMode::OffChannelSession;
+    v.minHomeGapMs = serviceHomeGapMs;
+    v.normalSwitch = true;
+    v.dataChannel = 149;
+    const uint16_t mask = JointVisits::choose(0xfeff, 0x0f0f, 0x0f0f);
+    // Keep both sides of the primary's gap and put the return margin
+    // after each four-entry media run.
+    assert((mask & 0x0280) == 0x0280 && (mask & 0x1f1f) == 0x1f1f);
+    v.peer = {0, 96 * slot, uint32_t(slot), mask, 149, uint16_t(~mask), 80};
+    v.peer.purpose = VisitPeerWindow::Purpose::Joint;
+    MwxOffchannel::Visit request{};
+    MwxVisitRadio radio{&sc};
+    for (unsigned i = 16; i < 80; ++i) {
+        const auto start = i * slot;
+        if (!v.peer.present(149, start) || v.peer.present(149, start - 1)) continue;
+        sim.now = start - v.entryLead(149);
+        assert(sim.now >= v.homeSince + serviceHomeGapMs * 1000);
+        sc.sc_ic.ic_wcl_scan_requested = true;
+        assert(!mwx_offchan_due(&sc, request));
+        sc.sc_ic.ic_wcl_scan_requested = false;
+        assert(mwx_offchan_due(&sc, request) && request.txStartUS == start);
+        const auto home = start + JointVisits::maxAway * slot;
+        assert(request.end + v.returnMarginUS == home);
+        v.visit(radio, {1,CMD_CBW_20MHZ,1}, request, {149,CMD_CBW_80MHZ,155});
+        assert(v.phase == Phase::Home && v.physical() == 1 && sim.now <= home);
+        assert(!mwx_offchan_due(&sc, request));
+    }
+    assert(v.enters == 8 && v.returns == 8 && v.peerVisits == 8 && !v.serviceVisits && !v.fails);
+    sim.now = v.peer.validUntilUS;
+    assert(!v.plan(sim.now).channel && !mwx_offchan_due(&sc, request));
+    // Recent traffic must not extend a sparse joint run into reserved home time.
+    v.phase = Phase::Away;
+    v.peer.validUntilUS = sim.now + 16 * slot;
+    v.peer.mask = 1;
+    v.peer.awayMask = 0;
+    v.away = v.lastAwayChannel = 149;
+    v.lastAwayData = sim.now;
+    assert(v.plan(sim.now).end == sim.now + slot - v.returnMarginUS);
+    assert(!v.plan(sim.now + slot).channel);
+}
+
+static void homeResidence() {
+    using Purpose = MtkAwdl::VisitPeerWindow::Purpose;
+    constexpr auto slot = MtkAwdl::visitPeriodUS;
+    mwx_softc sc;
+    auto &v = sc.sc_offchan;
+    sim = {};
+    sc.sc_ic.ic_channels[1] = {2412, 0};
+    sc.node.ni_chan = &sc.sc_ic.ic_channels[1];
+    v.home = 1;
+    v.sessionMode = MtkAwdl::SessionMode::HomeSession;
+    v.allowHomeData = v.suppressHomeBusyBlock = true;
+    v.minHomeGapMs = 100;
+    v.peer = {0, 64 * slot, uint32_t(slot), 0x0f0f, 149, 0, 80};
+    v.peer.supplemental = true;
+    v.peer.purpose = Purpose::Follow;
+    MwxOffchannel::Visit visit{};
+    auto due = [&] { return mwx_offchan_due(&sc, visit); };
+    MwxVisitRadio radio{&sc};
+    for (unsigned i = 16; i <= 40; i += 8) {
+        sim.now = i * slot - v.entryLead(149);
+        v.noteHomeActivity(sim.now);
+        v.infraBusyUntil = sim.now + 1;
+        assert(!due());
+        v.infraBusyUntil = 0;
+        sc.sc_ic.ic_wcl_scan_requested = true;
+        assert(!due());
+        sc.sc_ic.ic_wcl_scan_requested = false;
+        assert(due() && visit.aligned && visit.dwellMs == 262);
+        assert(visit.txStartUS == i * slot);
+        assert(visit.end + v.returnMarginUS == (i + 4) * slot);
+        v.visit(radio, {1,CMD_CBW_20MHZ,1}, visit);
+        assert(sim.now < (i + 4) * slot && !due());
+        assert(v.phase == Phase::Home && v.physical() == 1);
+        sim.now = (i + 6) * slot;
+        assert(!due());
+    }
+    assert(v.followVisits == 4 && v.returns == 4 && !v.browseVisits && !v.setupVisits);
+    v.peer.purpose = Purpose::Browse;
+    v.peer.mask = 3;
+    sim.now = 48 * slot;
+    assert(due() && visit.dwellMs == 131);
+    v.visit(radio, {1,CMD_CBW_20MHZ,1}, visit);
+    assert(v.browseVisits == 1 && v.serviceVisits == 5);
+    v.peer.purpose = Purpose::Setup;
+    v.peer.mask = 0x0300;
+    sim.now = 56 * slot;
+    v.infraBusyUntil = 60 * slot;
+    assert(due() && visit.dwellMs == 131);
+    v.visit(radio, {1,CMD_CBW_20MHZ,1}, visit);
+    assert(v.setupVisits == 1 && v.serviceVisits == 6 && v.returns == 6);
+}
+
 static void supplementalVisit() {
     mwx_softc sc;
     auto &v = sc.sc_offchan;
@@ -847,7 +1120,10 @@ int main() {
     standalone();
     visitAccounting();
     schedule();
+    crossBandDrain();
     supplementalVisit();
+    jointResidence();
+    homeResidence();
     adaptivePacing();
     sweepCoverage(true);
     sweepCoverage(false);

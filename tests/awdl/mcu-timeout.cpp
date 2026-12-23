@@ -18,6 +18,7 @@
 #include "MtkMwxAwdlPeer.hpp"
 #include "MtkMwxOffchannel.hpp"
 #include <HAL/MtkAwdlAnnouncement.hpp>
+#include <HAL/MtkAwdlTid6Trace.hpp>
 using MwxOffchannel::Phase;
 
 using IOReturn = int;
@@ -46,6 +47,7 @@ static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
 struct mwx_node { uint16_t wcid; };
 struct mwx_softc {
+    MtkAwdl::Tid6Trace sc_tid6{};
     IOLock *sc_mcu_lock = nullptr;
     struct Wait { int mcu_done; mbuf_t mcu_m; uint32_t mcu_int; uint32_t mcu_cmd; int mcu_error; uint8_t mcu_state; } sc_mcu_wait[16]{};
     unsigned sc_mcu_timeouts = 0, sc_awdl_mcu_timeouts = 0;

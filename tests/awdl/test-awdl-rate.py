@@ -102,6 +102,7 @@ static int PE_parse_boot_argn(const char *arg, void *ptr, int len)
 constexpr int MWX_HW_MT7922=22;
 static uint64_t mwx_now_us() {return 1000000;}
 static uint32_t lastTxd5;
+static uint8_t lastFlags;
 struct mwx_awdl_completions_stub {
     MtkAwdl::LLWNegotiation llwNegotiation;
     uint8_t txRateIdx = 0;
@@ -130,15 +131,20 @@ struct mwx_softc {
 
 # Exercise the same channel, WCID and bandwidth decisions that feed TXD6 in mwx_tx.
 tx = mwx_src.split("int\nmwx_tx(", 1)[1]
-dedicated = tx[tx.index("const bool onHome"):tx.index("const bool qosTidZero")]
+dedicated = (tx[tx.index("const bool onHome"):tx.index("const bool qosTidZero")] +
+             tx[tx.index("const bool llw7"):tx.index("const bool ba7")])
 rate = tx[tx.index("const MwxAwdlPeer::ChannelWidth width"):tx.index("const uint32_t mode")]
 selectors = mwx_src[mwx_src.index("static inline MwxAwdlPeer::Slot &\nmwx_awdl_slot("):
                     mwx_src.index("\n}", mwx_src.index("static inline bool\nmwx_awdl_use_second(")) + 2]
 descriptor = """
+#include <algorithm>
+using std::min;
 static unsigned mbuf_len(unsigned n) { return n; }
 static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsigned tid = 0,
                          bool useOther = false, bool sharedTx = false) {
-    struct { uint8_t mt_awdl_away; bool mt_awdl_shared; } record{sc->sc_offchan.away, sharedTx}, *mt = &record;
+    struct { uint8_t mt_awdl_away; bool mt_awdl_shared; uint8_t mt_llw_flags; }
+        record{sc->sc_offchan.away, sharedTx, 0}, *mt = &record;
+    constexpr uint16_t sequence = 17;
     auto &destination = useOther ? sc->sc_awdl_second : sc->sc_awdl_peer;
     constexpr bool unicast = true, baAction = false;
     struct {uint32_t txwi[8];} desc{}, *txp=&desc;
@@ -149,11 +155,13 @@ static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsign
         ip[8]=ip[24]=0xfd; ip[40]=1; ip[42]=2;
     }
     header[0] = fc;
+    header[22] = uint8_t(sequence << 4);
+    header[23] = sequence >> 4;
     header[24] = tid;
     const uint8_t snap[] = {0xaa,0xaa,3,0,0,0,0x86,0xdd};
     memcpy(header + (fc == 8 ? 24 : 26), snap, 8);
     memcpy(header + 4, destination.mac, 6);
-""" + dedicated + rate + "lastTxd5=txp->txwi[5]; return MwxAwdlPeer::fixedDataRate(rateVal, width); }"
+""" + dedicated + rate + "lastFlags=mt->mt_llw_flags; lastTxd5=txp->txwi[5]; return MwxAwdlPeer::fixedDataRate(rateVal, width); }"
 
 tests = r"""
 static inline uint32_t expected_ofdm(uint16_t rix)
@@ -213,6 +221,28 @@ int main()
     dual.sc_awdl_completions.llwNegotiation = {};
     dataTxd6(&dual, 140, 0x88, 7, true);
     assert(dual.sc_awdl_llw_sample_wcid == 13 && dual.sc_awdl_llw_sample_generation == 9);
+    assert(!v.llwTx.requests && lastTxd5 == (MT_TXD5_TX_STATUS_HOST | MtkAwdl::llwTxStatusPid));
+    // The guest may leave earlier than the owner. Its diagnostic sample
+    // must not consume a negotiation request or change the selected rate.
+    v.awaySince = mwx_now_us() - 15000;
+    dual.sc_awdl_second.noteDataRx(149, mwx_now_us() - 1000);
+    v.llwVisit.validUntilUS = mwx_now_us() + 4000;
+    using Stats = MwxOffchannel::LLWVisitTx;
+    const auto fixed = dataTxd6(&dual, 128, 0x88, 7, true);
+    assert(lastFlags == (Stats::nearEnd | Stats::freshRx));
+    assert(lastTxd5 == (MT_TXD5_TX_STATUS_HOST | Stats::statusPid) && v.llwTx.requests == 1);
+    assert(dual.sc_awdl_completions.llwNegotiation.requests == 1);
+    v.llwVisit.validUntilUS = v.visitEnd;
+    dual.sc_awdl_second.noteDataRx(1, mwx_now_us());
+    assert(dataTxd6(&dual, 128, 0x88, 7, true) == fixed && !lastFlags && !lastTxd5);
+    auto &tx = v.llwTx;
+    tx.report(mwx_now_us(), 8, 1u << 16, 17u << 20);
+    tx.report(mwx_now_us(), 9, 1u << 16, 18u << 20);
+    tx.report(mwx_now_us(), 9, 2u << 23, 17u << 20);
+    assert(tx.unmatched == 3 && !tx.reports);
+    tx.report(mwx_now_us(), 9, (1u << 16) | (1u << 20), 17u << 20);
+    assert(tx.reports == 1 && tx.ackTimeout == 1 && tx.txopTimeout == 1 && !tx.queueTimeout && !tx.rtsTimeout);
+    assert(dual.sc_awdl_completions.llwNegotiation.pending);
     ++v.llwGeneration;
     dual.sc_awdl_llw_sample_wcid = 0;
     dual.sc_awdl_completions.llwNegotiation = {};

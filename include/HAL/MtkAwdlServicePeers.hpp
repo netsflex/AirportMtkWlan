@@ -1,6 +1,7 @@
 #pragma once
 #include "MtkAwdlPeerCache.hpp"
 #include "MtkAwdlUnicastMI.hpp"
+#include "MtkAwdlHomeVisits.hpp"
 
 namespace MtkAwdl {
 
@@ -24,10 +25,18 @@ struct ServicePeers {
     };
 
     Peer binding;
+    HomeVisits homeVisits{};
     CrossBandStations stations{};
     VisitPeerWindow mediaWindow{}, dataWindow{};
     RtgClock rtg{};
+    JointVisits joint{};
+    struct {
+        uint32_t starts = 0, planned = 0, matched = 0, home = 0, moving = 0;
+        uint32_t primary = 0, primaryHit = 0, media = 0, mediaHit = 0;
+        uint16_t lastPrimary = 0, lastMedia = 0, lastNative = 0, lastAway = 0;
+    } jointStats;
     uint64_t mediaUntilUS = 0;
+    bool starting = false;
     Registration services[PeerCache::capacity]{};
     unsigned active = 0, overflow = 0;
     uint32_t serial = 0;
@@ -161,8 +170,10 @@ struct ServicePeers {
     }
 
     void noteMedia(const uint8_t *mac, uint64_t now) {
-        if (binding.matches(mac) && now + awayScheduleFreshUS > mediaUntilUS)
+        if (binding.matches(mac) && (starting || now + awayScheduleFreshUS > mediaUntilUS)) {
+            starting = false;
             mediaUntilUS = now + awayScheduleFreshUS;
+        }
     }
 
     void clearPlan() {
@@ -170,6 +181,34 @@ struct ServicePeers {
         mediaWindow = {};
         dataWindow = {};
         rtg = {};
+        joint = {};
+    }
+
+    // Measure against the usable radio channel. A pending retune can be
+    // reported to the native stack before it can carry a data frame.
+    void noteJointStart(unsigned entry, uint8_t physical, uint8_t home, uint64_t now) {
+        if (!joint.active(now)) return;
+        auto &s = jointStats;
+        s.lastPrimary = joint.primary;
+        s.lastMedia = joint.media;
+        s.lastNative = joint.native;
+        s.lastAway = joint.away;
+        const unsigned bit = 1u << (entry & 15);
+        const bool away = physical == dataWindow.channel;
+        ++s.starts;
+        if (!physical) ++s.moving;
+        if (joint.away & bit) {
+            ++s.planned;
+            if (away) ++s.matched;
+        } else if (physical == home) ++s.home;
+        if (joint.primary & bit) {
+            ++s.primary;
+            if (away) ++s.primaryHit;
+        }
+        if (joint.media & bit) {
+            ++s.media;
+            if (away) ++s.mediaHit;
+        }
     }
 
     // A lower priority visit may use a gap, including only part of its
@@ -191,7 +230,7 @@ struct ServicePeers {
     // Keep an established data source as the reference. A temporary MI
     // for a different station may borrow airtime but cannot move the clock.
     template<class Observations>
-    void selectClock(const SessionPlan &plan, const Observations &peers, uint64_t now) {
+    void selectClock(const SessionPlan &plan, const Observations &peers, uint64_t now, uint64_t until) {
         const auto *source = plan.hasOwner ? serviceSchedule(peers, plan.ownerMac, now) : nullptr;
         if (!source && plan.policy.mode != SessionMode::OffChannelSession)
             source = serviceSchedule(peers, binding.mac, now);
@@ -208,15 +247,88 @@ struct ServicePeers {
             memcpy(rtg.address, source->address, 6);
         }
         rtg.untilUS = source->lastScheduleUS + awayScheduleFreshUS;
-        if (rtg.untilUS > mediaUntilUS) rtg.untilUS = mediaUntilUS;
+        if (rtg.untilUS > until) rtg.untilUS = until;
+    }
+
+    // Both stations are reachable on one social channel. Keep the original
+    // per-destination windows for TX and give the radio their common calendar.
+    void planJointVisits(SessionPlan &plan, VisitPeerWindow &visit, const MacRadioProfile &radio,
+                         const uint8_t *slots, uint64_t now) {
+        if (!slots || !rtg.active(now) || !stations.active(radio.homeChannel, binding.generation, now) ||
+            !plan.matchesOwner(visit.address) || !stations.matches(visit.address, visit.channel) ||
+            binding.matches(visit.address) || plan.dataChannel != visit.channel ||
+            !isSocial5G(visit.channel) || !radio.canVisitSocial(visit.channel) ||
+            !visit.mask || visit.supplemental || visit.periodUS != visitPeriodUS ||
+            !mediaWindow.mask || mediaWindow.channel != visit.channel ||
+            mediaWindow.periodUS != visitPeriodUS || mediaWindow.widthMhz > visit.widthMhz) return;
+
+        uint64_t until = stations.untilUS;
+        if (rtg.untilUS < until) until = rtg.untilUS;
+        if (visit.validUntilUS < until) until = visit.validUntilUS;
+        if (mediaWindow.validUntilUS < until) until = mediaWindow.validUntilUS;
+        if (until <= now) return;
+
+        uint16_t native = 0;
+        for (unsigned i = 0; i < 16; ++i)
+            if (slots[i] == visit.channel) native |= uint16_t(1u << i);
+        joint.update(visit.maskAt(rtg, now), mediaWindow.maskAt(rtg, now), native, until);
+        dataWindow = visit;
+        visit.purpose = VisitPeerWindow::Purpose::Joint;
+        visit.mask = joint.away;
+        visit.awayMask = uint16_t(~joint.away);
+        visit.cyclePhaseUS = rtg.epochUS % (16 * visitPeriodUS);
+        visit.validUntilUS = until;
+        plan.serviceChannel = visit.channel;
+        plan.serviceMask = joint.away;
+        plan.tlv18.valid = true;
+        for (unsigned i = 0; i < 16; ++i) {
+            const bool away = joint.away & (1u << i);
+            visit.channels[i] = away ? visit.channel : radio.homeChannel;
+            plan.tlv18.channels[i] = visit.channels[i];
+            plan.tlv18.widthsMhz[i] = away ? visit.widthMhz : radio.homeWidthMhz;
+        }
+    }
+
+    // Keep an existing service reservation intact. The resident owner can
+    // share its overlap, but cannot lengthen it or take the guest's WCID.
+    template<class Observations>
+    void planVisits(SessionPlan &plan, VisitPeerWindow &visit, const MacRadioProfile &radio,
+                    const Observations &peers, const UnicastMI &requests, const uint8_t *slots,
+                    uint64_t now, bool splitEnabled = false, const VisitPeerWindow &home = {}) {
+        const auto previousClock = rtg;
+        planServiceVisits(plan, visit, radio, peers, requests, slots, now, splitEnabled);
+        if (!home.mask || plan.policy.mode != SessionMode::HomeSession ||
+            !plan.matchesOwner(home.address) || dataWindow.mask) return;
+        const bool follow = home.purpose == VisitPeerWindow::Purpose::Follow;
+        if (plan.serviceChannel) {
+            if (follow && plan.serviceChannel == home.channel) dataWindow = home;
+            return;
+        }
+        visit = dataWindow = home;
+        plan.allowAwayVisits = plan.policy.allowOffchanVisits = true;
+        plan.suppressHomeBusyBlock = true;
+        plan.minHomeGapMs = follow ? 100 : 350;
+        plan.serviceChannel = home.channel;
+        if (follow) {
+            rtg = previousClock;
+            selectClock(plan, peers, now, home.validUntilUS);
+            plan.tlv18.valid = true;
+            const auto mask = home.maskAt(rtg, now);
+            for (unsigned i = 0; i < 16; ++i) {
+                const bool away = mask & (1u << i);
+                plan.tlv18.channels[i] = away ? home.channel : radio.homeChannel;
+                plan.tlv18.widthsMhz[i] = away ? home.widthMhz : radio.homeWidthMhz;
+            }
+        }
+        plan.serviceMask = home.maskAt(rtg, now);
     }
 
     // Recompute from the current binding on each plan. A registration or
     // cache entry alone must never keep the radio visiting after teardown.
     template<class Observations>
-    void planVisits(SessionPlan &plan, VisitPeerWindow &visit, const MacRadioProfile &radio,
-                    const Observations &peers, const UnicastMI &requests, const uint8_t *slots,
-                    uint64_t now) {
+    void planServiceVisits(SessionPlan &plan, VisitPeerWindow &visit, const MacRadioProfile &radio,
+                           const Observations &peers, const UnicastMI &requests, const uint8_t *slots,
+                           uint64_t now, bool splitEnabled) {
         if (plan.policy.mode == SessionMode::HomeOnly || (!binding.generation && !requests.pending)) {
             clearPlan();
             return;
@@ -226,16 +338,25 @@ struct ServicePeers {
             radio.homeAllowed && binding.generation;
         // Bound startup probing. A retained LLW_PARAMS binding and fresh
         // discovery frames alone cannot keep an idle radio leaving home.
-        if (crossBand && (!mediaUntilUS || (requests.pending && requests.references(binding.mac))))
+        if (starting && now >= mediaUntilUS) starting = false;
+        const bool requested = crossBand && requests.pending && requests.references(binding.mac);
+        if (crossBand && splitEnabled && (!mediaUntilUS || (requested && now >= mediaUntilUS))) {
+            // Setup may outlast one schedule holdover. Renewing a peer's
+            // schedule never renews setup. The first media packet ends it.
+            starting = true;
+            mediaUntilUS = now + 12000000;
+        } else if (crossBand && !starting && (!mediaUntilUS || requested)) {
             noteMedia(binding.mac, now);
+        }
         const bool demand = !crossBand || now < mediaUntilUS;
         const bool mediaAtHome = binding.rxUS && now >= binding.rxUS &&
             now - binding.rxUS < sessionHomeYieldUS && binding.rxChannel == radio.homeChannel &&
             plan.allowHomeData;
         mediaWindow = {};
         dataWindow = {};
+        joint.untilUS = 0;
         if (crossBand && demand)
-            selectClock(plan, peers, now);
+            selectClock(plan, peers, now, mediaUntilUS);
         else
             rtg = {};
         // Home reception permits feedback there. Keep explicitly shared
@@ -246,11 +367,17 @@ struct ServicePeers {
             if ((!mediaWindow.mask && !mediaAtHome) ||
                 (mediaWindow.mask && mediaWindow.periodUS != visitPeriodUS)) rtg = {};
         }
-        // An established data visit keeps its timing and width. A second
-        // destination can transmit during overlap with its own window.
-        if (awayOwner) return;
+        if (awayOwner) {
+            if (crossBand && splitEnabled && demand)
+                planJointVisits(plan, visit, radio, slots, now);
+            return;
+        }
 
         VisitPeerWindow guest = demand ? mediaWindow : VisitPeerWindow{};
+        if (crossBand && guest.mask) {
+            if (starting) guest.purpose = VisitPeerWindow::Purpose::Setup;
+            if (guest.validUntilUS > mediaUntilUS) guest.validUntilUS = mediaUntilUS;
+        }
         // A newly active home service may have displaced a live away
         // data peer. Keep that peer's next radio window without handing
         // it the home station. Held frames alone cannot renew the lease.
@@ -326,6 +453,7 @@ struct ServicePeers {
             s.peer.rxChannel = 0;
         }
         binding = {};
+        starting = false;
         mediaUntilUS = 0;
         clearPlan();
         return true;
@@ -387,6 +515,8 @@ struct ServicePeers {
     void reset() {
         // Keep serial monotonic across sync disable and companion recreation.
         binding = {};
+        homeVisits = {};
+        starting = false;
         mediaUntilUS = 0;
         clearPlan();
         memset(services, 0, sizeof(services));
@@ -395,6 +525,7 @@ struct ServicePeers {
 
     void clearEvidence() {
         clearPlan();
+        homeVisits = {};
         binding.rxUS = 0;
         if (active)
             for (auto &s : services) s.peer.rxUS = 0;

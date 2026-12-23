@@ -329,6 +329,7 @@ struct AnnouncementCompletions {
     VisitTraffic aggregateAck{};
     uint64_t visitTxUntil = 0;
     uint64_t visitTxNotBefore = 0;
+    bool homeDataHeld = false;
     bool offchan = false, offchan2g = false, offchanRxOpen = false, offchanRxBa = false, offchanNormalSwitch = false, visitsAvailable = false;
     bool ch149Allowed = true, ch44Allowed = true, ch6Allowed = true;
     uint16_t dwellMs = 0, homeMs = 0;
@@ -425,6 +426,9 @@ struct AnnouncementCompletions {
     uint8_t peerWcidFailStep = 0;
     bool dualWcid = false;
     bool concurrentWcid = false;
+    bool infraDataBusy = false;
+    uint8_t residentPrimaryMac[6]{};
+    uint64_t residentPrimaryAckUS = 0;
     uint32_t splitBinding = 0, splitPrimary = 0, splitSecond = 0;
     struct Residency {
         uint32_t generation = 0;

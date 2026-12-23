@@ -20,6 +20,7 @@ struct Latency {
 };
 
 struct Visit {
+    static constexpr uint64_t alignedMinimumUS = 30000;
     uint8_t channel;
     uint64_t end;
     uint16_t dwellMs, homeMs;
@@ -27,6 +28,130 @@ struct Visit {
     bool aligned = false;
     uint8_t widthMhz = 20;
     uint64_t txStartUS = 0;
+};
+
+// Drain AWDL data while the radio and the infrastructure queue are still
+// at home. Only the visit worker may stop the infrastructure queue or move.
+struct HomeDrain {
+    static constexpr uint64_t maxLeadUS = 10000;
+    static constexpr uint64_t extraUS = 10000;
+    static constexpr uint64_t dispatchUS = 3000;
+    // Leave up to one idle slot-timer interval of work at departure.
+    static constexpr uint64_t residualUS = 2000;
+    uint64_t holdUntil, waitStart;
+    uint32_t leadUS;
+    uint8_t target;
+    bool waiting;
+    uint32_t armed, early, preBusy, pending, drained, expired, hardWait, hardBusy, returnBusy;
+    uint32_t llwInFlight, busyLlw, busyShared, busyOther, moveFailed, returnFailed;
+
+    void clear() {
+        target = 0;
+        holdUntil = waitStart = 0;
+        waiting = false;
+    }
+
+    bool holding(uint64_t now) const { return now < holdUntil; }
+
+    // Learn from the residual queue once per opportunity. Fast completions
+    // return airtime to home traffic. A timeout uses the full lead on retry.
+    void adjust(uint64_t elapsedUS) {
+        const auto total = leadUS + elapsedUS;
+        const auto next = total > residualUS ? total - residualUS : 0;
+        leadUS = uint32_t(next > maxLeadUS ? maxLeadUS : next);
+    }
+
+    // Repeated plan updates must never slide the deadline forward. A late
+    // worker always rechecks eligibility and performs the final hard drain.
+    bool ready(const Visit &visit, uint64_t now, bool due, unsigned inFlight) {
+        if (target != visit.channel) {
+            clear();
+            target = visit.channel;
+            holdUntil = now + (due ? 0 : leadUS) + extraUS + dispatchUS;
+            ++armed;
+            if (!due) {
+                ++early;
+                preBusy += inFlight != 0;
+            }
+        }
+        if (!due) return false;
+        if (!waitStart) {
+            waitStart = now;
+            if (inFlight) {
+                waiting = true;
+                ++pending;
+            } else adjust(0);
+        }
+        // Keep the planner's minimum remaining dwell and one dispatch
+        // interval. A short opportunity goes straight to the worker.
+        if (waiting) {
+            if (!inFlight) {
+                ++drained;
+                adjust(now - waitStart);
+            } else {
+                if (now - waitStart < extraUS && now + dispatchUS < holdUntil &&
+                    visit.end > now + Visit::alignedMinimumUS + dispatchUS) return false;
+                ++expired;
+                leadUS = maxLeadUS;
+            }
+            waiting = false;
+        }
+        return true;
+    }
+};
+
+// Tags describe the submission. A TX_FREE event can arrive on a later
+// visit or after the station has been replaced.
+struct LLWVisitTx {
+    enum : uint8_t { home = 1, nearEnd = 2, freshRx = 4 };
+    static constexpr uint8_t statusPid = 0x7c;
+    uint32_t status[4], edge, edgeFail, recent, recentFail, late, lateFail, slow, slowFail, maxUS;
+    uint32_t eligible, requests, reports, unmatched, ackTimeout, rtsTimeout, queueTimeout, txopTimeout;
+    uint32_t generation;
+    uint64_t requestedUS;
+    uint16_t sequence;
+
+    uint8_t tags(uint64_t now, uint64_t end, uint64_t since, uint64_t rx) const {
+        return (end <= now + 5000 ? nearEnd : 0) |
+            (rx && rx >= since && now >= rx && now - rx < 20000 ? freshRx : 0);
+    }
+
+    void complete(uint8_t flags, unsigned code, bool afterWindow, uint64_t elapsedUS) {
+        ++status[code & 3];
+        const bool failed = code != 0;
+        if (flags & nearEnd) { ++edge; edgeFail += failed; }
+        if (flags & freshRx) { ++recent; recentFail += failed; }
+        if (afterWindow) { ++late; lateFail += failed; }
+        if (elapsedUS >= 10000) { ++slow; slowFail += failed; }
+        if (elapsedUS > maxUS) maxUS = elapsedUS > UINT32_MAX ? UINT32_MAX : uint32_t(elapsedUS);
+    }
+
+    // Keep at most one outstanding sample, independent of the negotiation
+    // PID. A missing report must not prevent sampling a replacement station.
+    bool request(uint64_t now, uint32_t gen, uint16_t sn) {
+        if ((eligible++ & 3) || (gen == generation && requestedUS && now - requestedUS < 500000))
+            return false;
+        ++requests;
+        generation = gen;
+        requestedUS = now;
+        sequence = sn;
+        return true;
+    }
+
+    void report(uint64_t now, uint32_t gen, uint32_t w0, uint32_t w1) {
+        if (!requestedUS || gen != generation || now - requestedUS >= 500000 ||
+            (w1 >> 20) != sequence || ((w0 >> 23) & 3) > 1) {
+            ++unmatched;
+            return;
+        }
+        requestedUS = 0;
+        ++reports;
+        // Connac2 TXS format 0/1, independent timeout bits in word 0.
+        ackTimeout += (w0 >> 16) & 1;
+        rtsTimeout += (w0 >> 17) & 1;
+        queueTimeout += (w0 >> 18) & 1;
+        txopTimeout += (w0 >> 20) & 1;
+    }
 };
 
 struct State {
@@ -38,6 +163,7 @@ struct State {
     bool activeVisit, alignedVisit, discoveryBoost, lastSweepBoosted, visitPeerHeard;
     MtkAwdl::VisitPeerWindow peer;
     uint32_t sweepVisits, peerVisits, serviceVisits;
+    uint32_t followVisits, browseVisits, setupVisits;
     uint16_t visitDwellMs;
     // Leave time for the five-millisecond TX drain and a same-band radio move.
     static constexpr uint64_t returnMarginUS = 5000 + MtkAwdl::visitLeadUS;
@@ -70,12 +196,15 @@ struct State {
     uint32_t enters, returns, fails, pmFail, lastErr, rx, tx;
     uint32_t actionRx, localDataRx, dataAck, dataFailed;
     Latency enterTime, returnTime;
+    HomeDrain drain;
+    LLWVisitTx llwTx;
 
     bool matchesOwner(const uint8_t *mac) const {
         return hasOwner && mac && memcmp(ownerMac, mac, 6) == 0;
     }
     void setOwner(const uint8_t *mac) {
         if (mac ? matchesOwner(mac) : !hasOwner) return;
+        drain.clear();
         visitPeerHeard = false;
         // Preserve the first unicast of a discovery handshake only for its sender.
         if (!mac || memcmp(lastAwayMac, mac, sizeof(lastAwayMac))) {
@@ -157,10 +286,12 @@ struct State {
         return MtkAwdl::visitEntryLead(enterTime.last, home, target);
     }
     Visit plan(uint64_t now) const {
+        using Purpose = MtkAwdl::VisitPeerWindow::Purpose;
+        const bool joint = peer.purpose == Purpose::Joint;
         if (peerAligned(now)) {
             const bool liveAwayTraffic = phase == Phase::Away && away == peer.channel && lastAwayChannel == away &&
                 lastAwayData && now >= lastAwayData && now - lastAwayData < 200000;
-            const bool stayActive = !peer.supplemental && liveAwayTraffic && peer.sparse();
+            const bool stayActive = !joint && !peer.supplemental && liveAwayTraffic && peer.sparse();
             const uint64_t lead = entryLead(peer.channel);
             auto run = peer.nextRun(now, phase == Phase::Away ? 0 : lead);
             // If we arrived on the away channel slightly ahead of the scheduled slot start
@@ -196,15 +327,22 @@ struct State {
                 (sessionMode == MtkAwdl::SessionMode::OffChannelSession ? 60 : 100);
             const uint8_t widthMhz = (peer.channel >= 36 && peer.widthMhz >= 40) ? peer.widthMhz : 20;
             uint16_t dwell = dwellTuned ? dwellMs : uint16_t(maxVisitUS / 1000);
-            // A guest may span a pair of extended AWs. Return regularly
-            // even if the destination advertises a full cycle on 5 GHz.
-            if (peer.supplemental && dwell > 2 * MtkAwdl::visitPeriodUS / 1000)
-                dwell = uint16_t(2 * MtkAwdl::visitPeriodUS / 1000);
+            // Return before the first advertised home slot. A joint run
+            // already includes both stations and has its own length bound.
+            const bool follow = peer.purpose == Purpose::Follow;
+            if (joint || follow) {
+                if (run.endUS <= now + returnMarginUS) return {};
+                run.endUS -= returnMarginUS;
+            }
+            if (peer.supplemental) {
+                const auto cap = uint16_t((follow ? 4 : 2) * MtkAwdl::visitPeriodUS / 1000);
+                if (dwell > cap) dwell = cap;
+            }
             return {peer.channel, run.endUS, dwell,
                     clamp(homeTuned ? homeMs : gap, gap, 2000), true, true, widthMhz, run.slotStartUS};
         }
         // Expiration must never turn a targeted visit into a blind sweep.
-        if (peer.supplemental) return {};
+        if (joint || peer.supplemental) return {};
 
         // Weight discovery by the host plan. Give a less frequent social channel
         // one turn in four without tying any visit to a local EAW boundary.
@@ -347,7 +485,7 @@ struct State {
     }
     bool due(uint64_t now, Visit &visit) const {
         if (phase != Phase::Home || !enabled || !syncEnabled || paused || !home || now < retryAfter ||
-            homeLocked(now))
+            homeLocked(now) || (peer.opportunistic() && infraBusy(now)))
             return false;
         const bool suppressBusy = suppressHomeBusyBlock ||
             sessionMode == MtkAwdl::SessionMode::OffChannelSession;
@@ -359,7 +497,7 @@ struct State {
         if (!visit.aligned && !visit.active && now < discoveryRetryAfter)
             return false;
         return visit.channel && now - homeSince >= uint64_t(visit.homeMs) * 1000 &&
-            visit.end >= now + (visit.aligned ? 30000 : 20000);
+            visit.end >= now + (visit.aligned ? Visit::alignedMinimumUS : 20000);
     }
 
     void applyPlan(Visit request) {
@@ -377,6 +515,7 @@ struct State {
     // The caller holds the workloop gate on the state-queue worker. Each wait releases it.
     template<class Radio>
     void visit(Radio &radio, Channel base, Visit request, Channel visitOverride = {}) {
+        drain.clear();
         const auto target = request.channel;
         const Channel visitChannel = visitOverride.primary ? visitOverride : Channel{target, 0, target};
         visitEntryLeadUS = entryLead(target);
@@ -415,6 +554,7 @@ struct State {
             uint64_t start = radio.now();
             retryUS = 500000;
             error = radio.move(visitChannel, crossBand);
+            if (error) ++drain.moveFailed;
             const bool willDwell = !error && !cancelled && radio.now() < visitEnd;
             radio.restore(filter, target, willDwell);
             enterTime.record(radio.now() - start);
@@ -424,7 +564,13 @@ struct State {
                 lastSweepBoosted = activeVisit && !alignedVisit;
                 if (alignedVisit) ++peerVisits;
                 else ++sweepVisits;
-                if (alignedVisit && peer.supplemental) ++serviceVisits;
+                if (alignedVisit && peer.supplemental) {
+                    using Purpose = MtkAwdl::VisitPeerWindow::Purpose;
+                    ++serviceVisits;
+                    if (peer.purpose == Purpose::Follow) ++followVisits;
+                    if (peer.purpose == Purpose::Browse) ++browseVisits;
+                    if (peer.purpose == Purpose::Setup) ++setupVisits;
+                }
                 awaySince = radio.now();
                 if (visitTxNotBefore <= awaySince) visitTxNotBefore = 0;
                 const uint64_t dwellEnd = awaySince + uint64_t(visitDwellMs) * 1000;
@@ -441,7 +587,7 @@ struct State {
             visitTxNotBefore = 0;
             phase = Phase::Leaving;
             radio.changed();
-            (void)radio.drain();
+            if (radio.drain()) ++drain.returnBusy;
             radio.closeVisitRx();
             start = radio.now();
             bool returned = false;
@@ -449,6 +595,7 @@ struct State {
                 int back = radio.move(base, crossBand);
                 radio.restore(filter, base.primary);
                 if (!back) { ++returns; returned = true; break; }
+                ++drain.returnFailed;
                 ++fails;
                 lastErr = uint32_t(back);
                 paused = true;

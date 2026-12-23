@@ -18,7 +18,7 @@ struct mbuf {unsigned char* raw;size_t len,off;};
 #define __MAC_26_0 260000
 #include <HAL/MtkAwdlAnnouncement.hpp>
 enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI };
-struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit; bool mt_awdl_second; uint32_t mt_awdl_generation; bool mt_llw7, mt_awdl_shared;};
+struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit; bool mt_awdl_second; uint32_t mt_awdl_generation; bool mt_llw7, mt_awdl_shared; uint8_t mt_llw_flags;};
 #include "MtkMwxOffchannel.hpp"
 using MwxOffchannel::Phase;
 void wakeup(void*) {}
@@ -325,10 +325,13 @@ int main(int argc,char**argv){
  memcpy(mtod(failed,uint8_t*)+26,llwSnap,8);
  sc.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,10,0,true,false,unicast};
  sc.sc_txwi.mt_data[8]={1,MwxAwdlTx::Data,10,0,true,false,failed,149,2,true,9,true};
+ sc.sc_txwi.mt_data[8].mt_llw_flags = MwxOffchannel::LLWVisitTx::nearEnd;
  mwx_mac_tx_free(&sc,events);
  assert(rate_acks == beforeOk && rate_fails == beforeFail);
  assert(llwCounts.llwSent == sentBefore+1 && llwCounts.llwFailed == failedBefore+1);
  assert(llwCounts.llwHomeOK == 1 && llwCounts.llwVisit7Fail == 1 && !llwCounts.llwHomeFail);
+ assert(v.llwTx.status[1] == 1 && v.llwTx.edgeFail == 1 && v.llwTx.lateFail == 1);
+ assert(v.llwTx.maxUS == 2000 && !v.llwTx.slow && !v.llwTx.recent);
  // Attribute the descriptor independently of the current channel. A
  // companion TX_FREE cannot extend the timing owner's visit.
  auto &second = sc.sc_awdl_second;
@@ -352,11 +355,13 @@ int main(int argc,char**argv){
      word[0] = 1u << 16;
      word[2] = 8u << 16;
      sc.sc_txwi.mt_data[8]={1,MwxAwdlTx::Data,10,0,true,false,voice,149,id,true,9,true};
+     sc.sc_txwi.mt_data[8].mt_llw_flags = MwxOffchannel::LLWVisitTx::freshRx;
      mwx_mac_tx_free(&sc,result);
      assert(second.awayAck.timeUS == 4000 && counts.awayAck.timeUS == ownerAck);
      assert(counts.unicastAcks.lastActive(other) == otherAck && v.lastAwayData == 2000);
  }
  assert(llwCounts.llwVisit7OK == 2 && !llwCounts.llwOtherAwayOK);
+ assert(v.llwTx.status[0] == 2 && v.llwTx.recent == 2 && !v.llwTx.recentFail);
  second = {};
  v.llwGeneration = v.home = 0;
  }

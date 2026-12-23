@@ -85,17 +85,12 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     bool serviceVisitPlan(AirportItlwm *);
     uint64_t nextPeerVisitUS = 0;
     MtkAwdl::VisitTraffic heldVisit{};
-    struct {
-        MtkAwdl::VisitTraffic awayAck, aggregateAck;
-        bool visitsAvailable = true, dualWcid = false;
-        bool offchanNormalSwitch = false, peerApRole = false, peerRaFixed = false;
-        bool offchan = true, offchan2g = false, peerWcidActive = false, concurrentWcid = false;
-        bool ch149Allowed = true, ch44Allowed = true, ch6Allowed = true;
-        uint32_t peerGeneration = 0;
-        uint8_t radioBw = 80, peerChannel = 0;
-        uint8_t peerMac[6]{};
-        uint64_t peerLastDataAckUS = 0;
-    } lastCompletions{};
+    MtkAwdl::AnnouncementCompletions lastCompletions = [] {
+        MtkAwdl::AnnouncementCompletions counts{};
+        counts.visitsAvailable = counts.offchan = true;
+        counts.radioBw = 80;
+        return counts;
+    }();
     struct { uint8_t bytes[6], heldForChannel; uint64_t queuedUS; } dataFrames[1]{};
     struct { unsigned head = 0, count = 0; } txQueue;
     struct PeerObs {
@@ -371,8 +366,109 @@ static void mixedClock(unsigned shift, uint64_t phase) {
     assert(i.awStartPosted == i.awEndPosted);
 }
 
+static void jointClock(unsigned shift, uint8_t social) {
+    using namespace MtkAwdl;
+    MtkAWDLInterface i;
+    i.infraChannel = i.activeChannel = 1;
+    i.hardwareMacActive = i.peerControlEnabled = true;
+    auto &co = i.lastCompletions;
+    co.radioBw = 20;
+    co.offchanNormalSwitch = co.dualWcid = co.concurrentWcid = co.peerApRole = true;
+    auto &owner = i.observedPeers[0];
+    auto &phone = i.observedPeers[1];
+    owner.address[0] = 6;
+    owner.channel = social;
+    owner.frames = 1;
+    owner.drx1s = sessionSustainedDataRx1s;
+    owner.sync.awPeriodTU = 16;
+    owner.sync.downCounterTU = 64;
+    memset(owner.sync.channels, social, 16);
+    memset(owner.sync.opClasses, 128, 16);
+    owner.sync.channels[8] = 6;
+    phone = owner;
+    phone.address[0] = 10;
+    phone.drx1s = 0;
+    for (unsigned j = 0; j < 16; ++j)
+        i.visitSlots[j] = phone.sync.channels[j] = (j & 4) ? 1 : social;
+    auto &sp = i.servicePeers;
+    sp.bind(phone.address, true);
+    const uint64_t base = RtgClock::wrapUS - 8 * visitPeriodUS + 777;
+    const auto &intent = i.controller.intent;
+    const auto &v = intent.peer;
+    auto tick = [&](uint64_t t) { fakeNow = t; i.dispatchAwWindow(&i, &i.timer); };
+    uint16_t selected = 0;
+    for (unsigned n = 0; n < 32; ++n) {
+        const auto start = base + n * visitPeriodUS;
+        const uint16_t aw = uint16_t(0xffe0 + n * 4);
+        const auto slot = (aw / 4) & 15;
+        fakeNow = start - visitPeriodUS;
+        owner.sync.awCounter = uint16_t(aw - 4);
+        phone.sync.awCounter = uint16_t(owner.sync.awCounter + 4 * shift);
+        owner.lastScheduleUS = owner.lastFrameUS = owner.lastDataRxUS = fakeNow;
+        phone.lastScheduleUS = phone.lastFrameUS = fakeNow;
+        sp.noteMedia(phone.address, fakeNow);
+        assert(i.serviceVisitPlan(&i.controller));
+        assert(v.purpose == VisitPeerWindow::Purpose::Joint && !v.supplemental);
+        assert(intent.stations.matches(owner.address, social) && sp.joint.active(fakeNow));
+        assert(sp.joint.primary == 0xfeff && sp.joint.native == 0x0f0f);
+        assert(sp.joint.media == RtgClock::project(0x0f0f, intent.llwVisit.cyclePhaseUS, sp.rtg.epochUS));
+        assert((v.mask & sp.joint.media) == sp.joint.media && v.slotCount() == 12);
+        if (!n) selected = v.mask;
+        assert(v.mask == selected && i.currentSessionPlan.serviceMask == selected);
+        assert(!memcmp(i.currentSessionPlan.tlv18.channels, v.channels, 16));
+        const bool away = (selected & (1u << slot)) != 0;
+        const auto ch = away ? social : 1;
+        assert(v.present(social, start) == away && v.channels[slot] == ch);
+        assert(i.currentSessionPlan.tlv18.widthsMhz[slot] == (away ? 80 : 20));
+        assert(sp.dataWindow.present(social, start) == (slot != 8));
+        assert(intent.llwVisit.present(social, start) == !((slot + shift) & 4));
+        MwxOffchannel::State radio{};
+        radio.home = 1;
+        radio.enabled = radio.syncEnabled = true;
+        radio.peer = v;
+        radio.sessionMode = intent.sessionMode;
+        radio.minHomeGapMs = intent.minHomeGapMs;
+        MwxOffchannel::Visit request{};
+        const auto lead = radio.entryLead(social);
+        assert(radio.due(start - lead, request) == away);
+        if (away && !v.present(social, start - 1)) {
+            assert(request.txStartUS == start);
+            assert(request.end + radio.returnMarginUS == start + 6 * visitPeriodUS);
+        }
+        tick(start - visitLeadUS);
+        i.activeChannel = ch;
+        tick(start);
+        assert(i.payload[28] == ch && i.lastAwStartUS == start);
+        uint32_t reported;
+        memcpy(&reported, i.payload, sizeof(reported));
+        assert(reported == aw);
+    }
+    const auto &stats = sp.jointStats;
+    assert(stats.starts == 32 && stats.planned == 24 && stats.matched == 24 && stats.home == 8);
+    assert(stats.primary == 30 && stats.media == 16 && stats.mediaHit == 16);
+    assert(i.rtgAwayPlanned == 16 && i.rtgAwayReported == 24);
+    // Missing a real move must not turn a planned channel into a hit.
+    unsigned n = 32;
+    while (!(selected & (1u << ((8 + n) & 15)))) ++n;
+    i.activeChannel = 1;
+    tick(base + n * visitPeriodUS);
+    assert(stats.planned == 25 && stats.matched == 24 && i.payload[28] == 1);
+    co.concurrentWcid = false;
+    assert(i.serviceVisitPlan(&i.controller) && !sp.joint.active(fakeNow));
+    assert(v.purpose != VisitPeerWindow::Purpose::Joint && !sp.dataWindow.mask);
+    co.concurrentWcid = true;
+    phone.sync.awPeriodTU = 32;
+    assert(i.serviceVisitPlan(&i.controller) && !sp.joint.active(fakeNow));
+    phone.sync.awPeriodTU = 16;
+    assert(i.serviceVisitPlan(&i.controller) && sp.joint.active(fakeNow));
+    sp.retireBinding();
+    assert(!sp.joint.active(fakeNow) && !sp.rtg.active(fakeNow));
+}
+
 int main() {
     visitIntent();
+    for (unsigned shift = 0; shift < 16; ++shift)
+        for (auto ch : {44,149}) jointClock(shift, ch);
     for (unsigned shift = 0; shift < 16; ++shift)
         for (auto phase : {0, 1000, 31234, 65535}) mixedClock(shift, phase);
     MtkAWDLInterface i;

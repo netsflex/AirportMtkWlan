@@ -31,6 +31,7 @@ body = r"""
 using MwxOffchannel::Phase;
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkLLWRxTiming.hpp>
+#include <HAL/MtkAwdlTid6Trace.hpp>
 
 using namespace MwxAwdlPeer;
 
@@ -147,10 +148,12 @@ struct mwx_softc {
     MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<mbuf_t>> sc_awdl_reorder[rxBaTids], sc_awdl_second_reorder[rxBaTids];
     MtkAwdl::AnnouncementCompletions sc_awdl_completions;
     MtkAwdl::LLWRxTiming sc_llw_timing{};
+    MtkAwdl::Tid6Trace sc_tid6{};
     struct {
         mbuf_t head, tail;
         uint8_t ta[6], channel, qosCtrl;
-        uint16_t sn;
+        uint16_t sn, rxWcid;
+        bool retry;
         uint64_t rxTimeUS;
         bool active;
     } sc_awdl_amsdu[rxBaTids], sc_awdl_second_amsdu[rxBaTids];
@@ -1538,7 +1541,7 @@ static void testLlwRxHandoff()
         memcpy(f + 10, nextMac, 6);
         ItlAWDL::write16(f + 22, sn << 4);
         f[24] = tid;
-        mwx_awdl_rx_data(&sc, &p, 149);
+        mwx_awdl_rx_data(&sc, &p, 149, wcid);
     };
     auto request = [&](uint16_t ssn, uint8_t token = 1, uint8_t tid = 7) {
         uint8_t frame[baRequestLength];
@@ -1808,14 +1811,14 @@ static void testDualStationRx()
         ItlAWDL::write16(f + 22, sn << 4);
         f[24] = 7;
         if (!fmt) {
-            mwx_awdl_rx_data(&sc, &p, channel);
+            mwx_awdl_rx_data(&sc, &p, channel, wcid);
             return;
         }
         f[24] |= 0x80;
         memcpy(f + 26, firstMac, 6);
         memcpy(f + 32, ta, 6);
         ieee80211_rxinfo rxi{channel, fmt << MWX_RXI_AMSDU_SHIFT};
-        assert(mwx_awdl_amsdu_rx(&sc, &p, &rxi));
+        assert(mwx_awdl_amsdu_rx(&sc, &p, &rxi, wcid));
     };
 
     // Both transmitters start with the same SN. Only B delivered before ADDBA.
@@ -2112,6 +2115,82 @@ static void testParkedPrimaryRx()
     assert(mwx_awdl_ba_rx(&sc, &p, 1) && !ba.pending);
 }
 
+static void testTid6Trace(bool enabled)
+{
+    using namespace MtkAwdl;
+    mwx_softc sc{};
+    sc.sc_tid6.enabled = enabled;
+    sc.sc_awdl_dual = sc.sc_awdl_dev_active = sc.sc_awdl_rx_ba_enabled = true;
+    sc.sc_awdl_tx_channel = sc.sc_awdl_assoc_channel = 149;
+    sc.sc_awdl_width = {CMD_CBW_80MHZ, 155};
+    sc.sc_offchan.sessionMode = SessionMode::HomeOnly;
+    sc.sc_offchan.syncEnabled = true;
+    memcpy(sc.sc_awdl_mac, firstMac, 6);
+    for (bool second : {false,true}) {
+        auto &peer = mwx_awdl_slot(&sc, second);
+        peer.bssMayExist = peer.active = peer.staMayExist = true;
+        peer.generation = second ? 5 : 11;
+        peer.channel = 149;
+        peer.width = sc.sc_awdl_width;
+        memcpy(peer.mac, nextMac, 6);
+        if (second) peer.mac[0] = 10;
+        peer.rxBa[6].active = true;
+        auto &q = second ? sc.sc_awdl_second_reorder[6] : sc.sc_awdl_reorder[6];
+        q.head = 4095;
+        q.window = 64;
+    }
+    delivered.clear();
+    enqueue = true;
+    uint8_t bytes[10][48]{};
+    Packet packets[10]{};
+    unsigned n = 0;
+    auto rx = [&](bool second, uint16_t sn, uint8_t channel, uint16_t hw, bool retry = false) {
+        auto &p = packets[n];
+        auto &f = bytes[n++];
+        p = {f,sizeof(f)};
+        f[0] = 0x88;
+        f[1] = retry ? 8 : 0;
+        memcpy(f + 4, firstMac, 6);
+        memcpy(f + 10, mwx_awdl_slot(&sc,second).mac, 6);
+        ItlAWDL::write16(f + 22, sn << 4);
+        f[24] = 6;
+        mwx_awdl_rx_data(&sc, &p, channel, hw);
+    };
+    const unsigned before = freed;
+    rxBaNowUS = 1000000;
+    rx(false, 0, 149, 13);
+    rx(true, 0, 149, 13);
+    rx(true, 0, 149, 13, true);
+    rx(true, 4095, 149, 13);
+    sc.sc_offchan.phase = Phase::Leaving;
+    rxBaNowUS += 59000;
+    rx(false, 4095, 1, 14, true);
+    rx(false, 4095, 1, 14);
+    rx(true, 1, 1, 13);
+    sc.sc_awdl_peer.rxBa[6].active = false;
+    rx(false, 1, 1, 14);
+    assert((delivered == std::vector<uint16_t>{4095, 0, 4095, 0, 1, 1}));
+    assert(sc.sc_awdl_reorder[6].head == 1 && sc.sc_awdl_second_reorder[6].head == 1);
+    assert(freed == before + n);
+    auto &a = sc.sc_tid6.data.station[0];
+    auto &b = sc.sc_tid6.data.station[1];
+    if (!enabled) {
+        assert(!a.serial && !b.serial);
+        return;
+    }
+    assert(a.received == 3 && a.old == 1 && !a.dup && a.buffered == 1 && a.bypass == 1);
+    assert(b.received == 3 && b.dup == 1 && !b.old && b.buffered == 1 && b.bypass == 1);
+    assert(a.ring[0].rxWcid == 13 && a.ring[0].generation == 11 && b.ring[0].generation == 5);
+    assert(a.ring[0].kind == 'B' && a.ring[0].depth == 1 && a.ring[0].firstReleaseUS == 0);
+    const auto &hit = a.ring[1];
+    assert(hit.kind == 'I' && hit.head == 4095 && hit.next == 1 && hit.sn == 4095);
+    assert(hit.channel == 1 && hit.phase == uint8_t(Phase::Leaving) && hit.flags == Tid6Trace::Retry);
+    assert(hit.queued == 1 && !hit.depth && hit.released == 2 && hit.firstReleaseUS == rxBaNowUS);
+    assert(hit.maxHoldUS == 59000 && !b.maxHoldUS && a.retry == 1 && b.retry == 1);
+    assert(b.ring[3].flags & Tid6Trace::Unselected);
+    assert(!(a.ring[3].flags & Tid6Trace::Unselected));
+}
+
 int main()
 {
     testBaActionAndState();
@@ -2133,6 +2212,8 @@ int main()
     testLlwRxHandoff();
     testDualStationRx();
     testParkedPrimaryRx();
+    testTid6Trace(false);
+    testTid6Trace(true);
 }
 """
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-wcid-test-") as path:

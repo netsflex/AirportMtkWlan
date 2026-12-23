@@ -16,11 +16,12 @@ mwx_offchan_publish(struct mwx_softc *sc)
     if (!controller) return;
     const auto &v = sc->sc_offchan;
     const char *names[] = {"Home", "Entering", "OffChannel", "Leaving", "Recovery"};
-    char stats[512];
+    char stats[640];
     snprintf(stats, sizeof(stats),
         "en=%u 2g=%u dwellMs=%u homeMs=%u enters=%u returns=%u fails=%u pmFail=%u lastErr=%u "
         "enterUs=%u/%u/%u retUs=%u/%u/%u cur=%u awayBw=%u rx=%u tx=%u state=%s mode=%s hd=%u ib=%u paused=%u "
-        "rxOpen=%u actionRx=%u localDataRx=%u dataAck=%u dataFail=%u boost=%u peerAlign=%u sweep=%u peerVis=%u serviceVis=%u",
+        "rxOpen=%u actionRx=%u localDataRx=%u dataAck=%u dataFail=%u boost=%u peerAlign=%u sweep=%u peerVis=%u serviceVis=%u "
+        "follow=%u browse=%u setup=%u",
         v.enabled, v.twoGHz, v.dwellMs, v.homeMs, v.enters, v.returns, v.fails, v.pmFail, v.lastErr,
         v.enterTime.minimum, v.enterTime.last, v.enterTime.maximum, v.returnTime.minimum,
         v.returnTime.last, v.returnTime.maximum, v.physical(), unsigned(v.awayWidthMhz()),
@@ -28,7 +29,8 @@ mwx_offchan_publish(struct mwx_softc *sc)
         MtkAwdl::sessionModeName(v.sessionMode),
         unsigned(v.allowHomeData), unsigned(v.infraBusy(mwx_now_us())), v.paused,
         v.openUnicast, v.actionRx, v.localDataRx, v.dataAck, v.dataFailed,
-        v.discoveryBoost, v.peerAligned(mwx_now_us()), v.sweepVisits, v.peerVisits, v.serviceVisits);
+        v.discoveryBoost, v.peerAligned(mwx_now_us()), v.sweepVisits, v.peerVisits, v.serviceVisits,
+        v.followVisits, v.browseVisits, v.setupVisits);
     sc->sc_offchan_published_rx = v.rx;
     sc->sc_offchan_published_tx = v.tx;
     sc->sc_offchan_published_us = mwx_now_us();
@@ -36,6 +38,23 @@ mwx_offchan_publish(struct mwx_softc *sc)
     controller->setProperty("MtkAwdlOffchanRx", v.rx, 32);
     controller->setProperty("MtkAwdlOffchanTx", v.tx, 32);
     controller->setProperty("MtkAwdlOffchanEnters", v.enters, 32);
+    const auto &drain = v.drain;
+    snprintf(stats, sizeof(stats),
+        "hold=%u leadUs=%u armed=%u early=%u preBusy=%u pending=%u drained=%u expired=%u hardWait=%u hardBusy=%u "
+        "llw=%u shared=%u other=%u returnBusy=%u moveFail=%u returnFail=%u",
+        drain.holding(sc->sc_offchan_published_us), drain.leadUS, drain.armed, drain.early, drain.preBusy,
+        drain.pending, drain.drained, drain.expired, drain.hardWait, drain.hardBusy, drain.busyLlw, drain.busyShared,
+        drain.busyOther, drain.returnBusy, drain.moveFailed, drain.returnFailed);
+    controller->setProperty("MtkAwdlDrain", stats);
+    const auto &tx = v.llwTx;
+    snprintf(stats, sizeof(stats),
+        "free0=%u free1=%u free2=%u free3=%u edge=%u edgeFail=%u recent=%u recentFail=%u "
+        "late=%u lateFail=%u slow=%u slowFail=%u maxUs=%u ask=%u txs=%u unmatched=%u "
+        "ackTimeout=%u rtsTimeout=%u queueTimeout=%u txopTimeout=%u",
+        tx.status[0], tx.status[1], tx.status[2], tx.status[3], tx.edge, tx.edgeFail, tx.recent,
+        tx.recentFail, tx.late, tx.lateFail, tx.slow, tx.slowFail, tx.maxUS, tx.requests, tx.reports,
+        tx.unmatched, tx.ackTimeout, tx.rtsTimeout, tx.queueTimeout, tx.txopTimeout);
+    controller->setProperty("MtkLLWVisitTx", stats);
 #ifdef KERNEL
     {
         const auto &d = sc->sc_pm_diag;
@@ -54,6 +73,7 @@ mwx_offchan_publish(struct mwx_softc *sc)
 static void
 mwx_offchan_cancel(struct mwx_softc *sc)
 {
+    sc->sc_offchan.drain.clear();
     if (!sc->sc_offchan.inVisit()) return;
     sc->sc_offchan.cancelled = true;
     wakeup(&sc->sc_offchan);
@@ -67,6 +87,8 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
     return ih->workloop->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
         auto *sc = static_cast<struct mwx_softc *>(arg);
         auto &v = sc->sc_offchan;
+        v.drain.clear();
+        v.drain.leadUS = 0;
         bzero(v.slots, sizeof(v.slots));
         v.syncEnabled = false;
         v.guardServicePeers = false;
@@ -124,9 +146,39 @@ static bool
 mwx_offchan_due(struct mwx_softc *sc, MwxOffchannel::Visit &visit)
 {
     auto &v = sc->sc_offchan;
-    if (!v.due(mwx_now_us(), visit) || !mwx_offchan_ready(sc)) return false;
-    return mwx_offchan_allowed(sc, visit.channel) &&
-        ieee80211_chan2ieee(&sc->sc_ic, sc->sc_ic.ic_bss->ni_chan) == v.home;
+    const auto now = mwx_now_us();
+    const bool due = v.due(now, visit);
+    // Use the same planner for lookahead and departure. This includes the
+    // actual home gap, PM backoff, peer clock, entry lead and minimum dwell.
+    const bool cross = sc->sc_hwtype == MWX_HW_MT7922 && v.phase == Phase::Home &&
+        v.normalSwitch && v.home && v.home <= 14 && v.peerAligned(now) &&
+        MtkAwdl::isSocial5G(v.peer.channel) &&
+        (v.sessionMode == MtkAwdl::SessionMode::OffChannelSession ||
+         (v.sessionMode == MtkAwdl::SessionMode::HomeSession && v.peer.supplemental));
+    if ((!due && (!cross || !v.drain.leadUS || !v.due(now + v.drain.leadUS, visit))) ||
+        !mwx_offchan_ready(sc) || !mwx_offchan_allowed(sc, visit.channel) ||
+        ieee80211_chan2ieee(&sc->sc_ic, sc->sc_ic.ic_bss->ni_chan) != v.home) {
+        v.drain.clear();
+        return false;
+    }
+    if (!cross || !visit.aligned) {
+        v.drain.clear();
+        return due;
+    }
+    return v.drain.ready(visit, now, due, sc->sc_awdl_completions.dataInFlight);
+}
+
+static void
+mwx_offchan_data_drained(struct mwx_softc *sc)
+{
+    auto &v = sc->sc_offchan;
+    if (v.phase == Phase::Entering) {
+        wakeup(&v);
+    } else if (v.phase == Phase::Home && v.drain.waiting && mwx_offchan_ready(sc)) {
+        // Wake the worker directly on the last completion. The slot timer
+        // also rechecks the deadline if firmware withholds a completion.
+        task_add(sc->sc_nswq, &sc->sc_offchan_task);
+    }
 }
 
 struct MwxVisitRadio {
@@ -148,13 +200,25 @@ struct MwxVisitRadio {
         }
     }
     int drain() {
-        const uint64_t budget = sc->sc_offchan.phase == Phase::Leaving ? 10000 : 5000;
+        auto &v = sc->sc_offchan;
+        const bool leaving = v.phase == Phase::Leaving;
+        const uint64_t budget = leaving ? 10000 : 5000;
         const auto end = now() + budget;
+        const auto &counts = sc->sc_awdl_completions;
+        if (!leaving && counts.dataInFlight) ++v.drain.hardWait;
         // On return, include pending management replies on the away channel.
-        while (sc->sc_awdl_completions.dataInFlight || (sc->sc_offchan.phase == Phase::Leaving &&
-               sc->sc_offchan.awayMgmtInFlight)) {
+        while (counts.dataInFlight || (leaving && v.awayMgmtInFlight)) {
+            if (!leaving && v.cancelled) return 0;
             auto t = now();
-            if (t >= end) return EBUSY;
+            if (t >= end) {
+                if (!leaving) {
+                    ++v.drain.hardBusy;
+                    v.drain.busyLlw += v.drain.llwInFlight != 0;
+                    v.drain.busyShared += counts.sharedInFlight != 0;
+                    v.drain.busyOther += counts.dataInFlight > v.drain.llwInFlight + counts.sharedInFlight;
+                }
+                return EBUSY;
+            }
             sleepUntil(min(t + 1000, end));
         }
         return 0;
@@ -240,6 +304,7 @@ struct MwxVisitRadio {
         mt7921_mac_set_timing(sc, ch);
     }
     void changed() {
+        if (sc->sc_tid6.enabled) sc->sc_tid6.radio(mwx_now_us(), sc->sc_offchan);
         if (sc->sc_offchan.phase == Phase::Entering)
             ifq_set_oactive(&sc->sc_ic.ic_if.if_snd);
         if (sc->sc_offchan.phase == Phase::Recovery) {
@@ -542,6 +607,7 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
          now - sc->sc_offchan_published_us >= 100000))
         mwx_offchan_publish(sc);
     if (!slots || !v.enabled) {
+        v.drain.leadUS = 0;
         v.urgentChannel = v.lastAwayChannel = 0;
         v.lastSweepBoosted = false;
         v.sessionMode = MtkAwdl::SessionMode::Discovery;
@@ -558,8 +624,11 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
     // The interface checks this channel before requesting service visits.
     const auto home = sc->sc_awdl_assoc_channel ? sc->sc_awdl_assoc_channel : sc->sc_awdl_tx_channel;
     if (v.phase == Phase::Home && home != v.home) {
+        v.drain.clear();
+        v.drain.leadUS = 0;
         v.home = home;
         v.homeSince = now;
+        if (sc->sc_tid6.enabled) sc->sc_tid6.radio(now, v);
         v.infraWindowStartUS = v.infraBusyUntil = 0;
         v.infraWindowBytes = 0;
         v.consecutivePmFails = 0;

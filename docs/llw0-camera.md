@@ -64,21 +64,39 @@ On a permitted 2.4 GHz home channel, the bound LLW peer can receive replies for 
 
 ### Cross-channel service visits
 
-The data owner retains its station and BA state. When an off-channel data session already exists, LLW can use the overlap between the physical visit and the bound peer's own availability windows. The driver keeps the existing visit channel, width and timing. A disjoint peer schedule can still leave no usable overlap.
+The data owner retains its station and BA state. With concurrent WCIDs and normal switching on MT7922, a 2.4 GHz home channel can share one radio schedule between an off-channel data owner and a distinct bound LLW peer. Both peers must have fresh 16 TU clocks and advertise the same permitted social channel, 44 or 149, at a compatible width. Other off-channel sessions keep the owner's visits and allow LLW only during overlap with the bound peer.
+
+The scheduler projects both peers' availability onto the owner's RTG clock. TLV 18 on both bands and the radio use the same repeating 16-entry sequence. Each entry spans four AWs (65.536 ms). A visit can use up to six consecutive entries. At least two entries separate visits, including across the cycle boundary, to accommodate both channel changes and the minimum home dwell. The scheduler maximizes the sum of the fractions of each peer's available entries covered. It uses native slot overlap and the edges of peer bursts to resolve ties, then minimizes idle entries, switches and the cost of the return margin.
+
+Both unicast paths still check the destination's original clock. A media frame can wait for the exact opening inside a projected entry. Regular data for the owner stops early enough to drain before that peer leaves, even when the radio stays for LLW. The shared schedule expires with the earliest station lease, peer window or RTG deadline.
 
 During discovery or a home session, the driver uses the latest schedule from the bound peer, valid for up to six seconds. It prefers slots shared with the native channel sequence. With no common slots it tries at most one advertised opportunity per four slots. Dense sequences reserve at least half the slots for home. The driver advertises the mixed sequence in TLV 18 while the binding needs these visits. A pending MI can use an earlier window if there is time to return home before the reserved visit.
 
 On MT7922 with a 2.4 GHz association, a cross-band LLW session can use a fresh 16 TU peer clock. The data owner supplies the reference when available. A bound media peer can supply it during discovery or when the home owner has no schedule. The native availability window events and the synchronization counters in announcements use this reference on both channels. The scheduler maps each destination's slots to the reference by time overlap. Actual transmissions still require the destination's own window and a valid radio interval.
 
-After LLW arrives at home, additional media visits require a mixed schedule advertising home and a 5 GHz social channel, a valid clock and common native slots. The driver can still use overlapping time on an existing data visit. It never extends a visit to complete station setup.
+After LLW arrives at home, separate supplemental media visits require a mixed schedule advertising home and a 5 GHz social channel, a valid clock and common native slots. The driver can still use overlapping time on an existing data visit. It never extends a visit to complete station setup.
 
-When a home session takes over, a second peer with a recent away data ACK or reception can retain service windows for up to 1.5 seconds after that traffic. Only frames addressed to that peer may leave the ordinary FIFO during its supplemental window. The home station keeps its WCID and BA ownership. A binding starts a six-second probing interval. LLW traffic and pending MI for that binding refresh the interval. Repeated configuration and discovery traffic alone do not renew it.
+When a home session takes over, a second peer with a recent away data ACK or reception can retain service windows for up to 1.5 seconds after that traffic. Only frames addressed to that peer may leave the ordinary FIFO during its supplemental window. The home station keeps its WCID and BA ownership.
 
-Supplemental visits allow up to 131 ms of dwell and require at least 60 ms back home between visits. Scan exclusion, power-save handshakes, retry backoff and the return margin still apply. The LLW FIFO checks the binding generation, channel, peer window and HAL transmit interval before each submission. It can submit up to four frames per batch. A waiting frame leaves the ordinary home FIFO free to drain.
+Supplemental media visits allow up to 131 ms of dwell and require at least 60 ms back home between visits. Scan exclusion, power-save handshakes, retry backoff and the return margin still apply. The LLW FIFO checks the binding generation, channel, peer window and HAL transmit interval before each submission. It can submit up to four frames per batch. A waiting frame leaves the ordinary home FIFO free to drain.
+
+### Following a resident peer from 2.4 GHz
+
+With concurrent WCIDs and normal channel switching enabled on MT7922, a 2.4 GHz home session can use the following opportunities. The counters in `MtkAwdlOffchanStats` count entries into the away phase. They do not measure packet delivery.
+
+| Counter | Radio policy |
+| --- | --- |
+| `follow` | Follow the resident owner's fresh mixed 16 TU schedule on 149 or 44. Home data or an ACK within 1.5 seconds and a schedule younger than two seconds are required. The social slots may occupy at most half the cycle and four consecutive slots. Return starts before the next home block. The minimum home gap is 100 ms. |
+| `browse` | During the quiet remainder of the six-second home lease, use one run of up to two native social slots per cycle for discovery. An outbound multicast mDNS query can request a single slot if the native sequence has no eligible social channel. The minimum home gap is 350 ms. |
+| `setup` | A new LLW binding or a matching unicast MI after expiry can start a twelve-second setup interval. Each peer schedule still expires after six seconds. Repeated configuration and discovery frames cannot extend setup. The first media packet switches to the usual six-second activity interval, refreshed by LLW traffic and pending MI for that binding. |
+
+The first two opportunities yield to bulk traffic, a busy infrastructure link, a competing active home peer and existing service reservations. A resident owner can share the overlap with a reserved service visit on the same channel. Its ordinary replies use the basic data path without changing the resident WCID or BA state. A discovery-only visit permits multicast mDNS queries from the ordinary queue.
 
 Compare deltas in `MtkAwdlUnicastMI` with `MtkAwdlSessionState.service` and `mask` for the planned supplemental channel and slots. `MtkAwdlOffchanStats.serviceVis` counts actual supplemental visits, a subset of `peerVis`. Sharing an existing data visit leaves `serviceVis` unchanged. In `MtkLLWAudio`, check `visitDepth` for queued frames, `awayTx` for off-channel submissions and `awayRx` for off-channel deliveries to Skywalk.
 
 `MtkAwdlRtgWindows` counts native window starts while the shared clock is in use. `planned` counts starts scheduled on 44 or 149, `matched` counts those reporting the scheduled channel and `reported` counts all starts reporting either channel. These are window boundary observations. Use media counters to verify delivery.
+
+For joint visits, compare deltas in `MtkAwdlJointWindows`. `starts` counts RTG events with a live joint plan. `matched / planned` measures physical arrivals on the advertised away channel. `home` counts correct home arrivals and `moving` counts events during a transition. `primaryHit / primary` and `mediaHit / media` measure coverage of each projected peer mask at those boundaries. A shared entry can count for both peers. `lastPrimary`, `lastMedia`, `lastNative` and `lastAway` retain the most recent masks after the plan ends. Bit zero denotes RTG entry zero.
 
 ### Experimental dual WCID on MT7922
 
@@ -132,6 +150,14 @@ During an existing away visit, these waiting small frames can use up to four add
 
 After 4.096 ms of waiting, an eligible flow can reserve space as the owner refills its aggregate. When shared credit runs out the owner leaves two slots free. If an ordinary datagram needs a shorter queue, the owner can briefly stop refilling above the non-aggregate limit. These restrictions share a maximum of 4.096 ms per 32.768 ms and require a valid window. A waiting datagram can also use one existing shared credit above the non-aggregate limit once per 16.384 ms. The total budget and TCP-only home restriction always apply. Set `amtk_awdl_sched=0` to compare the original FIFO policy with both WCIDs reserved.
 
+### Draining home traffic before a visit
+
+For aligned 5 GHz visits from a 2.4 GHz association, the MT7922 checks the normal visit plan up to 10 ms ahead. The lead starts at zero. Each visit adjusts it by the time spent waiting for outstanding data at departure minus 2 ms, clamped to 0–10 ms. Reaching the wait limit selects the full lead for the next opportunity. A valid data session or supplemental service visit can stop new AWDL data submissions while the radio is still at home. The interface keeps ordinary, shared, group and LLW packets queued. The HAL checks admission again before allocating a descriptor. Infrastructure data and AWDL management remain eligible during this stage.
+
+If descriptors are still outstanding when the visit becomes due, the last completion wakes the worker. The slot timer limits this wait to 10 ms and preserves the planner's 30 ms minimum remaining window plus 3 ms for dispatch. Repeated checks cannot extend the hold. A changed owner, an ineligible plan or a scan releases it. The worker rechecks the plan before suspending the infrastructure queue. The final 5 ms drain must succeed before PM=1. The existing PM backoff and return sequence still apply.
+
+Discovery sweeps, standalone operation, same-band visits and MT7921 use the original entry policy.
+
 ### Reading the counters
 
 | Property | Interpretation |
@@ -154,6 +180,10 @@ After 4.096 ms of waiting, an eligible flow can reserve space as the owner refil
 | `MtkLLWAudio.secondTid7` | Cumulative secondary TID 7 submissions. This can stay flat when WCID 14 carries LLW. |
 | `MtkAwdlRxBaStats` | `head` and `q` describe WCID 14 TID 0. Fields ending in `7` describe WCID 13 TID 7. `rx7` counts MPDUs submitted to reorder, including retries. `homeEdge7` and `awayEdge7` count submissions outside the respective channel gate. `ooo7` counts buffered MPDUs and `to7` counts expired gaps. `head7` and `q7` show the current head and queue depth. Compare counter deltas within a station generation. |
 | `MtkLLWRoutes` | `homeReply` counts submissions through the 2.4 GHz reply path. `homeOK` and `homeFail` cover all home LLW completions. `awayTid7Wcid13` and `awayOther` count visit submissions. Compare each with `away13OK` / `away13Fail` or `otherOK` / `otherFail`. Firmware completion alone cannot confirm media delivery. |
+| `MtkAwdlDrain` | `leadUs` gives the current admission lead. `early` counts holds armed before the visit was due. `preBusy` counts early holds with data in flight. `pending` counts visits still waiting at departure, `drained` counts those cleared at home and `expired` counts handoffs to the final drain with data still in flight. Cancellation can end a wait without either outcome. |
+| `MtkAwdlDrain` errors | `hardBusy` counts final entry drain timeouts. `llw`, `shared` and `other` indicate which kinds of data were outstanding at timeout and may overlap. `returnBusy` counts return drain timeouts. `moveFail` and `returnFail` count failed radio moves. See `MtkAwdlPmDiag` for PM=1 outcomes. |
+| `MtkLLWVisitTx` | WCID 13 away TID 7 completions by raw TX_FREE status (`free0` is success). `edge` marks submission within 5 ms of the earlier of the peer window end and the radio TX cutoff. `recent` requires data from this station on its installed channel in the last 20 ms of this visit. `late` marks completion after the radio TX cutoff or outside the original visit. `slow` marks at least 10 ms to completion. The groups overlap. Each has a corresponding failure count. Completion time includes host processing. |
+| `MtkLLWVisitTx` samples | Up to one in four eligible frames requests a separate Connac2 TXS report. Negotiation probes take priority. `txs` counts reports matched by WCID, station generation, sequence and age. ACK, RTS, queue and TXOP timeout bits are independent. Compare their deltas with matched reports. |
 | `MtkLLWBa7` | `state` and `run` describe primary TX negotiation. `sent`, `active` and `agg` accumulate requests, activations and BA-enabled submissions across stations. Compare deltas within one session. |
 
 Firmware completions and the shared reorder drop count cannot establish per-peer delivery. Check the application separately.

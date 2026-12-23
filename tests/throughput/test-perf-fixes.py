@@ -439,7 +439,7 @@ static int mwx_tx(mwx_softc *sc, mbuf *m, ieee80211_node*, bool doorbell = true)
     return rv;
 }
 static uint8_t rxChannel;
-static int mt7921_mac_fill_rx(mwx_softc*, mbuf*, ieee80211_rxinfo *rxi) {
+static int mt7921_mac_fill_rx(mwx_softc*, mbuf*, ieee80211_rxinfo *rxi, uint16_t &) {
     rxi->rxi_chan = rxChannel;
     rxi->rxi_flags = g_next_rx_flags;
     return 0;
@@ -453,8 +453,8 @@ static void mwx_amsdu_add(mwx_softc *sc, mbuf *m, ieee80211_rxinfo*, mbuf_list*)
 }
 static void mwx_amsdu_flush(mwx_softc *sc, mbuf_list*) { g_amsdu_flush_calls++; sc->sc_amsdu_n = 0; }
 static void mwx_rx_deliver(mwx_softc*, mbuf *m, ieee80211_rxinfo*, mbuf_list*) { g_rx_deliver_calls++; m_freem(m); }
-static void mwx_awdl_rx_data(mwx_softc *, mbuf *m, uint8_t) { m_freem(m); }
-static bool mwx_awdl_amsdu_rx(mwx_softc *, mbuf *, const ieee80211_rxinfo *) { return false; }
+static void mwx_awdl_rx_data(mwx_softc *, mbuf *m, uint8_t, uint16_t) { m_freem(m); }
+static bool mwx_awdl_amsdu_rx(mwx_softc *, mbuf *, const ieee80211_rxinfo *, uint16_t) { return false; }
 static bool mwx_offchan_split(mwx_softc *, mbuf *, uint8_t) { return false; }
 static bool mwx_awdl_rx_ba_bar(mwx_softc *, mbuf *, uint8_t) { return false; }
 static bool g_awdl_ba_consumed = false;

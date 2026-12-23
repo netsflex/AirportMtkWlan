@@ -288,9 +288,10 @@ inline bool isLLWData(const uint8_t *frame, size_t length)
         LLWFlows::candidate(view.bytes, view.length);
 }
 
+constexpr size_t llwControlMax = 256;
 inline bool isLLWControl(const uint8_t *frame, size_t length)
 {
-    return length <= 256 && isLLWData(frame, length);
+    return length <= llwControlMax && isLLWData(frame, length);
 }
 
 inline bool buildData(const uint8_t *ethernet, size_t length, uint16_t sequence,

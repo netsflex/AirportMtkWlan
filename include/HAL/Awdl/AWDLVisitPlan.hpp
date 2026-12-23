@@ -171,6 +171,7 @@ inline uint64_t visitEntryLead(uint32_t lastEnterUS, uint8_t homeChannel, uint8_
 }
 
 struct VisitPeerWindow {
+    enum class Purpose : uint8_t { Session, Follow, Browse, Setup, Joint };
     uint64_t cyclePhaseUS, validUntilUS;
     uint32_t periodUS;
     uint16_t mask;
@@ -181,6 +182,11 @@ struct VisitPeerWindow {
     uint8_t address[6] = {};
     bool supplemental = false;
     uint64_t dataUntilUS = 0;
+    Purpose purpose = Purpose::Session;
+
+    bool opportunistic() const {
+        return purpose == Purpose::Follow || purpose == Purpose::Browse;
+    }
 
     bool present(uint8_t ch, uint64_t now) const {
         if (!mask || !periodUS || ch != channel || now >= validUntilUS) return false;
@@ -254,6 +260,100 @@ struct VisitPeerWindow {
             end += periodUS;
         if (end > validUntilUS) end = validUntilUS;
         return now < end ? VisitRun{now, end} : VisitRun{};
+    }
+};
+
+// A single radio calendar in the RTG epoch. Peer masks describe opportunities,
+// never permission to transmit to the other station.
+struct JointVisits {
+    uint16_t primary = 0, media = 0, native = 0, away = 0;
+    uint64_t untilUS = 0;
+
+    // Six entries plus the maximum 35 ms entry lead fit the 435 ms
+    // return deadline. Two home entries leave room for both moves and
+    // the 60 ms minimum home dwell, even across entry 15 -> 0.
+    static constexpr unsigned maxAway = 6, minHome = 2;
+
+    bool active(uint64_t now) const { return away && now < untilUS; }
+
+    static uint16_t choose(uint16_t owner, uint16_t llw, uint16_t nativeMask) {
+        if (!owner || !llw) return 0;
+        // Maximize the sum of the fractions served on the two stations.
+        // Multiplying by both populations keeps comparisons integral and
+        // makes a sparse peer's few opportunities count proportionally.
+        struct Choice {
+            uint16_t mask = 0, coverage = 0;
+            uint8_t aligned = 0, edges = 0, idle = 0, visits = 0, tailCost = 0;
+
+            bool better(const Choice &other) const {
+                if (coverage != other.coverage) return coverage > other.coverage;
+                if (aligned != other.aligned) return aligned > other.aligned;
+                if (edges != other.edges) return edges > other.edges;
+                if (idle != other.idle) return idle < other.idle;
+                if (visits != other.visits) return visits < other.visits;
+                return tailCost < other.tailCost;
+            }
+        } best;
+        const unsigned ownerWeight = __builtin_popcount(llw);
+        const unsigned llwWeight = __builtin_popcount(owner);
+        // On ties, keep the first and last opportunity of each burst to
+        // avoid extending the gap while that peer is on another channel.
+        const auto edges = [](uint16_t mask) {
+            const uint16_t prev = uint16_t((mask << 1) | (mask >> 15));
+            const uint16_t next = uint16_t((mask >> 1) | (mask << 15));
+            return uint16_t(mask & ~(prev & next));
+        };
+        const uint16_t ownerEdges = edges(owner), llwEdges = edges(llw);
+        // Cut the ring at each possible home break. For a prefix, either
+        // stay home at its last entry or append a run after a full break.
+        // A single unused slot may bridge two useful slots on one visit.
+        constexpr unsigned span = 16 - minHome;
+        for (unsigned first = 0; first < 16; ++first) {
+            Choice prefix[span + 1]{};
+            for (unsigned end = 1; end <= span; ++end) {
+                prefix[end] = prefix[end - 1];
+                Choice run{};
+                for (unsigned len = 1; len <= maxAway && len <= end; ++len) {
+                    const unsigned start = end - len;
+                    const uint16_t bit = uint16_t(1u << ((first + start) & 15));
+                    run.mask |= bit;
+                    if (!((owner | llw) & bit)) {
+                        if (len == 1) break;
+                        ++run.idle;
+                        continue;
+                    }
+                    if (owner & bit) run.coverage += ownerWeight;
+                    if (llw & bit) run.coverage += llwWeight;
+                    // The last entry loses TX time to drain and retuning.
+                    // Prefer taking that margin from a less scarce slot.
+                    if (len == 1) run.tailCost = uint8_t(run.coverage);
+                    if (nativeMask & bit) ++run.aligned;
+                    if (ownerEdges & bit) ++run.edges;
+                    if (llwEdges & bit) ++run.edges;
+                    auto candidate = prefix[start > minHome ? start - minHome : 0];
+                    candidate.mask |= run.mask;
+                    candidate.coverage += run.coverage;
+                    candidate.aligned += run.aligned;
+                    candidate.edges += run.edges;
+                    candidate.idle += run.idle;
+                    candidate.tailCost += run.tailCost;
+                    ++candidate.visits;
+                    if (candidate.better(prefix[end])) prefix[end] = candidate;
+                }
+            }
+            if (prefix[span].better(best)) best = prefix[span];
+        }
+        return best.mask;
+    }
+
+    void update(uint16_t owner, uint16_t llw, uint16_t nativeMask, uint64_t until) {
+        if (owner != primary || llw != media || nativeMask != native) {
+            primary = owner;
+            media = llw;
+            native = nativeMask;
+            away = choose(primary, media, native);
+        }
+        untilUS = until;
     }
 };
 

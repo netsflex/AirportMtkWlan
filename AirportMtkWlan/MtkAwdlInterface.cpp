@@ -1480,6 +1480,7 @@ void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *sou
     self->lastAwStartUS = start;
     if (aligned) {
         ++self->rtgStarts;
+        self->servicePeers.noteJointStart(number / 4, self->activeChannel, self->infraChannel, now);
         if (MtkAwdl::isSocial5G(expected)) {
             ++self->rtgAwayPlanned;
             if (channel == expected) ++self->rtgAwayMatched;
@@ -2154,6 +2155,17 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
             snprintf(text, sizeof(text), "starts=%u planned=%u matched=%u reported=%u",
                 rtgStarts, rtgAwayPlanned, rtgAwayMatched, rtgAwayReported);
             setProperty("MtkAwdlRtgWindows", text);
+            const auto &s = servicePeers.jointStats;
+            if (s.starts) {
+                char windows[256];
+                snprintf(windows, sizeof(windows),
+                    "starts=%u planned=%u matched=%u home=%u moving=%u primary=%u primaryHit=%u "
+                    "media=%u mediaHit=%u lastPrimary=0x%04x lastMedia=0x%04x lastNative=0x%04x lastAway=0x%04x",
+                    s.starts, s.planned, s.matched, s.home, s.moving, s.primary, s.primaryHit,
+                    s.media, s.mediaHit, unsigned(s.lastPrimary), unsigned(s.lastMedia),
+                    unsigned(s.lastNative), unsigned(s.lastAway));
+                setProperty("MtkAwdlJointWindows", windows);
+            }
             rtgPublished = rtgStarts;
             rtgPublishedUS = now;
         }
@@ -2653,6 +2665,7 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
     nextPeerVisitUS = 0;
     if (!slots) {
         servicePeers.clearPlan();
+        servicePeers.homeVisits = {};
         heldVisit = {};
         awayProbe.reset();
         publishAwayProbeState();
@@ -2805,6 +2818,30 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
     }
     const bool urgentIsUnicast = urgentChannel && now < urgentUntil &&
         (!txQueue.count || !(dataFrames[txQueue.head].bytes[0] & 1));
+    MtkAwdl::VisitPeerWindow homeVisit{};
+    if (splitEnabled && !urgentIsUnicast && txQueue.count < MtkAwdl::HomeVisits::queueLimit &&
+        (!stations.channel || stations.channel == infraChannel) &&
+        !servicePeers.binding.matches(lastCompletions.residentPrimaryMac)) {
+        const bool discover = boost || unicastMI.pending ||
+            (servicePeers.starting && now < servicePeers.mediaUntilUS);
+        homeVisit = servicePeers.homeVisits.candidate(radio, lastCompletions, observedPeers,
+                                                      slots, discover, now);
+        const bool follow = homeVisit.purpose == MtkAwdl::VisitPeerWindow::Purpose::Follow;
+        const bool otherHome = hasHomeOwner && memcmp(homeOwnerMac, homeVisit.address, 6);
+        const bool otherVisit = peer.mask && (!follow || peer.channel != homeVisit.channel ||
+                                               memcmp(peer.address, homeVisit.address, 6));
+        if (otherHome || otherVisit) homeVisit = {};
+        // Hearing the resident on the social leg of its own sequence
+        // must not move its data station or renegotiate aggregation.
+        const bool retain = visiting && currentSessionPlan.policy.mode == MtkAwdl::SessionMode::HomeSession &&
+            currentSessionPlan.matchesOwner(homeVisit.address);
+        if (homeVisit.mask && (follow || retain)) {
+            homeSessionRecent = hasHomeOwner = true;
+            homeSessionLive = follow;
+            memcpy(homeOwnerMac, homeVisit.address, sizeof(homeOwnerMac));
+            homeLockSrc = 0;
+        }
+    }
     const bool awaySessionActive = peer.mask != 0 || urgentIsUnicast;
     const bool homeSessionActive = awaySessionActive ? homeSessionLive : homeSessionRecent;
     const uint8_t awayTarget = peer.mask ? peer.channel : (urgentIsUnicast ? urgentChannel : 0);
@@ -2836,7 +2873,7 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
     intent.peer = peer;
     if (serviceEnabled) {
         servicePeers.planVisits(currentSessionPlan, intent.peer, radio, observedPeers,
-                                unicastMI, slots, now);
+                                unicastMI, slots, now, splitEnabled, homeVisit);
     } else {
         servicePeers.clearPlan();
     }
@@ -3149,6 +3186,8 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
             slot.heldForChannel = 0;
             slot.length = uint16_t(length);
             memcpy(slot.bytes, base + offset, length);
+            if (self->infraAllowed && self->infraChannel && self->infraChannel <= 14)
+                self->servicePeers.homeVisits.noteTx(slot.bytes, length, now);
         } else {
             ++self->dataRejected;
         }
@@ -3294,6 +3333,9 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
 
     MtkAwdl::AnnouncementCompletions counts;
     const bool haveCounts = controller->readAwdlAnnouncementCompletions(counts);
+    // Keep every lane queued while the home radio drains. The slot timer
+    // and channel notifications run independently of the data pump.
+    if (haveCounts && counts.homeDataHeld) return;
     auto currentRadio = [&]() {
         auto radio = buildRadioProfile();
         if (haveCounts) {
@@ -3331,8 +3373,9 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
                 if (counts.visitTxNotBefore <= t && visitWindow.present(activeChannel, t)) return true;
                 // The radio often arrives before the guest's first slot.
                 // Wake inside the overlap even if the owner's FIFO is empty.
-                if (dataPump && !dataPumpPending && !servicePeers.dataWindow.mask &&
-                    currentSessionPlan.policy.mode == MtkAwdl::SessionMode::HomeSession) {
+                if (dataPump && !dataPumpPending && (servicePeers.joint.active(t) ||
+                    (!servicePeers.dataWindow.mask &&
+                     currentSessionPlan.policy.mode == MtkAwdl::SessionMode::HomeSession))) {
                     const auto from = counts.visitTxNotBefore > t ? counts.visitTxNotBefore : t;
                     const auto run = visitWindow.nextRun(from, 0);
                     if (run.endUS && run.enterUS > t && run.enterUS < counts.visitTxUntil) {
@@ -3409,7 +3452,9 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         return haveCounts && counts.visitsAvailable && !head.lowLatency &&
             currentSessionPlan.serviceChannel == activeChannel &&
             currentRadio().canVisitSocial(activeChannel) && window.present(activeChannel, t) &&
-            !memcmp(head.bytes, window.address, 6);
+            ((window.purpose != MtkAwdl::VisitPeerWindow::Purpose::Browse &&
+              !memcmp(head.bytes, window.address, 6)) ||
+             (window.opportunistic() && MtkAwdl::HomeVisits::mdnsQuery(head.bytes, head.length)));
     };
     if (!visitBurst && !cross.grant.untilUS && !canDrainData(now)) return;
     uint8_t cachedDst[6] = {};
@@ -3437,6 +3482,8 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         }
         if (!txQueue.count) return true;
         auto &head = dataFrames[txQueue.head];
+        if (serviceOnly && servicePeers.dataWindow.opportunistic() && canDrainData(now))
+            return false;
         // A shared reply is already confirmed on home. It cannot request
         // an off-channel visit on behalf of the scheduling owner.
         if (head.lowLatency && currentSessionPlan.hasOwner &&
@@ -3723,6 +3770,13 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     const bool unknownTiming = !visiting && !timingActive && !homePause.sparse &&
         memcmp(timingPeer, zero, sizeof(timingPeer)) != 0;
     const uint64_t usUntilAway = timingActive && !probingAfterPause ? peerSchedule.usUntilAway(now) : UINT64_MAX;
+    // The radio may remain away for the companion after the primary
+    // leaves. Account for queued descriptors before the primary's own
+    // deadline without blocking the other station's LLW or shared queue.
+    const bool jointVisit = visiting && servicePeers.joint.active(now);
+    const auto &primaryWindow = servicePeers.dataWindow;
+    const auto primaryEnd = jointVisit && primaryWindow.present(activeChannel, now) ?
+        primaryWindow.nextRun(now, 0).endUS : 0;
     uint64_t awayHeardUS = 0;
     if (visiting && peerOnActiveChannel) {
         if (counts.awayAck.matches(counts.peerMac, activeChannel))
@@ -3841,6 +3895,8 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         const auto &slot = dataFrames[pick.index];
         const auto *ethernet = slot.bytes;
         const bool group = ethernet[0] & 1;
+        if (jointVisit && plan.matchesOwner(ethernet) && primaryEnd <= loopNow + pacing.drainUS(inFlight))
+            break;
         const bool matchedHold = !guest && slot.heldForChannel == activeChannel;
         const bool visitStation = guest && secondaryVisit && second.matches(ethernet);
         const bool useSecond = visitStation || (secondReady && second.matches(ethernet));
@@ -4178,6 +4234,8 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch,
     if (fromTimingPeer && channel == activeChannel && rxUS > dataProbe.lastRxUS)
         dataProbe.lastRxUS = rxUS;
     if (!(destination[0] & 1)) {
+        if (channel && channel == infraChannel && channel <= 14 && infraAllowed)
+            servicePeers.homeVisits.noteData(view.ip.length, rxUS);
         if (!visiting && !timingPeerLockedBySession(view.source))
             bindTimingPeer(view.source, rxUS);
         const bool wasRecent = dataActivity.recent(view.source, rxUS);
