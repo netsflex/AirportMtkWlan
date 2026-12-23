@@ -293,6 +293,21 @@ struct State {
         return phase == Phase::Home && channel == home && assigned(now) &&
             now < stations.replyUntilUS && !memcmp(mac, llwPeer, 6);
     }
+    bool acceptsGrant(const MtkAwdl::PeerTxGrant &g, const uint8_t *mac, uint8_t ch, uint64_t now) const {
+        if (!enabled || !syncEnabled || !normalSwitch || paused || !home || home > 14 ||
+            g.home != home || g.dataChannel != dataChannel || g.channel != ch || ch != physical() ||
+            !matchesOwner(g.owner) || !mac || (mac[0] & 1) || matchesOwner(mac) ||
+            memcmp(g.destination, mac, 6) || g.binding != llwGeneration || now >= g.untilUS)
+            return false;
+        const bool off = sessionMode == MtkAwdl::SessionMode::OffChannelSession;
+        if (off ? !MtkAwdl::isSocial5G(dataChannel) :
+            (sessionMode != MtkAwdl::SessionMode::HomeSession || dataChannel != home)) return false;
+        if (phase == Phase::Home)
+            return !g.visit && (allowHomeData || (off && g.freshReply(now) && g.untilUS <= g.replyUntil()));
+        return phase == Phase::Away && !cancelled && g.visit && g.visit == managementVisit &&
+            MtkAwdl::isSocial5G(ch) && canTransmitData(now) && g.untilUS <= txUntil() &&
+            (off ? dataChannel == ch : peer.supplemental && peer.channel == ch);
+    }
     // A companion can only join a physical visit already granted to the
     // scheduler. It cannot change the owner, the dwell or the return time.
     bool llwAway(const uint8_t *mac, uint8_t channel, uint64_t now) const {

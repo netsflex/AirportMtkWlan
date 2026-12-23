@@ -1007,7 +1007,7 @@ static void testVisitStation() {
         auto view = snapshot(&sc, 149).second;
         assert(view.active && view.visitGeneration == v.llwGeneration && view.channel == 149);
         v.awayCenter = 151;
-        assert(!mwx_awdl_rx_second(&sc, secondMac, 149));
+        assert(!mwx_awdl_second_on_channel(&sc, secondMac, 149));
         v.awayCenter = 155;
         v.visitTxNotBefore = now + 1;
         assert(!mwx_awdl_use_second(&sc, secondMac, 149));
@@ -1023,7 +1023,7 @@ static void testVisitStation() {
         assert(!mwx_awdl_use_second(&sc, secondMac, 149));
         v.cancelled = false;
         ++v.llwGeneration;
-        assert(!mwx_awdl_rx_second(&sc, secondMac, 149));
+        assert(!mwx_awdl_second_on_channel(&sc, secondMac, 149));
         assert(a.generation == initial && a.channel == channel && a.ba.active() && a.bssMayExist);
         assert(v.visitEnd == end && delbaSent == prior && sent == 2);
     }

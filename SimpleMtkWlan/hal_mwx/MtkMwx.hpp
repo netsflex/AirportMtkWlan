@@ -65,7 +65,8 @@ public:
     void clearScanningFlags() override;
     void debugPoll() override;
 #if defined(MTK_AWDL_HAL)
-    IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool) override;
+    IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool,
+                                      const MtkAwdl::PeerTxGrant *) override;
     void flushAwdlData() override;
     void resetLLWRxHandoff();
     uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr, uint8_t *windowChannel = nullptr) override;

@@ -136,8 +136,9 @@ selectors = mwx_src[mwx_src.index("static inline MwxAwdlPeer::Slot &\nmwx_awdl_s
                     mwx_src.index("\n}", mwx_src.index("static inline bool\nmwx_awdl_use_second(")) + 2]
 descriptor = """
 static unsigned mbuf_len(unsigned n) { return n; }
-static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsigned tid = 0, bool useOther = false) {
-    struct { uint8_t mt_awdl_away; } record{sc->sc_offchan.away}, *mt = &record;
+static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsigned tid = 0,
+                         bool useOther = false, bool sharedTx = false) {
+    struct { uint8_t mt_awdl_away; bool mt_awdl_shared; } record{sc->sc_offchan.away, sharedTx}, *mt = &record;
     auto &destination = useOther ? sc->sc_awdl_second : sc->sc_awdl_peer;
     constexpr bool unicast = true, baAction = false;
     struct {uint32_t txwi[8];} desc{}, *txp=&desc;
@@ -182,6 +183,8 @@ int main()
     dual.sc_awdl_second.rate.idx = 11;
     assert(dataTxd6(&dual, 300, 8, 0, true) ==
         MwxAwdlPeer::fixedDataRate(expected_vht(1,9), dual.sc_awdl_width));
+    assert(dataTxd6(&dual, 300, 8, 0, true, true) ==
+        MwxAwdlPeer::fixedDataRate(expected_vht(1,8), MwxAwdlPeer::ChannelWidth{}));
     dataTxd6(&dual, 140, 0x88, 7, true);
     assert(dual.sc_awdl_llw_sample_wcid == 13 && dual.sc_awdl_llw_sample_generation == 9);
     for (unsigned i = 0; i < 3; ++i)

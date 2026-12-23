@@ -70,7 +70,7 @@ struct mwx_softc {
     bool sc_offchan_bgscan = false, sc_offchan_stop = false, sc_hard_reset = false;
     unsigned sc_offchan_pm_index = 0;
     struct { unsigned mt_nfree = 64 - MT_PACKET_ID_FIRST, mt_count = 64; } sc_txwi;
-    struct { unsigned dataInFlight = 0; } sc_awdl_completions;
+    struct { unsigned dataInFlight = 0, sharedInFlight = 0; } sc_awdl_completions;
     struct { uint8_t antenna_mask = 3, num_streams = 2; } sc_capa;
     uint8_t sc_awdl_max_bw = 80;
     void *sc_awdl_controller = this;
@@ -195,6 +195,58 @@ void mwx_awdl_rx_deliver(mwx_softc *, mbuf_t m, uint8_t channel) {
 #include "radio.inc"
 #include "accounting.inc"
 
+static void sharedGrants() {
+    constexpr uint64_t now = 1000000;
+    MwxOffchannel::State v{};
+    MtkAwdl::PeerTxGrant g{};
+    const uint8_t first[6] = {2,1,1,1,1,1}, other[6] = {2,2,2,2,2,2};
+    memcpy(g.owner, first, 6);
+    memcpy(g.destination, other, 6);
+    v.setOwner(first);
+    v.enabled = v.syncEnabled = v.normalSwitch = true;
+    v.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+    v.dataChannel = g.dataChannel = 149;
+    v.home = g.home = g.channel = 1;
+    v.llwGeneration = g.binding = 5;
+    g.rxUS = now - 1000;
+    g.untilUS = now + 8000;
+    assert(v.acceptsGrant(g, other, 1, now));
+    assert(!v.acceptsGrant(g, first, 1, now));
+    assert(!v.acceptsGrant(g, other, 1, g.untilUS));
+    g.rxUS = now - 40000;
+    assert(!v.acceptsGrant(g, other, 1, now));
+    g.rxUS = now;
+    v.phase = Phase::Entering;
+    assert(!v.acceptsGrant(g, other, 1, now));
+    v.phase = Phase::Away;
+    v.away = g.channel = 149;
+    v.visitEnd = now + MtkAwdl::visitTxMarginUS + 10000;
+    v.visitTxNotBefore = now + 1000;
+    v.clearManagement();
+    g.visit = v.managementVisit;
+    auto allowed = [&] { return v.acceptsGrant(g, other, 149, now + 1000); };
+    assert(!v.acceptsGrant(g, other, 149, now) && allowed());
+    v.cancelled = true;
+    assert(!allowed());
+    v.cancelled = false;
+    v.clearManagement();
+    assert(!allowed());
+    g.visit = v.managementVisit;
+    ++v.llwGeneration;
+    assert(!allowed());
+    g.binding = v.llwGeneration;
+    v.setOwner(other);
+    assert(!allowed());
+    v.setOwner(first);
+    assert(allowed());
+    g.untilUS = v.txUntil() + 1;
+    assert(!allowed());
+    g.untilUS = v.txUntil();
+    assert(allowed());
+    v.phase = Phase::Leaving;
+    assert(!allowed());
+}
+
 static void visitAccounting() {
     mwx_softc sc;
     auto &v = sc.sc_offchan;
@@ -205,13 +257,16 @@ static void visitAccounting() {
         v.away = 149;
         for (auto tag : {MwxAwdlTx::Sync, MwxAwdlTx::Service, MwxAwdlTx::VerifiedService,
                          MwxAwdlTx::BaAction, MwxAwdlTx::BaRequest, MwxAwdlTx::LlwAction, MwxAwdlTx::Data,
-                         MwxAwdlTx::GroupData, MwxAwdlTx::UnicastMI, MwxAwdlTx::None}) {
+                         MwxAwdlTx::GroupData, MwxAwdlTx::SharedData, MwxAwdlTx::UnicastMI, MwxAwdlTx::None}) {
             assign(&sc, &old, tag);
             assert(old.mt_awdl_visit == (old.mt_awdl_away ? v.managementVisit : 0));
-            bool data = tag == MwxAwdlTx::Data || tag == MwxAwdlTx::GroupData;
+            bool data = tag == MwxAwdlTx::Data || tag == MwxAwdlTx::GroupData || tag == MwxAwdlTx::SharedData;
+            assert(sc.sc_awdl_completions.sharedInFlight == unsigned(tag == MwxAwdlTx::SharedData));
+            if (tag == MwxAwdlTx::SharedData) assert(old.mt_awdl == MwxAwdlTx::Data);
             assert(sc.sc_awdl_completions.dataInFlight == unsigned(data));
             assert(v.awayMgmtInFlight == unsigned(phase == Phase::Away && !data && tag != MwxAwdlTx::None));
             release(&sc, &old);
+            assert(!old.mt_awdl_shared && !sc.sc_awdl_completions.sharedInFlight);
             assert(!old.mt_awdl_visit && !v.awayMgmtInFlight && !sc.sc_awdl_completions.dataInFlight);
         }
     }
@@ -788,6 +843,7 @@ static void standalone() {
 }
 
 int main() {
+    sharedGrants();
     standalone();
     visitAccounting();
     schedule();

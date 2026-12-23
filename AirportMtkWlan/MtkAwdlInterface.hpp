@@ -32,7 +32,7 @@ public:
     void flushRxBatch();
     void stopLLW();
     void onTxCompleted(AirportItlwm *);
-    void scheduleDataPump(bool channelChanged = false);
+    void scheduleDataPump(bool windowOpened = false);
     void radioChanged(AirportItlwm *);
     void publishCompletions(AirportItlwm *);
     bool didTerminate(IOService *, IOOptionBits, bool *) override;
@@ -256,10 +256,12 @@ private:
     using DataQueue = MtkAwdl::TxQueue<dataCapacity + llwCapacity>;
     DataQueue txQueue;
     MtkAwdl::HomeTxScheduler homeTx;
+    MtkAwdl::CrossBandStats crossTx;
     bool hasDataRoom() const {
         return homeTx.active ? txQueue.size() < dataCapacity + llwQueued : txQueue.count < dataCapacity;
     }
     void publishHomeTx(const MtkAwdl::AnnouncementCompletions &);
+    void wakeForPeerReply(const uint8_t *, uint32_t);
     bool ipv6Enabled = false;
     MtkAwdl::DataLinkGrace dataLinkGrace;
     uint32_t dataLinkDowns = 0;

@@ -30,9 +30,16 @@ struct AirportItlwm {
     std::vector<uint8_t> sent, lastFrame, tids;
     std::vector<MtkAwdl::TxKind> kinds;
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &out) { out = counts; return true; }
-    int transmitAwdlAnnouncement(const uint8_t *frame, size_t length, MtkAwdl::TxKind kind, uint8_t channel, bool) {
+    int transmitAwdlAnnouncement(const uint8_t *frame, size_t length, MtkAwdl::TxKind kind, uint8_t channel, bool ring,
+                                 const MtkAwdl::PeerTxGrant *grant = nullptr) {
+        if (grant) {
+            assert(frame[0] == 8 && kind == MtkAwdl::TxKind::Data && channel == grant->channel);
+            assert(!memcmp(frame + 4, grant->destination, 6) && nowUS < grant->untilUS);
+            assert(grant->visit == counts.visitId && grant->binding == counts.serviceGeneration);
+            if (length >= 100 && frame[46] == 6) assert(ring);
+        }
         if (physical == 149 && !allowAwayQos) assert(frame[0] == 0x08 && (kind == MtkAwdl::TxKind::Data || kind == MtkAwdl::TxKind::GroupData));
-        if (physical == 149 && allowAwayQos) assert(frame[0] == 0x88);
+        if (physical == 149 && allowAwayQos && !grant) assert(frame[0] == 0x88);
         assert(channel == physical);
         if (busyDst && frame[4] == busyDst && (!busyOrdinaryOnly || frame[24] != 7)) {
             ++busyCalls;
@@ -79,6 +86,7 @@ struct MtkAWDLInterface {
     using DataQueue = MtkAwdl::TxQueue<dataCapacity + llwCapacity>;
     DataQueue txQueue;
     MtkAwdl::HomeTxScheduler homeTx;
+    MtkAwdl::CrossBandStats crossTx;
     #include "capacity.inc"
     unsigned dataDoneCount{}, dataAckQueued{}, offchanTxHeld{}, offchanTxFlushed{};
     unsigned dataTxQueued{}, dataEct1Cleared{}, dataRejected{}, visitRequests{}, sparseHomePauses{};
@@ -133,6 +141,7 @@ struct MtkAWDLInterface {
     void serviceVisitPlan(AirportItlwm *) { ++visitRequests; }
     void serviceData(AirportItlwm *, uint64_t);
     void scheduleDataPump(bool = false);
+    void wakeForPeerReply(const uint8_t *, uint32_t);
     void radioChanged(AirportItlwm *);
     void hear(unsigned i, uint8_t ch, uint64_t at) {
         observedPeers[i] = {{},ch,1,at,0,0,{}};
@@ -1280,6 +1289,463 @@ static void crossBandStations(bool mediaFirst) {
     nowUS = start;
 }
 
+static void crossBandQueue() {
+    using namespace MtkAwdl;
+    const auto start = nowUS;
+    const uint8_t owner[6] = {6,5,4,3,2,1};
+    MtkAWDLInterface s;
+    AirportItlwm radio;
+    auto &co = radio.counts;
+    auto &plan = s.currentSessionPlan;
+    s.homeTx.enabled = true;
+    s.infraChannel = s.activeChannel = radio.physical = 1;
+    co.visitsAvailable = co.offchan = co.dualWcid = co.concurrentWcid = true;
+    co.offchanNormalSwitch = co.peerApRole = true;
+    co.txRateIdx = 10;
+    memcpy(co.peerMac, owner, 6);
+    plan.policy.mode = SessionMode::OffChannelSession;
+    plan.hasOwner = true;
+    memcpy(plan.ownerMac, owner, 6);
+    plan.dataChannel = 149;
+    plan.allowHomeData = false;
+    s.hear(0, 1, nowUS);
+    auto &phone = s.observedPeers[0];
+    phone.lastScheduleUS = nowUS;
+    phone.sync.awPeriodTU = 16;
+    phone.sync.downCounterTU = 64;
+    memset(phone.sync.channels, 1, 16);
+    phone.sync.channels[2] = 149;
+    phone.sync.opClasses[2] = 128;
+    auto bulk = [&] {
+        s.enqueue();
+        memcpy(s.dataFrames[s.txQueue.tail].bytes, owner, 6);
+    };
+    auto control = [&] {
+        s.enqueue();
+        auto &p = s.dataFrames[s.txQueue.tail];
+        p.length = 74;
+        auto *ip = p.bytes + 14;
+        ip[5] = 20; ip[6] = 6;
+        ip[40] = 0xaa; ip[42] = 0xbb;
+        ip[52] = 0x50; ip[53] = 0x10;
+    };
+    auto pump = [&] { s.serviceData(&radio, nowUS); assert(!s.dataRejected); };
+
+    // A home slot alone cannot authorize an off-channel session's reply.
+    bulk();
+    control();
+    pump();
+    assert(!s.crossTx.home && s.txQueue.count == 2 && s.urgentChannel == 149);
+    phone.noteDataRx(nowUS - 1000);
+    s.hear(1, 149, nowUS);
+    s.observedPeers[1].noteDataRx(nowUS - 500);
+    pump();
+    assert(!s.crossTx.home && s.txQueue.count == 2);
+    phone.noteDataRx(nowUS);
+    s.homeTx.enabled = false;
+    pump();
+    assert(radio.sent.empty());
+    s.homeTx.enabled = true;
+    pump();
+    assert(s.crossTx.home == 1 && s.crossTx.peerBypass == 1 && s.txQueue.count == 1);
+    assert(s.urgentChannel == 149 && radio.sent.back() == 1);
+    for (unsigned i = 0; i < 50; ++i) bulk();
+    control();
+    nowUS += 40000;
+    pump();
+    assert(s.txQueue.count == 52);
+
+    // An ordinary home RX has aged out. Use the other station's advertised
+    // slot even while the owner's aggregate already fills the single limit.
+    nowUS = start + 2 * visitPeriodUS;
+    s.visiting = radio.allowAwayQos = co.peerWcidActive = true;
+    co.peerChannel = s.activeChannel = radio.physical = 149;
+    co.peerBaState = PeerBaState::Active;
+    co.peerBw = 80;
+    co.peerBaWinSize = 64;
+    co.visitId = 1;
+    co.visitTxUntil = nowUS + 8000;
+    co.dataInFlight = 16;
+    co.sharedInFlight = 2;
+    pump();
+    assert(s.crossTx.flight && s.txQueue.count == 52);
+    co.sharedInFlight = 0;
+    co.visitTxUntil = nowUS + 1000;
+    pump();
+    assert(s.crossTx.tail && s.txQueue.count == 52);
+    co.visitTxUntil = nowUS + 8000;
+    pump();
+    assert(s.crossTx.away == 1 && s.crossTx.tcp == 2 && s.crossTx.tcpLate == 1);
+    assert(s.txQueue.count == 51 && s.crossTx.peerBypass == 2 && radio.tids.back() == 0xff);
+    co.dataInFlight = 0;
+    co.visitTxUntil = nowUS + 35000;
+    pump();
+    assert(!s.txQueue.count && !s.urgentChannel && radio.tids.back() == 0);
+
+    // A busy destination cannot consume its packet or stall a ready owner.
+    control();
+    bulk();
+    bulk();
+    radio.busyDst = dst[0];
+    pump();
+    assert(s.crossTx.busy == 1 && radio.busyCalls == 1 && s.crossTx.ownerBypass == 2);
+    assert(s.txQueue.count == 1 && !memcmp(s.dataFrames[s.txQueue.head].bytes, dst, 6));
+    radio.busyDst = 0;
+    pump();
+    assert(!s.txQueue.count && s.crossTx.away == 2);
+    // A supplemental visit is scoped to the current binding and its mask.
+    plan.policy.mode = SessionMode::HomeSession;
+    plan.dataChannel = 1;
+    plan.serviceChannel = 149;
+    plan.allowHomeData = true;
+    co.peerWcidActive = false;
+    s.servicePeers.bind(dst, true);
+    s.servicePeers.noteMedia(dst, nowUS);
+    s.servicePeers.mediaWindow = peerWindow(phone, 149, nowUS + visitPeriodUS);
+    control();
+    pump();
+    assert(s.txQueue.count == 1);
+    co.serviceGeneration = s.servicePeers.binding.generation;
+    pump();
+    assert(!s.txQueue.count && s.crossTx.away == 3 && !s.llwQueued);
+    nowUS = start;
+}
+
+static void crossBandFairness() {
+    using namespace MtkAwdl;
+    const auto start = nowUS;
+    const uint8_t owner[6] = {6,5,4,3,2,1};
+    MtkAWDLInterface s;
+    AirportItlwm radio;
+    auto &co = radio.counts;
+    auto &plan = s.currentSessionPlan;
+    auto &q = s.txQueue;
+    auto &stats = s.crossTx;
+    s.homeTx.enabled = true;
+    s.infraChannel = 1;
+    co.visitsAvailable = co.offchan = co.dualWcid = co.concurrentWcid = true;
+    co.offchanNormalSwitch = co.peerApRole = true;
+    co.txRateIdx = 10;
+    memcpy(co.peerMac, owner, 6);
+    plan.policy.mode = SessionMode::OffChannelSession;
+    plan.hasOwner = true;
+    memcpy(plan.ownerMac, owner, 6);
+    plan.dataChannel = 149;
+    plan.allowHomeData = false;
+    s.hear(0, 1, nowUS);
+    s.observedPeers[0].noteDataRx(nowUS);
+    auto add = [&](bool primary, bool tcp, uint8_t port) {
+        s.enqueue();
+        auto &f = s.dataFrames[q.tail];
+        if (primary) memcpy(f.bytes, owner, 6);
+        f.length = tcp ? 74 : 62;
+        auto *ip = f.bytes + 14;
+        ip[5] = tcp ? 20 : 8;
+        ip[6] = tcp ? 6 : 17;
+        ip[40] = 1; ip[43] = port;
+        if (tcp) { ip[52] = 0x50; ip[53] = 0x10; }
+        else ip[45] = 8;
+        return q.tail;
+    };
+    auto pump = [&] { s.serviceData(&radio, nowUS); assert(!s.dataRejected); };
+
+    // At home the same peer's UDP must stay queued, even with spare credit.
+    s.activeChannel = radio.physical = 1;
+    const auto held = add(false, false, 1);
+    add(true, false, 2);
+    add(false, true, 3);
+    pump();
+    assert(stats.home == 1 && stats.tcp == 1 && stats.peerFlow == 1 && q.head == held && q.count == 2);
+    pump();
+    assert(stats.home == 1 && q.count == 2);
+
+    nowUS += 1000;
+    s.visiting = radio.allowAwayQos = co.peerWcidActive = true;
+    co.peerChannel = s.activeChannel = radio.physical = 149;
+    co.peerBaState = PeerBaState::Active;
+    co.peerBw = 80;
+    co.peerBaWinSize = 64;
+    co.visitId = 7;
+    co.visitTxUntil = nowUS + 50000;
+    co.dataInFlight = 112;
+    s.hear(1, 149, nowUS);
+    s.observedPeers[1].noteDataRx(nowUS);
+    add(false, true, 3);
+    const auto pending = add(false, true, 3);
+    add(false, true, 4);
+    for (unsigned n = 0; n < 50; ++n) add(true, false, 2);
+    const auto other = add(true, true, 5);
+    pump();
+    assert(stats.away == 2 && stats.tcp == 3 && stats.pairs == 1 && stats.credit == 1);
+    assert(q.head == held && q.cross.peer.pick(true) == pending);
+    assert(stats.ownerFlow == 1 && q.tail != other && radio.sent.size() == 17);
+    assert(stats.ownerBypass == 14 && stats.peerFlow == 3);
+
+    // Both borrowed descriptors are occupied. The owner gets a bounded
+    // drain interval, then resumes even if no credit is returned.
+    co.sharedInFlight = 2;
+    nowUS += 5000;
+    pump();
+    assert(stats.drains == 1 && stats.retryOnCompletion && radio.sent.size() == 31);
+    nowUS += 4200;
+    pump();
+    assert(stats.drains == 1 && radio.sent.size() == 47);
+    assert(stats.waitUS[CrossBandStats::Credit] == 9200);
+    co.sharedInFlight = 1;
+    nowUS += 100;
+    pump();
+    assert(stats.tcp == 3 && q.head == pending && stats.aged == 1);
+    // The remaining TCP frame takes the next available descriptor.
+    co.sharedInFlight = 0;
+    co.dataInFlight = 15;
+    pump();
+    assert(!q.count && stats.away == 4 && stats.tcp == 4);
+
+    // A real drain of the aggregate must make the datagram eligible even
+    // with an owner backlog. Neither a short tail nor busy starts a drain.
+    nowUS += visitPeriodUS;
+    co.dataInFlight = 112;
+    s.observedPeers[1].noteDataRx(nowUS);
+    add(false, false, 1);
+    add(false, false, 1);
+    for (unsigned n = 0; n < 50; ++n) add(true, false, 2);
+    nowUS += 5000;
+    co.visitTxUntil = nowUS + 1000;
+    pump();
+    assert(stats.tail && stats.drains == 1 && q.count == 52);
+    co.visitTxUntil = nowUS + 40000;
+    pump();
+    assert(stats.drains == 2 && q.count == 51 && stats.limit && stats.aged == 2);
+    co.dataInFlight = 15;
+    nowUS += 1500;
+    radio.busyDst = dst[0];
+    pump();
+    assert(stats.busy == 1 && q.count == 1 && stats.waitUS[CrossBandStats::Limit] == 1500);
+    radio.busyDst = 0;
+    pump();
+    assert(!q.count && stats.away == 6);
+
+    // Slow completions can keep the aggregate above the single limit
+    // throughout a drain. Only one aged frame may borrow a credit here.
+    co.dataInFlight = 112;
+    add(false, false, 1);
+    add(false, false, 1);
+    nowUS += visitPeriodUS / 4;
+    co.visitTxUntil = nowUS + 40000;
+    s.observedPeers[1].noteDataRx(nowUS);
+    co.sharedInFlight = 2;
+    pump();
+    assert(stats.aged == 2 && q.count == 2);
+    co.sharedInFlight = 0;
+    radio.busyDst = dst[0];
+    pump();
+    assert(stats.aged == 2 && q.count == 2);
+    radio.busyDst = 0;
+    pump();
+    assert(stats.aged == 3 && q.count == 1);
+    nowUS += visitPeriodUS / 4 - 1;
+    pump();
+    assert(q.count == 1);
+    ++nowUS;
+    pump();
+    assert(!q.count && stats.aged == 4);
+
+    // The first shared frame can fit even when a second would overrun
+    // the same visit. The next visit must authorize the remainder anew.
+    co.dataInFlight = 0;
+    co.visitTxUntil = nowUS + 2500;
+    add(false, true, 6);
+    auto last = add(false, true, 7);
+    const auto tail = stats.tail;
+    pump();
+    assert(q.count == 1 && q.head == last && stats.tail == tail + 1);
+    nowUS += 3000;
+    pump();
+    assert(q.count == 1);
+    ++co.visitId;
+    co.visitTxUntil = nowUS + 20000;
+    pump();
+    assert(!q.count);
+    nowUS = start;
+}
+
+static void crossBandTcp() {
+    using namespace MtkAwdl;
+    struct { uint8_t bytes[257]; uint16_t length; } frame{};
+    frame.bytes[12] = 0x86; frame.bytes[13] = 0xdd; frame.bytes[14] = 0x60;
+    frame.bytes[20] = 6; frame.bytes[66] = 0x50;
+    frame.length = 256; frame.bytes[19] = 202;
+    assert(CrossPeerFlows::smallTcp(frame));
+    ++frame.length;
+    ++frame.bytes[19];
+    assert(!CrossPeerFlows::smallTcp(frame));
+    --frame.length;
+    assert(!CrossPeerFlows::smallTcp(frame));
+
+    const auto start = nowUS;
+    const uint8_t owner[6] = {6,5,4,3,2,1};
+    MtkAWDLInterface s;
+    AirportItlwm radio;
+    auto &co = radio.counts;
+    auto &plan = s.currentSessionPlan;
+    auto &q = s.txQueue;
+    auto &stats = s.crossTx;
+    s.homeTx.enabled = true;
+    s.infraChannel = 1;
+    co.visitsAvailable = co.offchan = co.dualWcid = co.concurrentWcid = true;
+    co.offchanNormalSwitch = co.peerApRole = true;
+    co.txRateIdx = 10;
+    memcpy(co.peerMac, owner, 6);
+    plan.policy.mode = SessionMode::OffChannelSession;
+    plan.hasOwner = true;
+    memcpy(plan.ownerMac, owner, 6);
+    plan.dataChannel = 149;
+    plan.allowHomeData = false;
+    auto tcp = [&](unsigned payload = 0) {
+        s.enqueue();
+        auto &f = s.dataFrames[q.tail];
+        f.length = 74 + payload;
+        auto *ip = f.bytes + 14;
+        ip[5] = 20 + payload; ip[6] = 6;
+        ip[40] = 1; ip[43] = 2;
+        ip[52] = 0x50; ip[53] = 0x10;
+        return q.tail;
+    };
+    auto pump = [&] { s.serviceData(&radio, nowUS); assert(!s.dataRejected); };
+
+    // At home an aged backlog still needs fresh RX and stays at two credits.
+    s.activeChannel = radio.physical = 1;
+    s.hear(0, 1, nowUS);
+    for (unsigned n = 0; n < 12; ++n) tcp();
+    nowUS += visitPeriodUS;
+    pump();
+    assert(!stats.tcp && stats.waiting == CrossBandStats::Window);
+    s.dataPause.paused = true;
+    s.wakeForPeerReply(dst, 149);
+    s.wakeForPeerReply(owner, 1);
+    assert(!s.dataPumpPending && !stats.rxWake);
+    s.observedPeers[0].noteDataRx(nowUS);
+    s.wakeForPeerReply(dst, 1);
+    s.wakeForPeerReply(dst, 1);
+    assert(s.dataPumpPending && s.pump.delay == 1 && stats.rxWake == 1);
+    s.dataPumpPending = false;
+    s.dataPause.paused = false;
+    pump();
+    assert(stats.tcp == 2 && stats.peak == 2 && !stats.extra && q.count == 10);
+
+    s.visiting = radio.allowAwayQos = co.peerWcidActive = true;
+    co.peerChannel = s.activeChannel = radio.physical = 149;
+    co.peerBaState = PeerBaState::Active;
+    co.peerBw = 80;
+    co.peerBaWinSize = 64;
+    co.visitId = 7;
+    s.hear(1, 149, ++nowUS);
+    s.observedPeers[1].noteDataRx(nowUS);
+    co.visitTxUntil = nowUS + 45000;
+    co.visitTxNotBefore = nowUS + 500;
+    pump();
+    assert(q.count == 10);
+    nowUS = co.visitTxNotBefore;
+    pump();
+    assert(q.count == 4 && stats.peak == 6 && stats.extra == 4 && stats.retryOnCompletion);
+    assert(stats.small == 8 && stats.ackOnly == 8 && stats.smallLate == 8);
+    assert(stats.maxSmallUS == nowUS - start);
+
+    // Completions trickling in cannot keep the extra credits occupied.
+    co.dataInFlight = co.sharedInFlight = 3;
+    pump();
+    assert(q.count == 4);
+    co.sharedInFlight = 2;
+    co.dataInFlight = 12; // Keep four single-frame slots for media.
+    pump();
+    assert(q.count == 4);
+    co.dataInFlight = 2;
+    co.visitTxUntil = nowUS + 5000; // A regular descriptor fits, a burst does not.
+    pump();
+    assert(q.count == 4);
+    co.visitTxUntil = nowUS + 45000;
+    radio.result = kIOReturnBusy;
+    pump();
+    assert(q.count == 4 && stats.extra == 4 && stats.busy == 1);
+    radio.result = kIOReturnSuccess;
+    pump();
+    assert(!q.count && stats.extra == 8 && stats.tcp == 12);
+
+    // A single short opportunity can serve a delayed stream first. Its
+    // next packet cannot take the displaced flow's turn in the next pump.
+    co.dataInFlight = co.sharedInFlight = 0;
+    s.enqueue();
+    const auto ordinary = q.head;
+    auto &datagram = s.dataFrames[ordinary];
+    datagram.length = 62;
+    datagram.bytes[19] = datagram.bytes[59] = 8;
+    datagram.bytes[20] = 17;
+    auto &option = s.dataFrames[tcp(12)];
+    option.bytes[66] = 0x80;
+    const auto last = tcp(1);
+    nowUS += CrossBandBatch::graceUS;
+    co.visitTxUntil = nowUS + 2000;
+    pump();
+    assert(q.head == ordinary && q.count == 2 && stats.priority == 1 && stats.ackOnly == 13);
+    pump();
+    assert(q.head == last && q.count == 1 && stats.priority == 1);
+    pump();
+    assert(!q.count && stats.small == 14 && stats.ackOnly == 13);
+
+    // Fresh frames, non-TCP frames and malformed headers cannot consume
+    // extra credit. An ineligible stream head also protects its successors.
+    co.dataInFlight = co.sharedInFlight = 2;
+    co.visitTxUntil = nowUS + 40000;
+    auto &head = s.dataFrames[tcp()];
+    tcp();
+    pump();
+    assert(q.count == 2);
+    nowUS += CrossBandBatch::graceUS;
+    head.bytes[66] = 0xf0;
+    pump();
+    assert(q.count == 2 && stats.extra == 8);
+    head.bytes[66] = 0x50;
+    pump();
+    assert(!q.count && stats.extra == 10);
+    s.enqueue();
+    nowUS += CrossBandBatch::graceUS;
+    pump();
+    assert(q.count == 1 && stats.extra == 10);
+    co.dataInFlight = co.sharedInFlight = 0;
+    pump();
+    assert(!q.count);
+
+    // Keep an installed TID 7 station first in the visit, even with a
+    // full burst of overdue ordinary TCP for the same destination.
+    auto &phone = s.observedPeers[1];
+    phone.lastScheduleUS = nowUS;
+    phone.sync.awPeriodTU = 16;
+    phone.sync.downCounterTU = 64;
+    memset(phone.sync.channels, 149, 16);
+    s.servicePeers.bind(dst, true);
+    s.servicePeers.mediaWindow = peerWindow(phone, 149, nowUS + visitPeriodUS);
+    co.serviceGeneration = co.second.visitGeneration = s.servicePeers.binding.generation;
+    co.second.active = true;
+    co.second.channel = 149;
+    co.second.rateIdx = 10;
+    memcpy(co.second.mac, dst, 6);
+    for (unsigned n = 0; n < 6; ++n) tcp();
+    nowUS += CrossBandBatch::graceUS;
+    MtkLLWInterface llw;
+    llw.parent = &s;
+    IOSkywalkPacket packet, *ptr = &packet;
+    prepareMedia(packet);
+    for (unsigned n = 0; n < q.mediaBurst; ++n)
+        assert(llw.submit(&llw, nullptr, &ptr, 1, nullptr) == 1);
+    const auto offset = radio.tids.size();
+    pump();
+    assert(!llw.txDrop && !q.size() && s.llwSecondTid7 == q.mediaBurst);
+    assert(radio.tids.size() == offset + q.mediaBurst + 6 && stats.extra == 14);
+    for (unsigned n = 0; n < q.mediaBurst; ++n) assert(radio.tids[offset + n] == 7);
+    for (unsigned n = 0; n < 6; ++n) assert(radio.tids[offset + q.mediaBurst + n] == 0xff);
+    nowUS = start;
+}
+
 static void crossBandEvidence() {
     using namespace MtkAwdl;
     const uint8_t owner[6] = {6,5,4,3,2,1};
@@ -1339,6 +1805,9 @@ static void crossBandEvidence() {
 }
 
 int main() {
+    crossBandQueue();
+    crossBandFairness();
+    crossBandTcp();
     crossBandEvidence();
     crossBandStations(false);
     crossBandStations(true);

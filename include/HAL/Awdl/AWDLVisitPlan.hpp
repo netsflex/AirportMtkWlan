@@ -363,6 +363,18 @@ struct CrossBandStations {
     }
 };
 
+// A synchronous grant for one ordinary unicast. It cannot change the
+// station assignment, request a visit or extend a radio deadline.
+struct PeerTxGrant {
+    uint8_t owner[6]{}, destination[6]{};
+    uint8_t home = 0, channel = 0, dataChannel = 0;
+    uint32_t visit = 0, binding = 0;
+    uint64_t rxUS = 0, untilUS = 0;
+
+    uint64_t replyUntil() const { return rxUS + (channel == home ? 40000ULL : 60000ULL); }
+    bool freshReply(uint64_t now) const { return rxUS && now >= rxUS && now < replyUntil(); }
+};
+
 struct VisitIntent {
     VisitPeerWindow peer{};
     uint64_t urgentUntil = 0;

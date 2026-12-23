@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(dir=root / "build") as tmp:
     (out / "accounting.inc").write_text(
         section(driver, "enum class MwxAwdlTx :", "struct mwx_txwi {") +
         "struct Txwi { MwxAwdlTx mt_awdl; uint8_t mt_awdl_away; uint32_t mt_awdl_visit, mt_awdl_generation; "
-        "bool mt_llw7, mt_awdl_peer, mt_awdl_second, mt_awdl_aggregate; };\n"
+        "bool mt_llw7, mt_awdl_peer, mt_awdl_second, mt_awdl_aggregate, mt_awdl_shared; };\n"
         "void assign(mwx_softc *sc, Txwi *mt, MwxAwdlTx awdlAnnouncement) {\n" +
         section(driver, "\tmt->mt_awdl_away = awdlAnnouncement", "\tif (awdlAnnouncement == MwxAwdlTx::VerifiedService") +
         "}\nvoid dedicate(mwx_softc *sc, Txwi *mt, bool second) {\n"

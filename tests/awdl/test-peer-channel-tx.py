@@ -12,6 +12,7 @@ methods = ["void MtkAWDLInterface::publishHomeTx", "bool MtkAWDLInterface::canSh
            "void MtkAWDLInterface::clearLLWTraffic",
            "const uint8_t *MtkAWDLInterface::queuedUnicastPeer",
            "void MtkAWDLInterface::radioChanged", "void MtkAWDLInterface::scheduleDataPump",
+           "void MtkAWDLInterface::wakeForPeerReply",
            "void MtkAWDLInterface::serviceData"]
 with tempfile.TemporaryDirectory(dir=root / "build") as tmp:
     out = Path(tmp)

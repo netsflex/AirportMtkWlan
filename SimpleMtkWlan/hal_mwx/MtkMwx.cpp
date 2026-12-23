@@ -444,7 +444,7 @@ struct mwx_tx_radiotap_header {
 
 #endif
 
-enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI };
+enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI, SharedData };
 
 struct mwx_txwi {
 	struct mt76_txwi		*mt_desc;
@@ -460,7 +460,7 @@ struct mwx_txwi {
 	uint32_t			mt_awdl_visit;
 	bool				mt_awdl_peer, mt_awdl_second;
 	uint32_t			mt_awdl_generation;
-	bool				mt_awdl_aggregate, mt_llw7;
+	bool				mt_awdl_aggregate, mt_llw7, mt_awdl_shared;
 	uint8_t				mt_awdl_away;
 	uint64_t			mt_awdl_queue_time;
 #endif
@@ -1153,21 +1153,27 @@ mwx_awdl_second_away(const struct mwx_softc *sc, const uint8_t *mac, uint8_t cha
 }
 
 static inline bool
-mwx_awdl_parked_second(const struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
+mwx_awdl_bound_second(const struct mwx_softc *sc, const uint8_t *mac)
 {
 	const auto &v = sc->sc_offchan;
 	const auto &b = sc->sc_awdl_second;
 	return sc->sc_awdl_concurrent && v.enabled && v.syncEnabled && v.normalSwitch &&
-	    v.phase == Phase::Home && channel && channel <= 14 && channel == v.home &&
-	    channel == sc->sc_awdl_tx_channel && b.matchesPeer(mac) && b.visitGeneration &&
+	    v.home && v.home <= 14 && v.home == sc->sc_awdl_tx_channel &&
+	    b.matchesPeer(mac) && b.visitGeneration &&
 	    b.visitGeneration == v.llwGeneration && !memcmp(v.llwPeer, mac, 6) &&
 	    MtkAwdl::isSocial5G(b.channel) && v.accepts(b.channel);
 }
 
-// A change of scheduling mode can precede the last home-channel RX
-// descriptors. Keep those frames in the installed station's BA window.
 static inline bool
-mwx_awdl_rx_second(const struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
+mwx_awdl_parked_second(const struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
+{
+	const auto &v = sc->sc_offchan;
+	return v.phase == Phase::Home && channel == v.home && mwx_awdl_bound_second(sc, mac);
+}
+
+// Keep TX and BA management subject to the existing channel and visit checks.
+static inline bool
+mwx_awdl_second_on_channel(const struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
 {
 	const auto &slot = sc->sc_awdl_second;
 	if (slot.visitGeneration) {
@@ -1186,7 +1192,7 @@ mwx_awdl_rx_second(const struct mwx_softc *sc, const uint8_t *mac, uint8_t chann
 static inline bool
 mwx_awdl_use_second(const struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
 {
-	return mwx_awdl_rx_second(sc, mac, channel) && (sc->sc_awdl_second.visitGeneration ?
+	return mwx_awdl_second_on_channel(sc, mac, channel) && (sc->sc_awdl_second.visitGeneration ?
 	    (sc->sc_offchan.phase == Phase::Away && sc->sc_offchan.canTransmitData(mwx_now_us())) :
 	    mwx_awdl_second_home(sc, channel));
 }
@@ -3169,6 +3175,11 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 	if (sc->sc_offchan_tag_pm) sc->sc_offchan_pm_index = mt->mt_idx;
 	mt->mt_awdl_away = awdlAnnouncement != MwxAwdlTx::None && sc->sc_offchan.phase == Phase::Away ?
 	    sc->sc_offchan.away : 0;
+	mt->mt_awdl_shared = awdlAnnouncement == MwxAwdlTx::SharedData;
+	if (mt->mt_awdl_shared) {
+		++sc->sc_awdl_completions.sharedInFlight;
+		awdlAnnouncement = MwxAwdlTx::Data;
+	}
 	mt->mt_awdl = awdlAnnouncement;
 	mt->mt_awdl_visit = mt->mt_awdl_away ? sc->sc_offchan.managementVisit : 0;
 	if (awdlAnnouncement == MwxAwdlTx::Data || awdlAnnouncement == MwxAwdlTx::GroupData)
@@ -3193,7 +3204,7 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 		    awdlAnnouncement == MwxAwdlTx::BaRequest;
 		const bool onHome = sc->sc_offchan.phase == Phase::Home;
 		const uint8_t peerChan = onHome ? sc->sc_awdl_tx_channel : mt->mt_awdl_away;
-		const bool second = mwx_awdl_use_second(sc, header + 4, peerChan) &&
+		const bool second = !mt->mt_awdl_shared && mwx_awdl_use_second(sc, header + 4, peerChan) &&
 		    (!sc->sc_awdl_second.visitGeneration || baAction ||
 		     (unicast && MtkAwdl::isLLWData(header, mbuf_len(m))));
 		auto &peer = mwx_awdl_slot(sc, second);
@@ -3202,7 +3213,7 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 		const bool shared = unicast && !second && sc->sc_offchan.stations.channel &&
 		    !memcmp(sc->sc_offchan.llwPeer, header + 4, 6) && sc->sc_offchan.assigned(mwx_now_us()) &&
 		    MtkAwdl::isLLWData(header, mbuf_len(m));
-		const bool dedicated = !shared && peerChan && (unicast || baAction) && sc->sc_awdl_dev_active &&
+		const bool dedicated = !mt->mt_awdl_shared && !shared && peerChan && (unicast || baAction) && sc->sc_awdl_dev_active &&
 		    peer.usableOnChannel(header + 4, peerChan, sc->sc_offchan.enabled,
 		        sc->sc_awdl_tx_channel, sc->sc_awdl_width.code);
 		const bool qosTidZero = unicast && header[0] == 0x88 && mbuf_pkthdr_len(m) >= 26 &&
@@ -3357,7 +3368,7 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 	}
 
 #if defined(MTK_AWDL_HAL)
-	if (awdlAnnouncement == MwxAwdlTx::VerifiedService)
+	if (awdlAnnouncement == MwxAwdlTx::VerifiedService || mt->mt_awdl_shared)
 		mt->mt_awdl_queue_time = mach_absolute_time();
 #endif
 	rv = mwx_dma_txwi_enqueue(sc, &sc->sc_txq, mt, doorbell);
@@ -5214,6 +5225,8 @@ mwx_txwi_put(struct mwx_softc *sc, struct mwx_txwi *mt)
 	if (mt->mt_awdl == MwxAwdlTx::Data || mt->mt_awdl == MwxAwdlTx::GroupData) {
 		if (sc->sc_awdl_completions.dataInFlight > 0)
 			--sc->sc_awdl_completions.dataInFlight;
+		if (mt->mt_awdl_shared && sc->sc_awdl_completions.sharedInFlight)
+			--sc->sc_awdl_completions.sharedInFlight;
 	} else if (mt->mt_awdl_visit && mt->mt_awdl_visit == sc->sc_offchan.managementVisit) {
 		--sc->sc_offchan.awayMgmtInFlight;
 	}
@@ -5232,7 +5245,7 @@ mwx_txwi_put(struct mwx_softc *sc, struct mwx_txwi *mt)
 		}
 		mt->mt_awdl_peer = mt->mt_awdl_second = false;
 	}
-	mt->mt_llw7 = mt->mt_awdl_aggregate = false;
+	mt->mt_llw7 = mt->mt_awdl_aggregate = mt->mt_awdl_shared = false;
 	mt->mt_awdl = MwxAwdlTx::None;
 #endif
 
@@ -11094,7 +11107,15 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 						counts.peerNonAggTxFailed += status != 0;
 					}
 					counts.unicastReportedSent += (status == 0);
-					if (!status && mt->mt_awdl_epoch == sc->sc_awdl_channel_epoch &&
+					if (mt->mt_awdl_shared) {
+						counts.sharedAcked += status == 0;
+						counts.sharedFailed += status != 0;
+						uint64_t ns = 0;
+						absolutetime_to_nanoseconds(mach_absolute_time() - mt->mt_awdl_queue_time, &ns);
+						const auto us = ns / 1000;
+						if (us > counts.sharedMaxCompletionUS)
+							counts.sharedMaxCompletionUS = us > UINT32_MAX ? UINT32_MAX : uint32_t(us);
+					} else if (!status && mt->mt_awdl_epoch == sc->sc_awdl_channel_epoch &&
 					    mt->mt_mbuf && mbuf_len(mt->mt_mbuf) >= 10) {
 						const auto *destination = mtod(mt->mt_mbuf, const uint8_t *) + 4;
 						const auto now = mwx_now_us();
@@ -11161,7 +11182,7 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 							if (status) ++counts.llwOtherAwayFail;
 							else ++counts.llwOtherAwayOK;
 						}
-					} else if (!awayBoundaryFail && (!mt->mt_awdl_peer || dedicatedPeer)) {
+					} else if (!mt->mt_awdl_shared && !awayBoundaryFail && (!mt->mt_awdl_peer || dedicatedPeer)) {
 						mwx_awdl_rate_feedback(sc, status != 0, widePeer,
 						    activePeerChan && !mt->mt_awdl_second ? sc->sc_awdl_he.fixedMcs : 0,
 						    mt->mt_awdl_away && mt->mt_awdl_away < 36, mt->mt_awdl_second);
@@ -14868,6 +14889,14 @@ mwx_awdl_rx_submit_reorder(struct mwx_softc *sc, bool second, uint8_t tid, uint1
 	auto &queue = second ? sc->sc_awdl_second_reorder[tid] : sc->sc_awdl_reorder[tid];
 	const bool trace = tid == 7 && sc->sc_llw_timing.enabled;
 	auto &peer = mwx_awdl_slot(sc, second);
+	if (second && tid == 7) {
+		++diag.second7Rx;
+		// Count complete MPDUs that the channel-based selector would miss.
+		if (peer.visitGeneration && !mwx_awdl_second_on_channel(sc, peer.mac, channel)) {
+			if (channel == sc->sc_offchan.home) ++diag.second7HomeEdge;
+			else ++diag.second7AwayEdge;
+		}
+	}
 	const bool hadGap = trace && queue.queued != 0;
 	const auto discard = [sc](const Entry &e) {
 		++sc->sc_awdl_completions.peerReorderDrops;
@@ -14892,8 +14921,10 @@ mwx_awdl_rx_submit_reorder(struct mwx_softc *sc, bool second, uint8_t tid, uint1
 			    rxTimeUS, peer.mac, sn, queue.head, queue.queued);
 	}
 	if (outcome == Outcome::InOrder) ++diag.inOrder;
-	else if (outcome == Outcome::Buffered) ++diag.outOfOrder;
-	else if (outcome == Outcome::DropOld) ++diag.dropOld;
+	else if (outcome == Outcome::Buffered) {
+		++diag.outOfOrder;
+		if (second && tid == 7) ++diag.second7Buffered;
+	} else if (outcome == Outcome::DropOld) ++diag.dropOld;
 	else if (outcome == Outcome::DropDup) ++diag.dropDup;
 	else if (outcome == Outcome::Desync) {
 		++diag.dropOld;
@@ -14922,6 +14953,20 @@ mwx_awdl_rx_submit_reorder(struct mwx_softc *sc, bool second, uint8_t tid, uint1
 	}
 }
 
+// RX descriptors can outlive a channel visit. Only a live companion's
+// established TID 7 agreement spans both bands. This grants no TX access.
+static inline bool
+mwx_awdl_bound_rx7(const struct mwx_softc *sc, const uint8_t *ta, uint8_t channel, uint8_t tid)
+{
+	const auto &b = sc->sc_awdl_second;
+	const auto &v = sc->sc_offchan;
+	return tid == 7 && b.rxBa[7].active && !b.rxBa[7].stopping &&
+	    (channel == v.home || channel == b.channel) && v.phase != Phase::Recovery &&
+	    sc->sc_awdl_dev_active && !sc->sc_resetting && !sc->sc_stopping &&
+	    b.staMayExist && b.generation && mwx_awdl_bound_second(sc, ta) &&
+	    !sc->sc_awdl_peer.matchesPeer(ta);
+}
+
 static bool
 mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo *rxi)
 {
@@ -14929,7 +14974,7 @@ mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo 
 	const bool onAway = sc->sc_offchan.phase == Phase::Away && channel == sc->sc_offchan.away;
 	const bool onHome = (sc->sc_offchan.phase == Phase::Home || sc->sc_offchan.phase == Phase::Entering) &&
 	    channel == sc->sc_awdl_tx_channel;
-	if (!onAway && (!onHome || !mtk_awdl_diagnostics_enabled()))
+	if (!onAway && !mtk_awdl_diagnostics_enabled())
 		return false;
 	static const uint8_t awdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
 	auto *frame = mtod(m, uint8_t *);
@@ -14945,6 +14990,9 @@ mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo 
 	const size_t hdr = 26 + ((frame[1] & IEEE80211_FC1_ORDER) ? 4 : 0);
 	const bool validSub = n >= hdr + 14 && !(frame[1] & 0x44) && !memcmp(ta, frame + hdr + 6, 6);
 	const bool forLocal = validSub && !(frame[hdr] & 1) && !memcmp(frame + hdr, sc->sc_awdl_mac, 6);
+	const bool bound = forLocal && mwx_awdl_bound_rx7(sc, ta, channel, tid);
+	if (!onHome && !onAway && !bound)
+		return false;
 	const uint64_t now = mwx_now_us();
 	if (onAway)
 		++sc->sc_offchan.rx;
@@ -14955,14 +15003,14 @@ mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo 
 		    sc->sc_offchan.sessionMode != MtkAwdl::SessionMode::OffChannelSession)
 			mwx_offchan_cancel(sc);
 	}
-	const bool second = mwx_awdl_rx_second(sc, ta, channel);
+	const bool second = bound || mwx_awdl_second_on_channel(sc, ta, channel);
 	auto &peer = mwx_awdl_slot(sc, second);
 	auto &amsdu = second ? sc->sc_awdl_second_amsdu : sc->sc_awdl_amsdu;
 	const bool homeAllowed = sc->sc_offchan.homeDataAllowed(channel, sc->sc_awdl_tx_channel);
 	const bool awayAllowed = sc->sc_offchan.awayDataAllowed(channel);
 	const uint8_t desiredWidth = onHome ? sc->sc_awdl_width.code :
 	    (onAway && sc->sc_offchan.awayCenter ? sc->sc_offchan.awayWidth : uint8_t(CMD_CBW_20MHZ));
-	if (forLocal && (homeAllowed || awayAllowed) &&
+	if (forLocal && !bound && (homeAllowed || awayAllowed) &&
 	    !peer.usableOnChannel(ta, channel, sc->sc_offchan.enabled,
 	    sc->sc_awdl_tx_channel, sc->sc_awdl_width.code, desiredWidth))
 		mwx_awdl_request_peer(sc, ta, channel);
@@ -15041,16 +15089,19 @@ static void
 mwx_awdl_rx_data(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 {
 	const auto *frame = mtod(packet, const uint8_t *);
-	const bool second = mwx_awdl_rx_second(sc, frame + 10, channel);
-	auto &peer = mwx_awdl_slot(sc, second);
 	const uint64_t now = mwx_now_us();
 	const bool forLocal = !(frame[1] & 0xc4) && !(frame[22] & 0xf) &&
 	    !memcmp(frame + 4, sc->sc_awdl_mac, ETHER_ADDR_LEN);
+	const bool qos = frame[0] == 0x88 && mbuf_len(packet) >= 26;
+	const uint8_t tid = qos ? (frame[24] & 0x0f) : 0;
+	const bool bound = forLocal && mwx_awdl_bound_rx7(sc, frame + 10, channel, tid);
+	const bool second = bound || mwx_awdl_second_on_channel(sc, frame + 10, channel);
+	auto &peer = mwx_awdl_slot(sc, second);
 	const bool onHome = sc->sc_offchan.homeDataAllowed(channel, sc->sc_awdl_tx_channel);
 	const bool onAway = sc->sc_offchan.awayDataAllowed(channel);
 	const uint8_t desiredWidth = onHome ? sc->sc_awdl_width.code :
 	    (onAway && sc->sc_offchan.awayCenter ? sc->sc_offchan.awayWidth : uint8_t(CMD_CBW_20MHZ));
-	if (forLocal && (onHome || onAway) &&
+	if (forLocal && !bound && (onHome || onAway) &&
 	    !peer.usableOnChannel(frame + 10, channel, sc->sc_offchan.enabled,
 	    sc->sc_awdl_tx_channel, sc->sc_awdl_width.code, desiredWidth))
 		mwx_awdl_request_peer(sc, frame + 10, channel);
@@ -15059,9 +15110,8 @@ mwx_awdl_rx_data(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 		peer.noteDataRx(channel, now);
 		if (!second) mwx_awdl_note_peer_rxv(sc, channel, onHome, onAway);
 	}
-	if (matchedPeer && frame[0] == 0x88 && mbuf_len(packet) >= 26) {
+	if (matchedPeer && qos) {
 		const uint8_t qosCtrl = frame[24];
-		const uint8_t tid = qosCtrl & 0x0f;
 		const uint16_t sn = ItlAWDL::read16(frame + 22) >> 4;
 		auto &diag = sc->sc_awdl_completions.rxBaDiag;
 		++diag.rxQos;
@@ -15106,13 +15156,17 @@ static bool
 mwx_awdl_rx_ba_bar(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 {
 	const auto *frame = mtod(packet, const uint8_t *);
-	const bool second = mwx_awdl_rx_second(sc, frame + 10, channel);
-	auto &peer = mwx_awdl_slot(sc, second);
-	if (!peer.matchesPeer(frame + 10) || memcmp(frame + 4, sc->sc_awdl_mac, ETHER_ADDR_LEN))
+	if (mbuf_len(packet) < 20 || memcmp(frame + 4, sc->sc_awdl_mac, ETHER_ADDR_LEN))
 		return false;
 	uint8_t tid;
 	uint16_t ssn;
-	if (MtkAwdl::parseBar(frame, mbuf_len(packet), tid, ssn) && tid < MwxAwdlPeer::rxBaTids) {
+	const bool valid = MtkAwdl::parseBar(frame, mbuf_len(packet), tid, ssn) && tid < MwxAwdlPeer::rxBaTids;
+	const bool second = (valid && mwx_awdl_bound_rx7(sc, frame + 10, channel, tid)) ||
+	    mwx_awdl_second_on_channel(sc, frame + 10, channel);
+	auto &peer = mwx_awdl_slot(sc, second);
+	if (!peer.matchesPeer(frame + 10))
+		return false;
+	if (valid) {
 		if (peer.rxBa[tid].active) {
 			const auto &a = second ? sc->sc_awdl_second_amsdu[tid] : sc->sc_awdl_amsdu[tid];
 			if (a.active && !memcmp(a.ta, frame + 10, 6))
@@ -15343,7 +15397,7 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 	// Retire an existing agreement even when the schedule changed while
 	// the peer's home-channel DELBA was in the RX ring.
 	const bool delba = length >= MtkAwdl::baDelbaLength && frame[25] == MtkAwdl::baDelba;
-	const bool retireSecond = delba && mwx_awdl_rx_second(sc, source, channel);
+	const bool retireSecond = delba && mwx_awdl_second_on_channel(sc, source, channel);
 	const bool second = retireSecond || mwx_awdl_use_second(sc, source, channel);
 	auto &peer = mwx_awdl_slot(sc, second);
 	if (!onHome && !onAway && !retireSecond) {
@@ -15721,7 +15775,7 @@ uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windo
 }
 
 IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, MtkAwdl::TxKind kind,
-                                          uint8_t expectedChannel, bool doorbell)
+                                          uint8_t expectedChannel, bool doorbell, const MtkAwdl::PeerTxGrant *grant)
 {
 	bool allowed = false;
 	const auto channel = getAwdlChannel(allowed);
@@ -15742,7 +15796,13 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 		return kIOReturnNotReady;
 	const bool qos = data && bytes[0] == 0x88;
 	const bool llwData = data && MtkAwdl::isLLWData(bytes, length);
-	if ((data || kind == MtkAwdl::TxKind::GroupData) && sc->sc_offchan.phase == Phase::Home &&
+	// Shared unicast borrows the current physical window only. Revalidate
+	// before allocating a descriptor and never initiate a station handoff.
+	if (grant && (kind != MtkAwdl::TxKind::Data || bytes[0] != 0x08 || llwData ||
+	    !sc->sc_awdl_concurrent || !sc->sc_awdl_dual || sc->sc_hwtype != MWX_HW_MT7922 ||
+	    !sc->sc_offchan.acceptsGrant(*grant, bytes + 4, channel, mwx_now_us())))
+		return kIOReturnNotReady;
+	if (!grant && (data || kind == MtkAwdl::TxKind::GroupData) && sc->sc_offchan.phase == Phase::Home &&
 	    sc->sc_offchan.sessionMode == MtkAwdl::SessionMode::OffChannelSession &&
 	    !sc->sc_offchan.allowHomeData && !(kind == MtkAwdl::TxKind::Data && llwData && !qos &&
 	        sc->sc_offchan.companionReply(bytes + 4, channel, mwx_now_us())))
@@ -15753,7 +15813,7 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 	const bool second = data && (llwData || !sc->sc_awdl_second.visitGeneration) &&
 	    mwx_awdl_use_second(sc, bytes + 4, channel);
 	auto &txPeer = mwx_awdl_slot(sc, second);
-	if (data && allowPeer) {
+	if (data && allowPeer && !grant) {
 		mwx_awdl_request_peer(sc, bytes + 4, channel);
 		if (companion && !second && mwx_awdl_second_pending(sc, bytes + 4, channel))
 			return kIOReturnBusy;
@@ -15786,7 +15846,7 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 		ItlAWDL::write16(frame + 22, ba.nextSequence << 4);
 	mbuf_setlen(packet, length);
 	mbuf_pkthdr_setlen(packet, length);
-	if (mwx_tx(sc, packet, node, doorbell, tags[unsigned(kind)]) != 0)
+	if (mwx_tx(sc, packet, node, doorbell, grant ? MwxAwdlTx::SharedData : tags[unsigned(kind)]) != 0)
 		return kIOReturnIOError;
 	if (llwData && qos && sc->sc_hwtype==MWX_HW_MT7922) {
 		auto &llw = txPeer.llw;
@@ -15861,6 +15921,8 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 				    })) {
 					++com->sc_awdl_completions.peerReorderTimeouts;
 					++com->sc_awdl_completions.rxBaDiag.timeouts;
+					if (second && tid == 7)
+						++com->sc_awdl_completions.rxBaDiag.second7Timeouts;
 					if (trace)
 						com->sc_llw_timing.event('T', now, peer.mac, head, reorder[tid].head, queued);
 				}
@@ -15903,6 +15965,8 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	counts.resident14 = resident(peer);
 	counts.resident13 = resident(other);
 	const auto &visit = com->sc_offchan;
+	counts.visitId = visit.phase == Phase::Away ? visit.managementVisit : 0;
+	counts.serviceGeneration = visit.llwGeneration;
 	if (visit.assigned(mwx_now_us())) {
 		counts.splitBinding = visit.llwGeneration;
 		if (peer.matches(visit.ownerMac, visit.dataChannel)) counts.splitPrimary = peer.generation;
@@ -15959,6 +16023,10 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	counts.ch6Allowed = mwx_offchan_allowed(com, 6);
 	counts.rxBaDiag.head = com->sc_awdl_reorder[0].head;
 	counts.rxBaDiag.queued = com->sc_awdl_reorder[0].queued;
+	if (other.active && other.rxBa[7].active) {
+		counts.rxBaDiag.second7Head = com->sc_awdl_second_reorder[7].head;
+		counts.rxBaDiag.second7Queued = com->sc_awdl_second_reorder[7].queued;
+	}
 	counts.standaloneChannel = mwx_awdl_standalone_channel(com);
 	counts.visitsAvailable = counts.offchan &&
 	    (com->sc_hwtype == MWX_HW_MT7922 || com->sc_hwtype == MWX_HW_MT7921) &&

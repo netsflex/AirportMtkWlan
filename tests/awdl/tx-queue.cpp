@@ -11,7 +11,7 @@ constexpr uint8_t mac[][6] = {
 
 struct Frame {
     MtkAwdl::TxLinks links;
-    uint8_t bytes[6], heldForChannel;
+    uint8_t bytes[74], heldForChannel;
     uint16_t length;
     bool lowLatency;
     unsigned id;
@@ -65,6 +65,105 @@ void capacityAndDetach() {
     f.add(1);
     f.index();
     assert(q.choose(f.frames, 0).peer == 1);
+}
+
+void crossBandPrefix() {
+    Fixture<1024> f;
+    auto &q = f.q;
+    for (unsigned i = 0; i < 1023; ++i) f.add(0, 1500);
+    assert(q.otherPeer(f.frames) == q.none);
+    const auto tail = f.add(1);
+    for (unsigned i = 0; i < 1022; ++i) {
+        assert(q.otherPeer(f.frames) == tail);
+        q.popFront(f.frames);
+    }
+    q.popOrdinary(f.frames, tail);
+    assert(q.head == q.tail && q.cursor == q.head && q.otherPeer(f.frames) == q.none);
+    assert(f.add(1) == tail && q.otherPeer(f.frames) == tail);
+    const auto second = f.add(1);
+    const auto third = f.add(2);
+    q.popOrdinary(f.frames, tail);
+    assert(q.otherPeer(f.frames) == second);
+    q.popFront(f.frames);
+    assert(q.head == second && q.otherPeer(f.frames) == third);
+    f.index();
+    assert(q.otherPeer(f.frames) == q.none);
+    for (bool media : {false,true}) {
+        q.clear();
+        f.add(0);
+        f.add(media ? 1 : 3, 120, media);
+        f.add(1);
+        assert(q.otherPeer(f.frames) == q.none);
+    }
+}
+
+void crossBandFlows() {
+    Fixture<64> f;
+    auto &q = f.q;
+    auto add = [&](unsigned peer, unsigned port, bool tcp = true, unsigned addr = 0) {
+        const auto i = f.add(peer, 74);
+        auto *p = f.frames[i].bytes;
+        p[20] = tcp ? 6 : 17;
+        p[37] = addr;
+        p[57] = port;
+        return i;
+    };
+    auto extend = [&] { q.cross.extend(f.frames, q.head, mac[0], mac[1]); };
+    const auto a = add(0, 1);
+    const auto udp = add(1, 1, false);
+    const auto b = add(0, 1);
+    const auto first = add(1, 1);
+    const auto second = add(1, 1);
+    const auto other = add(1, 1, true, 1);
+    const auto control = add(0, 2);
+    extend();
+    assert(q.cross.peer.pick(false) == udp && q.cross.peer.pick(true) == first);
+    q.popOrdinary(f.frames, first);
+    assert(q.cross.peer.pick(false) == udp && q.cross.peer.pick(true) == other);
+    q.popOrdinary(f.frames, other);
+    assert(q.cross.peer.pick(true) == second);
+    q.popFront(f.frames);
+    assert(q.cross.owner.pick(false) == control);
+    q.popOrdinary(f.frames, control);
+    assert(q.cross.owner.pick(false) == b && q.head == udp && a != b);
+    const auto reused = add(1, 2);
+    assert(reused == control);
+    extend();
+    assert(q.cross.peer.pick(false) == udp);
+    q.popFront(f.frames);
+    assert(q.cross.peer.pick(false) == second);
+    q.cross.extend(f.frames, q.head, mac[1], mac[0]);
+    assert(q.cross.peer.pick(true) == b && q.cross.owner.pick(false) == second);
+    f.index();
+    assert(q.cross.through == q.none && q.peers[0].ordinary.first == b &&
+           q.peers[1].ordinary.first == second && f.frames[second].links.laneNext == reused);
+
+    // A slot freed after overflow cannot let newer packets pass a flow
+    // which is still waiting in the fallback FIFO.
+    q.clear();
+    for (unsigned i = 0; i < 8; ++i) add(1, i);
+    const auto old = add(1, 8);
+    const auto ninth = add(1, 9);
+    extend();
+    q.popFront(f.frames);
+    const auto next = add(1, 9);
+    extend();
+    while (q.head != old) q.popFront(f.frames);
+    assert(q.cross.peer.pick(true) == old && f.frames[ninth].links.laneNext == next);
+    q.popFront(f.frames);
+    assert(q.cross.peer.pick(true) == ninth);
+
+    for (unsigned barrier = 0; barrier < 4; ++barrier) {
+        q.clear();
+        add(0, 1);
+        const auto before = add(1, 2, false);
+        f.add(barrier < 2 ? barrier + 2 : 0, 74, barrier == 2, barrier == 3 ? 44 : 0);
+        add(1, 2);
+        extend();
+        assert(q.cross.through == before && q.cross.peer.pick(true) == q.none);
+        q.detachMedia(f.frames);
+        assert(q.cross.through == q.none);
+    }
 }
 
 void barriersAndRebind() {
@@ -260,6 +359,8 @@ void randomized() {
 }
 
 int main() {
+    crossBandPrefix();
+    crossBandFlows();
     capacityAndDetach();
     barriersAndRebind();
     byteFairness();

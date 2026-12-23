@@ -256,7 +256,8 @@ static void mwx_offchan_cancel(mwx_softc *) { assert(false); }
 static void mtkAwdlTxCompleted(void *) {}
 static unsigned primaryRxvSamples;
 static void mwx_awdl_note_peer_rxv(mwx_softc *, uint8_t, bool, bool) { ++primaryRxvSamples; }
-static void mwx_awdl_request_peer(mwx_softc *, const uint8_t *, uint8_t) {}
+static unsigned stationRequests;
+static void mwx_awdl_request_peer(mwx_softc *, const uint8_t *, uint8_t) { ++stationRequests; }
 static std::vector<uint8_t> transmitters;
 static void mtkAwdlObserveData(void *, mbuf_t packet, uint8_t, bool, uint64_t,
                                MtkAwdl::LLWRxTiming *, bool *accepted) {
@@ -1777,12 +1778,12 @@ static void testDualStationRx()
     b.active = b.staMayExist = true;
     sc.sc_offchan.phase = Phase::Away;
     assert(!mwx_awdl_use_second(&sc, b.mac, 149));
-    assert(!mwx_awdl_rx_second(&sc, b.mac, 44));
+    assert(!mwx_awdl_second_on_channel(&sc, b.mac, 44));
     sc.sc_offchan.phase = Phase::Home;
     sc.sc_awdl_width = {CMD_CBW_20MHZ, 149};
-    assert(!mwx_awdl_rx_second(&sc, b.mac, 149));
+    assert(!mwx_awdl_second_on_channel(&sc, b.mac, 149));
     sc.sc_awdl_width = {CMD_CBW_80MHZ, 151};
-    assert(!mwx_awdl_rx_second(&sc, b.mac, 149));
+    assert(!mwx_awdl_second_on_channel(&sc, b.mac, 149));
     sc.sc_awdl_width = a.width;
     assert(mwx_awdl_use_second(&sc, b.mac, 149));
     for (bool second : {false, true})
@@ -1791,7 +1792,7 @@ static void testDualStationRx()
                 checkBusyBaResponse(sc, second, tid, reenter);
 
     const unsigned startFreed = freed;
-    constexpr unsigned capacity = 17;
+    constexpr unsigned capacity = 36;
     uint8_t frames[capacity][48]{};
     Packet packets[capacity]{};
     unsigned used = 0;
@@ -1813,7 +1814,7 @@ static void testDualStationRx()
         f[24] |= 0x80;
         memcpy(f + 26, firstMac, 6);
         memcpy(f + 32, ta, 6);
-        ieee80211_rxinfo rxi{149, fmt << MWX_RXI_AMSDU_SHIFT};
+        ieee80211_rxinfo rxi{channel, fmt << MWX_RXI_AMSDU_SHIFT};
         assert(mwx_awdl_amsdu_rx(&sc, &p, &rxi));
     };
 
@@ -1832,7 +1833,7 @@ static void testDualStationRx()
     data(a.mac, 102);
     // Trailing home frames still belong to B while its TX gate is closed.
     sc.sc_offchan.sessionMode = SessionMode::Discovery;
-    assert(mwx_awdl_rx_second(&sc, b.mac, 149) && !mwx_awdl_use_second(&sc, b.mac, 149));
+    assert(mwx_awdl_second_on_channel(&sc, b.mac, 149) && !mwx_awdl_use_second(&sc, b.mac, 149));
     data(b.mac, 102);
     assert(qa.queued == 1 && qb.queued == 1 && primaryRxvSamples == 1);
     uint8_t bar[20] = {0x84};
@@ -1881,7 +1882,7 @@ static void testDualStationRx()
 
     // Discovery may retire an existing agreement without admitting a new one.
     sc.sc_offchan.sessionMode = SessionMode::Discovery;
-    assert(!mwx_awdl_use_second(&sc, b.mac, 149) && mwx_awdl_rx_second(&sc, b.mac, 149));
+    assert(!mwx_awdl_use_second(&sc, b.mac, 149) && mwx_awdl_second_on_channel(&sc, b.mac, 149));
     buildBaRequest(req, b.mac, firstMac, 3, 104, false, 7);
     assert(mwx_awdl_ba_rx(&sc, &p, 149));
     assert(!b.rxBa[7].pending && !a.rxBa[7].pending);
@@ -1927,6 +1928,7 @@ static void testDualStationRx()
     v.awayCenter = 155;
     v.visitEnd = rxBaNowUS + 65000;
     v.llwGeneration = b.visitGeneration = 11;
+    b.generation = 2;
     memcpy(v.llwPeer, b.mac, 6);
     memcpy(v.llwVisit.address, b.mac, 6);
     v.llwVisit.validUntilUS = v.visitEnd;
@@ -1951,7 +1953,7 @@ static void testDualStationRx()
     // without enabling WCID 13 data transmission on the wrong band.
     sc.sc_awdl_concurrent = true;
     v.phase = Phase::Home;
-    assert(mwx_awdl_rx_second(&sc, b.mac, 1) && !mwx_awdl_use_second(&sc, b.mac, 1));
+    assert(mwx_awdl_second_on_channel(&sc, b.mac, 1) && !mwx_awdl_use_second(&sc, b.mac, 1));
     data(b.mac, 902, 0, 1);
     assert(qb.head == 903 && qa.head == 105);
     assert(mwx_awdl_ba_rx(&sc, &stop, 1) && b.rxBa[7].stopping && !a.rxBa[7].stopping);
@@ -1962,13 +1964,95 @@ static void testDualStationRx()
     assert(mwx_awdl_ba_rx(&sc, &p, 149) && b.rxBa[7].pending);
     mwx_awdl_rx_ba_service(&sc, secondary, 7);
     assert(b.rxBa[7].active && qb.head == 903);
+
+    // The RX ring can span a retune in either direction. A frame delivered
+    // outside the old radio gate must still fill its hole in the same BA.
+    delivered.clear();
+    const auto requests = stationRequests;
+    const auto rxv = primaryRxvSamples;
+    const auto before = sc.sc_awdl_completions.rxBaDiag;
+    data(b.mac, 905);
+    assert(qb.head == 903 && qb.queued == 1 && delivered.empty());
+    v.phase = Phase::Leaving;
+    v.cancelled = true;
+    assert(!mwx_awdl_use_second(&sc, b.mac, 149));
+    data(b.mac, 903);
+    assert(qb.head == 904 && qb.queued == 1);
+    v.phase = Phase::Home;
+    v.cancelled = false;
+    const auto window = v.llwVisit;
+    v.llwVisit = {};
+    v.away = v.awayCenter = v.awayWidth = 0;
+    data(b.mac, 904);
+    assert(qb.head == 906 && !qb.queued && !qb.gapSince);
+    assert(delivered == std::vector<uint16_t>({903,904,905}));
+    v.phase = Phase::Entering;
+    data(b.mac, 907, 0, 1);
+    assert(delivered.size() == 3 && qb.queued == 1);
+    data(b.mac, 906);
+    assert(qb.head == 908 && !qb.queued);
+    v.phase = Phase::Away;
+    v.away = 149;
+    v.awayCenter = 155;
+    v.awayWidth = CMD_CBW_80MHZ;
+    assert(!mwx_awdl_use_second(&sc, b.mac, 149));
+    data(b.mac, 908);
+    data(b.mac, 908, 0, 1);
+    assert(qb.head == 909 && delivered == std::vector<uint16_t>({903,904,905,906,907,908}));
+
+    // The collector and a compressed BAR must follow the same agreement.
+    data(b.mac, 910, MT_RXD4_FIRST_AMSDU_FRAME);
+    v.phase = Phase::Leaving;
+    data(b.mac, 910, MT_RXD4_LAST_AMSDU_FRAME);
+    assert(qb.queued == 1 && !sc.sc_awdl_second_amsdu[7].active);
+    ItlAWDL::write16(bar + 18, 910 << 4);
+    assert(!mwx_awdl_rx_ba_bar(&sc, &barPacket, 44));
+    ++v.llwGeneration;
+    assert(!mwx_awdl_rx_ba_bar(&sc, &barPacket, 149));
+    --v.llwGeneration;
+    memcpy(v.llwPeer, otherMac, 6);
+    assert(!mwx_awdl_rx_ba_bar(&sc, &barPacket, 1));
+    memcpy(v.llwPeer, b.mac, 6);
+    ItlAWDL::write16(bar + 16, 0x6004);
+    assert(!mwx_awdl_rx_ba_bar(&sc, &barPacket, 149));
+    ItlAWDL::write16(bar + 16, 0x7004);
+    bar[4] ^= 2;
+    assert(!mwx_awdl_rx_ba_bar(&sc, &barPacket, 1));
+    bar[4] ^= 2;
+    v.phase = Phase::Recovery;
+    assert(!mwx_awdl_rx_ba_bar(&sc, &barPacket, 149));
+    v.phase = Phase::Leaving;
+    sc.sc_awdl_concurrent = false;
+    assert(!mwx_awdl_rx_ba_bar(&sc, &barPacket, 149));
+    sc.sc_awdl_concurrent = true;
+    assert(qb.queued == 1 && qb.head == 909);
+    assert(mwx_awdl_rx_ba_bar(&sc, &barPacket, 1));
+    assert(qb.head == 911 && !qb.queued && !qb.gapSince);
+    assert(delivered == std::vector<uint16_t>({903,904,905,906,907,908,910,910}));
+    const auto &after = sc.sc_awdl_completions.rxBaDiag;
+    assert(after.second7Rx - before.second7Rx == 8 && after.second7Buffered - before.second7Buffered == 3);
+    assert(after.second7HomeEdge - before.second7HomeEdge == 2 && after.second7AwayEdge - before.second7AwayEdge == 5);
+    // A real gap still waits for the missing frame across the 12-bit wrap.
+    qb.resetSession(4095, baWindow, [](const ReorderEntry<mbuf_t> &) { assert(false); });
+    delivered.clear();
+    data(b.mac, 0, 0, 1);
+    assert(qb.head == 4095 && qb.queued == 1 && delivered.empty());
+    v.phase = Phase::Entering;
+    data(b.mac, 4095);
+    assert(qb.head == 1 && !qb.queued && !qb.gapSince && delivered == std::vector<uint16_t>({4095,0}));
+    assert(qa.head == 105 && !qa.queued && a.rxBa[7].active && primaryRxvSamples == rxv);
+    assert(stationRequests == requests && freed - startFreed == used);
+    v.llwVisit = window;
+    v.phase = Phase::Away;
+    assert(mwx_awdl_use_second(&sc, b.mac, 149));
     assert(mwx_awdl_ba_rx(&sc, &stop, 149) && b.rxBa[7].stopping && !a.rxBa[7].stopping);
+    assert(!mwx_awdl_bound_rx7(&sc, b.mac, 149, 7));
     mwx_awdl_rx_ba_service(&sc, secondary, 7);
     assert(!b.rxBa[7].firmwareMayExist && !b.rxBa[7].stopping);
     ++v.llwGeneration;
     assert(mwx_awdl_ba_rx(&sc, &p, 149) && !b.rxBa[7].pending && !a.rxBa[7].pending);
     v.phase = Phase::Home;
-    assert(!mwx_awdl_rx_second(&sc, b.mac, 1));
+    assert(!mwx_awdl_second_on_channel(&sc, b.mac, 1));
     enqueue = false;
 }
 

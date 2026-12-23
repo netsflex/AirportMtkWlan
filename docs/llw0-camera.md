@@ -94,11 +94,13 @@ With a 2.4 GHz association and normal channel switching, a distinct bound LLW pe
 
 In dual mode 2, the driver reserves WCID 14 for a distinct ordinary data source while the companion is active. Admission requires at least four recent unicast receptions or a successful aggregated transmission. Only traffic on the selected channel can renew the 1.5-second assignment. A visit also requires a fresh advertised window on an allowed channel. A home burst from either peer cannot displace a live visit. Expiry returns control to the regular session election.
 
-When media starts first, the companion may already hold WCID 14. The worker waits for outstanding transmissions and pending Block Ack work before transferring the primary. It can reuse the AP-role BSS when the channel and width match. A change of owner, binding or physical visit invalidates queued work. WCID 13 remains eligible only inside the companion's own window.
+When media starts first, the companion may already hold WCID 14. The worker waits for outstanding transmissions and pending Block Ack work before transferring the primary. It can reuse the AP-role BSS when the channel and width match. A change of owner, binding or physical visit invalidates queued station work.
 
 The visiting station carries eligible UDP feedback as non-aggregated QoS data on TID 7 with its own sequence numbers. It can accept a TID 7 receive Block Ack agreement, including the handoff from direct delivery. Transmit aggregation negotiation remains on the home channel. The visiting station can transmit only inside the bound peer's window on the matching channel. An unavailable station leaves the existing non-QoS fallback available.
 
-In dual mode 2 with normal switching and a 2.4 GHz association, a short return home preserves the same peer's 5 GHz station and Block Ack agreements. The 1.5-second interval starts at installation and renews on unicast reception or a confirmed data transmission on the installed channel. A visiting secondary also requires a matching LLW binding. Home frames from this peer can advance its existing receive window, and a peer DELBA still closes the agreement.
+In dual mode 2 with normal switching and a 2.4 GHz association, a short return home preserves the same peer's 5 GHz station and Block Ack agreements. The 1.5-second interval starts at installation and renews on unicast reception or a confirmed data transmission on the installed channel. A visiting secondary also requires a matching LLW binding.
+
+An active TID 7 receive agreement on WCID 13 uses one sequence space across the home and installed visit channels. A matching transmitter and LLW binding generation let local QoS frames, complete A-MSDUs and compressed BARs advance that window even when their descriptors arrive during a retune or after the visit ends. This receive path cannot request a station change or grant transmit time. A peer DELBA still closes the agreement.
 
 A recent aggregated transmission acknowledged on the 2.4 GHz primary protects an active home transfer during short 5 GHz visits. Once the evidence on the installed channel expires, a request on the other band can move the station. The worker rechecks the owner, station generation, radio visit and traffic before replacing it.
 
@@ -112,7 +114,25 @@ In dual mode 2, two compatible home-channel stations can transmit independently.
 
 The driver indexes consecutive home-channel unicast frames by destination and traffic class. Byte-based deficit round robin gives each eligible station a 3072-byte quantum. Each station prioritizes up to four LLW frames in a row while ordinary traffic is waiting. A busy TID 0 can yield another opportunity to TID 7. While this policy is active, the 32 LLW slots are available in addition to the 1024 ordinary slots.
 
-Multicast, a held frame or a third destination ends the indexed prefix. The driver preserves arrival order across these boundaries. A station change invalidates the index. Single-station operation and channel visits use the shared FIFO for ordinary data. Set `amtk_awdl_sched=0` to compare that policy with both WCIDs installed.
+Multicast, a held frame or a third destination ends the indexed prefix. The driver preserves arrival order across these boundaries. A station change invalidates the index.
+
+### Cross-band unicast transmission
+
+With a 2.4 GHz association, normal channel switching and dual mode 2, the MT7922 can serve a second unicast destination during an existing radio window. The driver indexes the ordinary unicast prefix for the two destinations in place. Multicast, LLW, a third destination and a pending channel hold behind the head end the prefix. The head retains its channel gate. This policy leaves the channel plan, dwell time and return margin unchanged.
+
+Each destination rotates among IPv6 flows using the protocol, source and destination addresses and ports. Eight flows per destination have individual FIFOs. Additional flows share two ordered queues, one for TCP and one for other traffic. Each connection retains packet order. The owner uses this rotation only with an active matching station on its data channel. The single-owner path keeps its original submission policy.
+
+An ordinary unicast can use the destination's advertised slot or recent ordinary unicast reception on the current channel. When the session otherwise blocks home data, only TCP with fresh home reception can use this path, for at most 40 ms after reception. A supplemental visit also requires a matching service window. The HAL checks the owner, binding generation, channel, visit and deadline again before submission.
+
+The normal limit is two shared descriptors, including any still outstanding. The driver checks the remaining window before each submission. A unicast from the waiting peer on the active channel can wake the transmitter even while the owner is paused. The transmitter rechecks the grant and rings the DMA doorbell immediately for TCP. Borrowed frames use ordinary non-QoS AWDL encapsulation and leave both stations' Block Ack state and rate feedback untouched.
+
+An IPv6/TCP frame of at most 256 bytes including the Ethernet header can take an early turn after waiting 4.096 ms. Only the first frame of a flow qualifies. The displaced flow keeps the next regular turn across callbacks. A TCP-only home opportunity also preserves the waiting datagram's turn.
+
+During an existing away visit, these waiting small frames can use up to four additional descriptors. The driver must have room for a full four-frame LLW burst and enough time for outstanding work, the new frame and the pacing guard. It waits for the shared count to return to two or fewer before starting another burst. The home limit stays at two. No packet is removed to make room.
+
+After 4.096 ms of waiting, an eligible flow can reserve space as the owner refills its aggregate. When shared credit runs out the owner leaves two slots free. If an ordinary datagram needs a shorter queue, the owner can briefly stop refilling above the non-aggregate limit. These restrictions share a maximum of 4.096 ms per 32.768 ms and require a valid window. A waiting datagram can also use one existing shared credit above the non-aggregate limit once per 16.384 ms. The total budget and TCP-only home restriction always apply. Set `amtk_awdl_sched=0` to compare the original FIFO policy with both WCIDs reserved.
+
+### Reading the counters
 
 | Property | Interpretation |
 |---|---|
@@ -121,11 +141,18 @@ Multicast, a held frame or a third destination ends the indexed prefix. The driv
 | `MtkAwdlResidency` | `gen14` and `gen13` identify installed stations even outside a split assignment. Zero means inactive. `ch14` and `ch13` give the installed channels. `rx14` and `rx13` are receive Block Ack masks by TID. These fields do not indicate the current radio channel or permission to transmit. |
 | `MtkAwdlDualWcid.concurrent`, `ordinaryAdd` | Ordinary admission policy and cumulative successful secondary installs without an LLW binding. |
 | `MtkAwdlSecondAggTxSent` | Successful firmware completions of TID 0 frames submitted with aggregation enabled on WCID 13. Included in `MtkAwdlPeerAggTxSent`. |
-| `MtkAwdlSchedulerEnabled` | Peer control and the scheduler option allow independent scheduling. Actual use also requires dual mode 2 and a compatible pair. |
+| `MtkAwdlSchedulerEnabled` | Peer control and the scheduler option allow independent scheduling. The home and cross-band paths have separate admission checks. |
+| `MtkAwdlCrossTx` | `home` and `away` count borrowed submissions. `ownerBypass` and `peerBypass` count successful submissions ahead of the other destination. `tcp` covers all borrowed TCP traffic. `tcpLate` counts those submissions that waited at least 65,536 µs in the driver queue. `maxTcpUS` is the maximum such TCP queue time across all borrowed TCP submissions. |
+| `MtkAwdlCrossTx` limits | `window`, `flight`, `tail` and `busy` count scheduling attempts blocked by eligibility, outstanding frames, remaining time or a HAL retry. Multiple attempts can refer to one packet. `pending`, `ok`, `fail` and `maxDoneUS` cover all borrowed frames and measure outstanding work, firmware results and maximum descriptor completion time. |
+| `MtkAwdlCrossTCP` | `small` counts small borrowed TCP submissions. `ackOnly` counts the subset with only the ACK flag and no payload. `late` counts small frames queued for at least 65,536 µs and `maxUS` reports their maximum queue time across all small frames. These counters do not identify applications. |
+| `MtkAwdlCrossTCP` opportunities | `priority` counts early turns and `extra` counts submissions above the normal shared limit. `peak` is the maximum shared count at submission. `rxWake` counts wake requests from matching ordinary unicast reception. |
+| `MtkAwdlCrossFair` | `ownerFlow` and `peerFlow` count successful submissions ahead of another flow to the same destination. `pairs` counts batches with at least two borrowed submissions. `drains` counts bounded refill reservations and `aged` counts datagrams admitted above the single-frame limit. |
+| `MtkAwdlCrossFair` waits | `credit` and `limit` split `flight` into shared descriptor and global pacing constraints. `windowUS`, `creditUS`, `limitUS`, `tailUS` and `busyUS` sum the time between observations of the same companion queue head, attributed to the last constraint seen. These are sampled estimates across flows. |
 | `MtkAwdlScheduler` | `active` indicates a qualified pair. `depth` covers the full queue. Paired values use WCID 14/13 order. `media` counts LLW submissions and `busy` counts busy returns. See the [comparison guide](mt7922-integration.md#comparing-home-channel-transmit-scheduling) for other fields. |
 | `MtkAwdlDualWcid.ba`, `win`, `rateIdx` | Secondary TID 0 TX agreement, window and rate index. The index tracks the driver's rate ladder. |
 | `MtkLLWNegotiation.rxActive`, `MtkAwdlDualWcid.rxMask` | Primary and secondary RX agreement masks. Bit 7 means TID 7. A mask alone cannot identify a device or measure loss. |
 | `MtkLLWAudio.secondTid7` | Cumulative secondary TID 7 submissions. This can stay flat when WCID 14 carries LLW. |
+| `MtkAwdlRxBaStats` | `head` and `q` describe WCID 14 TID 0. Fields ending in `7` describe WCID 13 TID 7. `rx7` counts MPDUs submitted to reorder, including retries. `homeEdge7` and `awayEdge7` count submissions outside the respective channel gate. `ooo7` counts buffered MPDUs and `to7` counts expired gaps. `head7` and `q7` show the current head and queue depth. Compare counter deltas within a station generation. |
 | `MtkLLWRoutes` | `homeReply` counts submissions through the 2.4 GHz reply path. `homeOK` and `homeFail` cover all home LLW completions. `awayTid7Wcid13` and `awayOther` count visit submissions. Compare each with `away13OK` / `away13Fail` or `otherOK` / `otherFail`. Firmware completion alone cannot confirm media delivery. |
 | `MtkLLWBa7` | `state` and `run` describe primary TX negotiation. `sent`, `active` and `agg` accumulate requests, activations and BA-enabled submissions across stations. Compare deltas within one session. |
 
@@ -140,7 +167,7 @@ The host test in `tests/awdl/test-peer-channel-tx.py` models 600 LLW submissions
 ## Verification
 
 ```sh
-ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Peers|Rejects|Skips|Ba7|Negotiation)|Awdl(DualWcid|Residency|Scheduler|SchedulerEnabled|PeerControlEnabled|PeerCache|UnicastMI))" ='
+ioreg -r -c MtkAWDLInterface -l -w0 | grep -E '"Mtk(LLW(Build|Audio|Setup|Peers|Rejects|Skips|Ba7|Negotiation)|Awdl(DualWcid|Residency|Scheduler|CrossTx|CrossFair|SchedulerEnabled|PeerControlEnabled|PeerCache|UnicastMI))" ='
 netstat -ibn | grep -E '^(llw0|awdl0) .*<Link'
 ```
 

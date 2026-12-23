@@ -2080,6 +2080,35 @@ void MtkAWDLInterface::servicePeerControl(AirportItlwm *controller,
 
 void MtkAWDLInterface::publishHomeTx(const MtkAwdl::AnnouncementCompletions &counts)
 {
+    const auto now = clockUS();
+    if (counts.sharedAcked != lastCompletions.sharedAcked || counts.sharedFailed != lastCompletions.sharedFailed ||
+        counts.sharedInFlight != lastCompletions.sharedInFlight)
+        crossTx.dirty = true;
+    if (crossTx.dirty && now - crossTx.publishedUS >= 100000) {
+        char text[320];
+        snprintf(text, sizeof(text),
+            "home=%u away=%u ownerBypass=%u peerBypass=%u tcp=%u tcpLate=%u maxTcpUS=%u "
+            "window=%u flight=%u tail=%u busy=%u pending=%u ok=%u fail=%u maxDoneUS=%u",
+            crossTx.home, crossTx.away, crossTx.ownerBypass, crossTx.peerBypass, crossTx.tcp,
+            crossTx.tcpLate, crossTx.maxTcpUS, crossTx.window, crossTx.flight, crossTx.tail,
+            crossTx.busy, counts.sharedInFlight, counts.sharedAcked, counts.sharedFailed, counts.sharedMaxCompletionUS);
+        setProperty("MtkAwdlCrossTx", text);
+        const auto *wait = crossTx.waitUS;
+        using Stats = MtkAwdl::CrossBandStats;
+        snprintf(text, sizeof(text),
+            "ownerFlow=%u peerFlow=%u pairs=%u credit=%u limit=%u drains=%u aged=%u "
+            "windowUS=%llu creditUS=%llu limitUS=%llu tailUS=%llu busyUS=%llu",
+            crossTx.ownerFlow, crossTx.peerFlow, crossTx.pairs, crossTx.credit, crossTx.limit, crossTx.drains, crossTx.aged,
+            wait[Stats::Window], wait[Stats::Credit], wait[Stats::Limit], wait[Stats::Tail], wait[Stats::Busy]);
+        setProperty("MtkAwdlCrossFair", text);
+        snprintf(text, sizeof(text),
+            "small=%u ackOnly=%u late=%u maxUS=%u priority=%u extra=%u peak=%u rxWake=%u",
+            crossTx.small, crossTx.ackOnly, crossTx.smallLate, crossTx.maxSmallUS,
+            crossTx.priority, crossTx.extra, crossTx.peak, crossTx.rxWake);
+        setProperty("MtkAwdlCrossTCP", text);
+        crossTx.publishedUS = now;
+        crossTx.dirty = false;
+    }
     if (homeTx.active) {
         if (!counts.concurrentWcid || visiting || !counts.peerWcidActive || !counts.second.active ||
             counts.peerChannel != activeChannel || counts.second.channel != activeChannel ||
@@ -2093,7 +2122,6 @@ void MtkAWDLInterface::publishHomeTx(const MtkAwdl::AnnouncementCompletions &cou
         (homeTx.publishedFlight[0] == counts.peerDataInFlight &&
          homeTx.publishedFlight[1] == counts.second.inFlight &&
          homeTx.publishedDepth == txQueue.count))) return;
-    const auto now = clockUS();
     if (now - homeTx.publishedUS < 100000) return;
     homeTx.dirty = false;
     homeTx.publishedUS = now;
@@ -2347,12 +2375,15 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     setProperty("MtkAwdlPeerReorderDrops", counts.peerReorderDrops, 32);
     setProperty("MtkAwdlPeerReorderTimeouts", counts.peerReorderTimeouts, 32);
     {
-        char rxBaSummary[192];
+        char rxBaSummary[320];
         const auto &d = counts.rxBaDiag;
         snprintf(rxBaSummary, sizeof(rxBaSummary),
-            "qos=%u nonqos=%u amsdu=%u bar=%u in=%u ooo=%u old=%u dup=%u to=%u sn=%u head=%u q=%u",
+            "qos=%u nonqos=%u amsdu=%u bar=%u in=%u ooo=%u old=%u dup=%u to=%u sn=%u head=%u q=%u "
+            "rx7=%u homeEdge7=%u awayEdge7=%u ooo7=%u to7=%u head7=%u q7=%u",
             d.rxQos, d.rxNonQos, d.rxAmsdu, d.rxBar, d.inOrder, d.outOfOrder,
-            d.dropOld, d.dropDup, d.timeouts, unsigned(d.lastSn), unsigned(d.head), unsigned(d.queued));
+            d.dropOld, d.dropDup, d.timeouts, unsigned(d.lastSn), unsigned(d.head), unsigned(d.queued),
+            d.second7Rx, d.second7HomeEdge, d.second7AwayEdge, d.second7Buffered, d.second7Timeouts,
+            unsigned(d.second7Head), unsigned(d.second7Queued));
         setProperty("MtkAwdlRxBaStats", rxBaSummary);
     }
     if (counts.baTrace.gen != lastCompletions.baTrace.gen || !lastCompletions.baTrace.gen)
@@ -3172,17 +3203,29 @@ void MtkAWDLInterface::resumeTxQueueIfNeeded()
     }
 }
 
-void MtkAWDLInterface::scheduleDataPump(bool channelChanged)
+void MtkAWDLInterface::wakeForPeerReply(const uint8_t *peer, uint32_t channel)
+{
+    // A unicast may open a reply window while the owner is paused.
+    // Coalesce the RX batch and revalidate the grant in serviceData.
+    if (!activeChannel || channel != activeChannel || dataPumpPending || !txQueue.cross.peer.streams ||
+        crossTx.waiting != MtkAwdl::CrossBandStats::Window || memcmp(txQueue.cross.other, peer, 6))
+        return;
+    ++crossTx.rxWake;
+    scheduleDataPump(true);
+}
+
+void MtkAWDLInterface::scheduleDataPump(bool windowOpened)
 {
     if (!ipv6Enabled || (!dataDoneCount && !txQueueBackpressured &&
         (!activeChannel || !txQueue.size() ||
-         (dataPause.paused && !homeTx.active && !channelChanged && !txQueue.visitMedia.depth))) ||
+         (dataPause.paused && !homeTx.active && !windowOpened && !txQueue.visitMedia.depth &&
+          !crossTx.retryOnCompletion))) ||
         isInactive())
         return;
     if (!dataPump) {
         if (announcementTimer)
             announcementTimer->setTimeoutUS(300);
-    } else if (!dataPumpPending || channelChanged) {
+    } else if (!dataPumpPending || windowOpened) {
         dataPumpPending = true;
         dataPump->setTimeoutUS(1);
     }
@@ -3196,7 +3239,7 @@ void MtkAWDLInterface::onTxCompleted(AirportItlwm *controller)
         return;
     }
     if (!dataDoneCount && !txQueueBackpressured && (!activeChannel || !txQueue.size() ||
-        (dataPause.paused && !homeTx.active && !txQueue.visitMedia.depth)))
+        (dataPause.paused && !homeTx.active && !txQueue.visitMedia.depth && !crossTx.retryOnCompletion)))
         return;
     dataPumping = true;
     drainDataCompletions();
@@ -3245,6 +3288,7 @@ void MtkAWDLInterface::drainDataCompletions()
 
 void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
 {
+    crossTx.retryOnCompletion = false;
     if (!activeChannel || !txQueue.size())
         return;
 
@@ -3307,10 +3351,56 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         return false;
     };
     const bool visitBurst = media.depth && mediaReady(now);
-    // Only the retained data peer can use the ordinary FIFO on a
-    // supplemental visit. Recheck the head after every submission.
     const bool serviceOnly = visiting && currentSessionPlan.serviceChannel &&
         currentSessionPlan.policy.mode == MtkAwdl::SessionMode::HomeSession;
+    const auto &plan = currentSessionPlan;
+    const bool crossBand = homeTx.enabled && peerControlEnabled && haveCounts && counts.concurrentWcid &&
+        counts.dualWcid && counts.visitsAvailable && counts.offchanNormalSwitch && counts.peerApRole &&
+        !counts.peerRaFixed && infraAllowed && infraChannel && infraChannel <= 14 && plan.hasOwner &&
+        hardwareMacActive && appliedHardwareMac == __atomic_load_n(&requestedMac, __ATOMIC_RELAXED) &&
+        ((plan.policy.mode == MtkAwdl::SessionMode::OffChannelSession && MtkAwdl::isSocial5G(plan.dataChannel)) ||
+         (plan.policy.mode == MtkAwdl::SessionMode::HomeSession && plan.dataChannel == infraChannel)) &&
+        (visiting ? (counts.visitId && currentRadio().canVisitSocial(activeChannel) &&
+            (serviceOnly ? plan.serviceChannel : plan.dataChannel) == activeChannel) : activeChannel == infraChannel);
+    MtkAwdl::CrossBandBatch cross;
+    if (crossBand) {
+        homeTx.stop(txQueue);
+        cross.prepare(txQueue, dataFrames, observedPeers, plan, counts, infraChannel, activeChannel, now, crossTx);
+        // A supplemental service visit is limited to its intended peers.
+        if (serviceOnly && cross.grant.untilUS) {
+            const auto &w = servicePeers.dataWindow;
+            const auto *mac = cross.grant.destination;
+            uint64_t until = 0;
+            if (w.present(activeChannel, now) && !memcmp(w.address, mac, 6)) {
+                until = w.nextRun(now, 0).endUS;
+            } else if (counts.serviceGeneration && counts.serviceGeneration == servicePeers.binding.generation &&
+                       servicePeers.routesMedia(mac, now) && visitWindow.present(activeChannel, now)) {
+                until = min(servicePeers.mediaUntilUS, visitWindow.nextRun(now, 0).endUS);
+            }
+            if (until <= now) {
+                crossTx.blocked(MtkAwdl::CrossBandStats::Window);
+                until = 0;
+            }
+            if (cross.grant.untilUS > until) cross.grant.untilUS = until;
+        }
+    }
+    if (cross.first == DataQueue::none) {
+        crossTx.waiting = MtkAwdl::CrossBandStats::None;
+        if (!crossBand) txQueue.cross.reset();
+    }
+    // A held companion cannot stall the installed owner on its own
+    // channel. Preserve the original FIFO and all multicast barriers.
+    auto ownerBehind = [&]() -> uint16_t {
+        if (!crossBand || !txQueue.count || plan.dataChannel != activeChannel ||
+            plan.matchesOwner(dataFrames[txQueue.head].bytes) || !counts.peerWcidActive ||
+            !plan.matchesOwner(counts.peerMac) || counts.peerChannel != activeChannel)
+            return DataQueue::none;
+        const auto &head = dataFrames[txQueue.head];
+        if (!cross.grant.untilUS && now >= head.queuedUS && now - head.queuedUS >= MtkAwdl::peerTxHoldUS)
+            return DataQueue::none;
+        const auto i = txQueue.otherPeer(dataFrames);
+        return i != DataQueue::none && plan.matchesOwner(dataFrames[i].bytes) ? i : DataQueue::none;
+    };
     auto canDrainData = [&](uint64_t t) {
         if (!txQueue.count) return false;
         if (!serviceOnly) return true;
@@ -3321,7 +3411,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             currentRadio().canVisitSocial(activeChannel) && window.present(activeChannel, t) &&
             !memcmp(head.bytes, window.address, 6);
     };
-    if (!visitBurst && !canDrainData(now)) return;
+    if (!visitBurst && !cross.grant.untilUS && !canDrainData(now)) return;
     uint8_t cachedDst[6] = {};
     uint8_t preferred = 0;
     auto discardMedia = [&](const auto &frame, uint64_t currentUS) {
@@ -3483,12 +3573,13 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         }
         return true;
     };
-    if (!visitBurst && holdHead()) {
+    const bool separate = cross.grant.untilUS || ownerBehind() != DataQueue::none;
+    if (!visitBurst && !separate && holdHead()) {
         // A previously indexed data frame can become a visit barrier.
         if (homeTx.active) txQueue.unindex();
         return;
     }
-    if (!visitBurst) {
+    if (!visitBurst && !separate) {
         urgentChannel = 0;
         urgentUntil = 0;
     }
@@ -3620,7 +3711,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         setProperty("MtkAwdlDataPauses", dataPause.pauses, 32);
         setProperty("MtkAwdlDataForcedResumes", dataPause.forcedResumes, 32);
     }
-    if (dataPause.paused && !visitBurst) {
+    if (dataPause.paused && !visitBurst && !cross.grant.untilUS) {
         ++dataPause.framesHeldBack;
         if (dataPause.framesHeldBack <= 8 || !(dataPause.framesHeldBack % 64))
             setProperty("MtkAwdlDataHeldBack", dataPause.framesHeldBack, 32);
@@ -3701,18 +3792,22 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             break;
         }
         const bool guest = visitBurst && !deferMedia && processed <= DataQueue::mediaBurst && mediaReady(loopNow);
-        if (!guest && (dataPause.paused || (usUntilAway != UINT64_MAX &&
+        const bool shared = !guest && cross.ready(txQueue, dataFrames, pacing, inFlight, loopNow, crossTx);
+        if (!guest && !shared && (inFlight >= cross.ownerLimit || dataPause.paused || (usUntilAway != UINT64_MAX &&
             usUntilAway <= pacing.drainUS(inFlight))))
             break;
-        if (!guest && !independent && !visiting && autoTimingAllowed()) {
+        if (!guest && !shared && !independent && !visiting && autoTimingAllowed()) {
             const auto *destination = queuedUnicastPeer();
             if (destination && memcmp(destination, timingPeer, 6) &&
                 (!currentSessionPlan.hasOwner || currentSessionPlan.matchesOwner(destination)))
                 break;  // Rebind and recalculate the window at the next pump.
         }
         DataQueue::Pick pick;
+        bool ownerFlow = false;
         if (guest) {
             pick.index = media.first;
+        } else if (shared) {
+            pick.index = cross.index;
         } else if (!canDrainData(loopNow)) {
             break;
         } else if (independent) {
@@ -3724,8 +3819,24 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
                 continue;
             }
         } else {
-            if (holdHead()) break;
-            pick.index = txQueue.head;
+            pick.index = ownerBehind();
+            if (pick.index == DataQueue::none) {
+                if (cross.blocked && !dataFrames[txQueue.head].lowLatency &&
+                    !memcmp(dataFrames[txQueue.head].bytes, cross.grant.destination, 6)) break;
+                if (holdHead()) break;
+                pick.index = txQueue.head;
+            }
+            // Only reorder the installed owner's ordinary flows after its
+            // usual channel gate. Keep a held head as the timing reference.
+            if (cross.first != DataQueue::none && txQueue.cross.owner.active && plan.dataChannel == activeChannel &&
+                counts.peerWcidActive && counts.peerChannel == activeChannel && plan.matchesOwner(counts.peerMac) &&
+                !dataFrames[pick.index].heldForChannel && plan.matchesOwner(dataFrames[pick.index].bytes)) {
+                const auto alternate = txQueue.cross.owner.pick(false);
+                if (alternate != DataQueue::none && alternate != pick.index) {
+                    pick.index = alternate;
+                    ownerFlow = true;
+                }
+            }
         }
         const auto &slot = dataFrames[pick.index];
         const auto *ethernet = slot.bytes;
@@ -3736,7 +3847,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         const auto &station = useSecond ? second : primary;
         auto &window = homeBatch.windows[pick.peer];
         const bool unknown = independent ? window.unknown : unknownTiming;
-        const bool probing = !guest && ((independent ? window.probe : probingAfterPause) ||
+        const bool probing = !guest && !shared && ((independent ? window.probe : probingAfterPause) ||
             (unknown && !matchedHold && !(independent ? window.recent : dataActivity.recent(ethernet, now))));
         if (independent) {
             if (!window.canDrain(loopNow - now, homeBatch.pendingUS) || (probing && !window.refill)) {
@@ -3748,7 +3859,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         }
         const bool companion = guest && servicePeers.stations.active(
             infraChannel, servicePeers.binding.generation, loopNow);
-        const bool dedicated = visitStation || (!companion && !serviceOnly && !group && haveCounts &&
+        const bool dedicated = visitStation || (!shared && !companion && !serviceOnly && !group && haveCounts &&
             station.channel == activeChannel && station.matches(ethernet) &&
             (!guest || !visiting || currentSessionPlan.policy.mode == MtkAwdl::SessionMode::OffChannelSession));
         const bool qos = dedicated && station.ba != MtkAwdl::PeerBaState::Requested &&
@@ -3771,7 +3882,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
                 homeBatch.blocked |= 1u << pick.peer;
                 continue;
             }
-        } else if (haveCounts && (visitStation ? (visitPending >= inFlightLimit || inFlight >= budget) :
+        } else if (!shared && haveCounts && (visitStation ? (visitPending >= inFlightLimit || inFlight >= budget) :
             inFlight >= inFlightLimit)) {
             if (guest && canDrainData(loopNow)) {
                 deferMedia = true;
@@ -3792,10 +3903,19 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             MtkAwdl::buildData(ethernet, slot.length, llwQos ? sequence : announcementSequence,
                 announcementFrame, sizeof(announcementFrame), length, slot.lowLatency ? llwQos : qos,
                 &clearedEct1, slot.lowLatency, appleProbe);
+        // Make a borrowed TCP opportunity visible to DMA before building
+        // the next aggregate. A busy return still leaves the tail pending.
+        const bool immediate = shared && cross.tcp;
         const auto result = valid ? controller->transmitAwdlAnnouncement(
-            announcementFrame, length, kind, activeChannel, batch.doorbell())
+            announcementFrame, length, kind, activeChannel, immediate || batch.doorbell(), shared ? &cross.grant : nullptr)
             : kIOReturnBadArgument;
         if (result == kIOReturnBusy || result == kIOReturnNotReady) {
+            if (shared) {
+                crossTx.blocked(MtkAwdl::CrossBandStats::Busy);
+                cross.blocked = true;
+                cross.ownerLimit = UINT32_MAX;
+                continue;
+            }
             if (slot.lowLatency) {
                 if (result == kIOReturnBusy) ++llwAudit.busy;
                 else ++llwAudit.notReady;
@@ -3818,6 +3938,13 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             break;
         }
         if (result == kIOReturnSuccess) {
+            if (shared) {
+                cross.submitted(slot, plan.matchesOwner(dataFrames[txQueue.head].bytes), loopNow, crossTx);
+            } else if (crossBand && !guest && pick.index != txQueue.head) {
+                crossTx.ownerFlow += ownerFlow;
+                crossTx.ownerBypass += !plan.matchesOwner(dataFrames[txQueue.head].bytes);
+                crossTx.dirty = true;
+            }
             if (independent) {
                 homeBatch.submitted(pick.peer);
                 homeTx.submitted(pick.peer, pick.media, pick.index != txQueue.head, slot.queuedUS, loopNow);
@@ -3828,7 +3955,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
                 ++offchanMdnsToggle;
             if (matchedHold)
                 setProperty("MtkAwdlOffchanTxFlushed", ++offchanTxFlushed, 32);
-            if (visiting && activeChannel && !group && !guest &&
+            if (visiting && activeChannel && !group && !guest && !shared &&
                 (matchedHold || heldVisit.matches(ethernet, activeChannel))) {
                 // Keep a 300 ms post-flush handoff bridge so serviceVisitPlan() does not
                 // flap AWAY -> DISC -> AWAY during the ~4 ms before firmware TX_FREE sets awayAck.
@@ -3845,7 +3972,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             }
             if (probing && !independent)
                 dataProbe.lastTxUS = now;
-            batch.submitted();
+            batch.submitted(immediate);
             if (slot.lowLatency) {
                 if (currentSessionPlan.hasOwner && !currentSessionPlan.matchesOwner(ethernet))
                     ++llwSharedTx;
@@ -3887,7 +4014,21 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             txQueue.consume(dataFrames, pick, result == kIOReturnSuccess);
             homeBatch.blocked |= homeBatch.ordinaryBusy & (1u << pick.peer);
         } else {
-            txQueue.popFront(dataFrames);
+            if (crossBand && pick.index == txQueue.head && slot.heldForChannel &&
+                urgentUntil == slot.queuedUS + MtkAwdl::peerTxHoldUS) {
+                urgentChannel = 0;
+                urgentUntil = 0;
+            }
+            txQueue.popOrdinary(dataFrames, pick.index);
+            if (shared) {
+                if (result != kIOReturnSuccess) cross.blocked = true;
+                if (pick.index == cross.first && txQueue.cross.peer.active) {
+                    cross.first = plan.matchesOwner(dataFrames[txQueue.head].bytes) ?
+                        txQueue.otherPeer(dataFrames) : txQueue.head;
+                    if (cross.first != DataQueue::none)
+                        crossTx.observe(cross.first, dataFrames[cross.first].queuedUS, loopNow);
+                }
+            }
             if (pair) break; // Re-index after the barrier.
         }
     }
@@ -4068,8 +4209,10 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch,
             oldestSlot->frames = 1;
             dataSlot = oldestSlot;
         }
-        if (dataSlot)
+        if (dataSlot) {
             dataSlot->noteDataRx(rxUS);
+            wakeForPeerReply(view.source, channel);
+        }
         const uint32_t rxRate1s = dataSlot ? dataSlot->recentDataRx1s(rxUS) : 0;
         const bool probeConfirmed = channel && channel != infraChannel &&
             awayProbe.noteAwayActivity(view.source, uint8_t(channel));

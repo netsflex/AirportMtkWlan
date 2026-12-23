@@ -118,7 +118,7 @@ struct DataTxBatch {
     unsigned pending = 0;
 
     bool doorbell() const { return pending == 15; }
-    void submitted() { pending = doorbell() ? 0 : pending + 1; }
+    void submitted(bool immediate = false) { pending = immediate || doorbell() ? 0 : pending + 1; }
 };
 
 // MT7921 PCIe TXS has two header dwords and eight dwords per report.
@@ -221,12 +221,24 @@ struct RxBaDiag {
     uint16_t lastSn = 0;
     uint16_t head = 0;
     uint16_t queued = 0;
+    // The existing head and queue depth describe WCID 14, TID 0.
+    uint32_t second7Rx = 0;
+    uint32_t second7HomeEdge = 0;
+    uint32_t second7AwayEdge = 0;
+    uint32_t second7Buffered = 0;
+    uint32_t second7Timeouts = 0;
+    uint16_t second7Head = 0;
+    uint16_t second7Queued = 0;
 
     bool operator==(const RxBaDiag &o) const {
         return rxQos == o.rxQos && rxNonQos == o.rxNonQos && rxAmsdu == o.rxAmsdu &&
             rxBar == o.rxBar && inOrder == o.inOrder && outOfOrder == o.outOfOrder &&
             dropOld == o.dropOld && dropDup == o.dropDup && timeouts == o.timeouts &&
-            lastSn == o.lastSn && head == o.head && queued == o.queued;
+            lastSn == o.lastSn && head == o.head && queued == o.queued &&
+            second7Rx == o.second7Rx && second7HomeEdge == o.second7HomeEdge &&
+            second7AwayEdge == o.second7AwayEdge && second7Buffered == o.second7Buffered &&
+            second7Timeouts == o.second7Timeouts && second7Head == o.second7Head &&
+            second7Queued == o.second7Queued;
     }
 };
 
@@ -363,6 +375,9 @@ struct AnnouncementCompletions {
     uint32_t peerRaFixedStatus = 0;
     uint32_t peerTuneGen = 0;
     uint32_t dataInFlight = 0;
+    uint32_t visitId = 0, serviceGeneration = 0;
+    uint32_t sharedInFlight = 0, sharedAcked = 0, sharedFailed = 0;
+    uint32_t sharedMaxCompletionUS = 0;
     uint32_t peerGeneration = 0, peerDataInFlight = 0;
     uint8_t txRateIdx = 0;
     uint8_t peerBw = 20;

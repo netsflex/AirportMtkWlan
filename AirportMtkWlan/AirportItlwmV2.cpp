@@ -2515,11 +2515,12 @@ void mtkAwdlObserveAction(IOEthernetController *owner, mbuf_t packet, uint32_t c
         controller->observeAwdlAction(packet, channel, rssi);
 }
 
-IOReturn AirportItlwm::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, MtkAwdl::TxKind kind, uint8_t channel, bool doorbell)
+IOReturn AirportItlwm::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, MtkAwdl::TxKind kind,
+                                               uint8_t channel, bool doorbell, const MtkAwdl::PeerTxGrant *grant)
 {
     if (!mtk_awdl_diagnostics_enabled() || !fHalService)
         return kIOReturnNotReady;
-    return fHalService->transmitAwdlAnnouncement(bytes, length, kind, channel, doorbell);
+    return fHalService->transmitAwdlAnnouncement(bytes, length, kind, channel, doorbell, grant);
 }
 
 void AirportItlwm::flushAwdlData()

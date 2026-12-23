@@ -238,7 +238,8 @@ public:
                          MtkAwdl::LLWRxTiming *, bool *llwEnqueued);
     void flushAwdlRx();
     void awdlTxCompleted();
-    IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool doorbell = true);
+    IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool doorbell = true,
+                                      const MtkAwdl::PeerTxGrant *grant = nullptr);
     void flushAwdlData();
     IOReturn setAwdlMacAddress(const uint8_t *, bool);
     uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr, uint8_t *windowChannel = nullptr);
