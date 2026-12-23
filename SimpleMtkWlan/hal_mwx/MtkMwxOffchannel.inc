@@ -93,6 +93,7 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
         v.syncEnabled = false;
         v.guardServicePeers = false;
         v.llwGeneration = 0;
+        v.residency = {};
         v.llwVisit = {};
         v.stations = {};
         v.homePair = {};
@@ -575,16 +576,18 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
     auto &v = sc->sc_offchan;
     v.disallowCh149 = !mwx_offchan_allowed(sc, 149);
     mwx_awdl_standalone_sync(sc, slots != nullptr);
-    v.setOwner(slots && intent && intent->hasOwner ? intent->ownerMac : nullptr);
+    const auto now = mwx_now_us();
+    v.setOwner(slots && intent && intent->hasOwner ? intent->ownerMac : nullptr, now);
     v.guardServicePeers = slots && intent && intent->guardServicePeers;
     v.llwGeneration = v.guardServicePeers ? intent->llwGeneration : 0;
     if (v.llwGeneration) memcpy(v.llwPeer, intent->llwPeer, sizeof(v.llwPeer));
     if (!slots || !v.enabled) intent = nullptr;
+    v.residency = intent && v.guardServicePeers && sc->sc_awdl_concurrent ?
+        intent->residency : MtkAwdl::CompanionResidency{};
     v.llwVisit = intent && v.llwGeneration ? intent->llwVisit : MtkAwdl::VisitPeerWindow{};
     v.stations = intent && v.llwGeneration && sc->sc_awdl_concurrent ?
         intent->stations : MtkAwdl::CrossBandStations{};
     v.homePair = intent && !v.llwGeneration ? intent->homePair : MtkAwdl::HomePair{};
-    const auto now = mwx_now_us();
     const bool wasAligned = v.alignedVisit;
     const bool wasBoosted = v.discoveryBoost;
     const bool hadPeer = v.peer.mask != 0;

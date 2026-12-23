@@ -792,6 +792,19 @@ struct Slot {
     uint32_t generation;
     // Nonzero only for WCID 13 leased to a cross-band LLW binding.
     uint32_t visitGeneration;
+    // A local station removal can leave the originator transmitting under
+    // its old agreement. Only retain enough information to request a reset.
+    struct {
+        uint32_t binding;
+        bool peerBssid;
+    } retiredRx7;
+    // Evidence that ordinary traffic needs a different primary profile.
+    // Scope it to the installed pair, independently of the radio owner.
+    struct {
+        uint64_t timeUS;
+        uint32_t secondGeneration;
+        uint8_t channel;
+    } transfer;
     // Station teardown drains management and data. Only dedicated data
     // frames consume the per-station share of the radio's data budget.
     uint32_t inFlight;
@@ -800,7 +813,7 @@ struct Slot {
     LlwBa llw;
     LlwRxHandoff llwRx;
     RxBa rxBa[rxBaTids];
-    uint64_t lastDataAckUS, lastDataRxUS;
+    uint64_t lastDataAckUS, lastDataRxUS, lastBulkAckUS;
     // Installation or unicast reception on this station's PHY profile.
     // Traffic heard on the other band must not keep this profile alive.
     uint64_t profileUS;
@@ -976,13 +989,15 @@ struct Slot {
 
 private:
     void prepareStation(const uint8_t *destination, uint8_t newChannel, ChannelWidth newWidth) {
+        if (memcmp(mac, destination, sizeof(mac))) retiredRx7 = {};
+        transfer = {};
         visitGeneration = 0;
         dataInFlight = 0;
         ba = {};
         llw = {};
         for (auto &session : rxBa)
             session = {};
-        lastDataAckUS = lastDataRxUS = profileUS = 0;
+        lastDataAckUS = lastDataRxUS = lastBulkAckUS = profileUS = 0;
         homeAck = awayAck = homeAggregateAck = {};
         channel = newChannel;
         width = newWidth;

@@ -30,7 +30,7 @@ struct mwx_softc {
  void *sc_awdl_controller;
  struct { unsigned num_streams; } sc_capa;
  struct {
-  bool active; uint8_t channel; uint64_t lastDataAckUS; uint8_t mac[6];
+  bool active; uint8_t channel; uint64_t lastDataAckUS, lastBulkAckUS; uint8_t mac[6];
   struct {uint8_t channel; uint64_t timeUS;} homeAck, awayAck, homeAggregateAck;
   uint32_t generation, visitGeneration;
   struct { uint8_t value; uint8_t mhz() const { return value; } } width;
@@ -226,8 +226,8 @@ int main(int argc,char**argv){
  // A delayed ACK on the previous channel cannot sustain the current peer.
  auto ack = [](mwx_softc &device, const uint8_t *mac, uint32_t epoch, uint8_t away = 0,
                unsigned status = 0, uint32_t visit = 0, bool dedicated = false, bool second = false,
-               bool aggregate = false, bool shared = false) {
-  auto tx = packet(24), completion = packet(12);
+               bool aggregate = false, bool shared = false, unsigned length = 24) {
+  auto tx = packet(length), completion = packet(12);
   memcpy(mtod(tx,uint8_t*)+4,mac,6);
   auto txFree=mtod(completion,uint32_t*);
   txFree[0]=1u<<16;
@@ -395,6 +395,12 @@ int main(int argc,char**argv){
  --sc.sc_awdl_peer.generation;
  ack(sc,peer,10,149,0,8,true,false,true);
  assert(counts.aggregateAck.matches(peer,149) && counts.aggregateAck.timeUS == nowUS);
+ assert(!slot.lastBulkAckUS);
+ ack(sc,peer,10,149,0,7,true,false,true,false,1400);
+ ack(sc,peer,10,149,1,8,true,false,true,false,1400);
+ assert(!slot.lastBulkAckUS);
+ ack(sc,peer,10,149,0,8,true,false,true,false,1400);
+ assert(slot.lastBulkAckUS == nowUS);
  assert(!slot.homeAggregateAck.timeUS);
  v.phase = Phase::Home;
  sc.sc_awdl_tx_channel = 1;

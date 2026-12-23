@@ -82,22 +82,29 @@ struct ServicePeers {
     // companion and packets waiting for airtime cannot renew this lease.
     template<class Observations>
     void selectStations(bool enabled, const MacRadioProfile &radio, const Observations &peers,
-                        const VisitTraffic &aggregate, uint64_t now, VisitPeerWindow &visit) {
+                        const AnnouncementCompletions &counts, uint64_t now, VisitPeerWindow &visit) {
         const auto previous = stations;
         stations = {};
         const auto home = radio.homeChannel;
         if (!enabled || !binding.generation || !radio.offchanEnabled || !radio.homeAllowed ||
             radio.band() != RadioBand::Band2G || (mediaUntilUS && now >= mediaUntilUS)) return;
         const bool retained = previous.active(home, binding.generation, now);
+        const auto &aggregate = counts.aggregateAck;
+        auto recent = [now](uint64_t t, uint64_t limit) {
+            return t && t <= now && now - t < limit;
+        };
+        bool companionBusy = false;
+        const bool mediaPrimary = counts.resident14.generation && binding.matches(counts.residentPrimaryMac);
+        bool companionBulk = mediaPrimary && recent(counts.residentBulkAckUS, visitOwnerStickyUS);
         // Compare in order. A home burst cannot displace a live visit,
         // but an idle home path can yield to sustained social traffic.
         struct Priority {
-            bool samePeer, liveVisit, bulk, incumbent, away;
+            bool samePeer, protectedPath, bulk, incumbent, away;
             uint64_t last;
 
             bool beats(const Priority &p) const {
                 if (samePeer != p.samePeer) return samePeer;
-                if (liveVisit != p.liveVisit) return liveVisit;
+                if (protectedPath != p.protectedPath) return protectedPath;
                 if (bulk != p.bulk) return bulk;
                 if (incumbent != p.incumbent) return incumbent;
                 if (away != p.away) return away;
@@ -110,28 +117,32 @@ struct ServicePeers {
             const auto ch = uint8_t(p.channel);
             const bool away = ch != home;
             if (away && (!isSocial5G(ch) || !radio.canVisitSocial(ch))) continue;
-            const bool ack = aggregate.matches(p.address, ch) && now >= aggregate.timeUS &&
-                now - aggregate.timeUS < visitOwnerStickyUS;
+            const bool ack = aggregate.matches(p.address, ch) && recent(aggregate.timeUS, visitOwnerStickyUS);
             const auto rx = p.lastDataRxUS;
             const auto last = ack && aggregate.timeUS > rx ? aggregate.timeUS : rx;
-            if (!last || now < last || now - last >= visitOwnerStickyUS) continue;
+            // The first binding has no previous assignment. Bridge a short
+            // idle interval only for the installed TID 6 receiver, on its
+            // own channel, using a delivered ordinary TCP frame as evidence.
+            const bool resident = counts.resident14.generation && counts.resident14.channel == ch &&
+                (counts.resident14.rxMask & (1u << 6)) && !memcmp(counts.residentPrimaryMac, p.address, 6);
+            const bool interactive = recent(p.lastInteractiveUS, resident ? sessionHomeGraceUS : visitOwnerStickyUS);
+            const bool warm = resident && interactive;
+            if (!warm && !recent(last, visitOwnerStickyUS)) continue;
             const auto rate = observationRecentDataRx1s(p, now);
             const bool bulk = ack || rate >= sessionSustainedDataRx1s;
             if (binding.matches(p.address)) {
-                // The companion may itself be transferring a file. Leave
-                // an established bulk station to the ordinary election.
-                if (ack || (!retained && bulk)) {
-                    stations = {};
-                    return;
-                }
+                companionBusy |= ack || (!retained && bulk);
+                companionBulk |= recent(p.lastBulkRxUS, visitOwnerStickyUS);
                 continue;
             }
-            const bool samePeer = retained && !memcmp(previous.primary, p.address, 6);
-            const bool incumbent = samePeer && previous.channel == ch;
+            const bool samePeer = retained ? !memcmp(previous.primary, p.address, 6) : warm;
+            const bool incumbent = retained ? samePeer && previous.channel == ch : warm;
             if (!incumbent && !ack && rate < sessionActiveHomeRx1s) continue;
-            const Priority candidate{samePeer, incumbent && away, bulk, incumbent, away, last};
+            const Priority candidate{samePeer, incumbent && (away || warm), bulk, incumbent, away, last};
             if (!candidate.beats(best)) continue;
             uint64_t until = last + visitOwnerStickyUS;
+            if (warm && until < p.lastInteractiveUS + sessionHomeGraceUS)
+                until = p.lastInteractiveUS + sessionHomeGraceUS;
             if (mediaUntilUS && until > mediaUntilUS) until = mediaUntilUS;
             if (away) {
                 const auto *schedule = serviceSchedule(peers, p.address, now);
@@ -149,8 +160,16 @@ struct ServicePeers {
             stations.home = home;
             stations.generation = binding.generation;
             stations.untilUS = until;
+            stations.interactive = interactive;
         }
         if (!stations.channel) return;
+        // Make the decision after looking at both peers. Control traffic
+        // can exceed the packet-rate threshold and use aggregates too.
+        // A live payload transfer keeps its original station.
+        if ((mediaPrimary && companionBulk) || (companionBusy && (!stations.interactive || companionBulk))) {
+            stations = {};
+            return;
+        }
         if (stations.channel != home) visit = selected;
         if (homeReply(binding.mac, home, now))
             stations.replyUntilUS = binding.rxUS + sessionHomeYieldUS;
@@ -158,6 +177,9 @@ struct ServicePeers {
 
     void describeVisit(VisitIntent &intent, uint64_t now) const {
         if (!binding.generation || now >= mediaUntilUS) return;
+        intent.residency.binding = binding.generation;
+        intent.residency.untilUS = mediaUntilUS;
+        memcpy(intent.residency.mac, binding.mac, sizeof(intent.residency.mac));
         if (intent.hasOwner && stations.matches(intent.ownerMac, intent.dataChannel))
             intent.stations = stations;
         if (routesMedia(binding.mac, now) && isSocial5G(mediaWindow.channel)) {

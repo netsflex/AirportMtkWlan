@@ -184,8 +184,10 @@ struct State {
     bool suppressHomeBusyBlock;
     uint8_t ownerMac[6], lastAwayMac[6];
     bool hasOwner, guardServicePeers;
+    uint64_t ownerSinceUS;
     uint8_t llwPeer[6];
     uint32_t llwGeneration;
+    MtkAwdl::CompanionResidency residency;
     MtkAwdl::VisitPeerWindow llwVisit;
     MtkAwdl::CrossBandStations stations;
     MtkAwdl::HomePair homePair;
@@ -202,8 +204,9 @@ struct State {
     bool matchesOwner(const uint8_t *mac) const {
         return hasOwner && mac && memcmp(ownerMac, mac, 6) == 0;
     }
-    void setOwner(const uint8_t *mac) {
+    void setOwner(const uint8_t *mac, uint64_t now = 0) {
         if (mac ? matchesOwner(mac) : !hasOwner) return;
+        ownerSinceUS = mac ? now : 0;
         drain.clear();
         visitPeerHeard = false;
         // Preserve the first unicast of a discovery handshake only for its sender.

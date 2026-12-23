@@ -97,6 +97,7 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
         uint32_t frames, channel;
         uint8_t address[6];
         uint64_t lastFrameUS, lastDataRxUS, lastScheduleUS;
+        uint64_t lastInteractiveUS = 0, lastBulkRxUS = 0;
         uint32_t drx1s = 0;
         ItlAWDL::PeerSyncInfo sync;
         uint32_t recentDataRx1s(uint64_t) const { return drx1s; }

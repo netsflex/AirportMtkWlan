@@ -1832,6 +1832,45 @@ static void crossBandTcp() {
     assert(radio.tids.size() == offset + q.mediaBurst + 6 && stats.extra == 14);
     for (unsigned n = 0; n < q.mediaBurst; ++n) assert(radio.tids[offset + n] == 7);
     for (unsigned n = 0; n < 6; ++n) assert(radio.tids[offset + q.mediaBurst + n] == 0xff);
+
+    // A media owner and one completion at a time used to leave every
+    // reverse ACK waiting for four completions before admitting another.
+    s.servicePeers.bind(owner, true);
+    co.second = {};
+    co.serviceGeneration = s.servicePeers.binding.generation;
+    co.dataInFlight = co.sharedInFlight = CrossBandBatch::burstLimit - 1;
+    for (unsigned i = 0; i < 12; ++i) tcp();
+    nowUS += visitPeriodUS - 1;
+    co.visitTxUntil = nowUS + 45000;
+    phone.noteDataRx(nowUS);
+    pump();
+    assert(q.count == 12);
+    ++nowUS;
+    --co.serviceGeneration;
+    pump();
+    assert(q.count == 12);
+    ++co.serviceGeneration;
+    co.dataInFlight = 12;
+    pump();
+    assert(q.count == 12);
+    co.dataInFlight = co.sharedInFlight;
+    const auto delayed = stats.ackLate;
+    for (unsigned i = 0; i < 12; ++i) {
+        pump();
+        assert(q.count == 11 - i && stats.peak == CrossBandBatch::burstLimit);
+        nowUS += 1000;
+    }
+    assert(stats.ackRefill == 12 && stats.ackLate == delayed + 12);
+    tcp(1);
+    tcp();
+    nowUS += visitPeriodUS;
+    phone.noteDataRx(nowUS);
+    co.visitTxUntil = nowUS + 45000;
+    pump();
+    assert(q.count == 2 && stats.ackRefill == 12);
+    co.sharedInFlight = co.dataInFlight = 0;
+    pump();
+    assert(!q.count);
     nowUS = start;
 }
 
@@ -1877,12 +1916,13 @@ static void crossBandEvidence() {
     assert(select(nowUS) == 2);
     // A companion doing its own bulk transfer retains the single-peer path.
     s.hear(1, 1, nowUS);
-    VisitTraffic ack{};
+    AnnouncementCompletions evidence{};
+    auto &ack = evidence.aggregateAck;
     memcpy(ack.address, dst, 6);
     ack.channel = 1;
     ack.timeUS = nowUS;
     VisitPeerWindow window{};
-    peers.selectStations(true, radio, s.observedPeers, ack, nowUS, window);
+    peers.selectStations(true, radio, s.observedPeers, evidence, nowUS, window);
     assert(!window.mask && !peers.stations.channel);
     assert(select(nowUS) == 2);
     peers.clearEvidence();
@@ -1891,6 +1931,113 @@ static void crossBandEvidence() {
     data.lastScheduleUS = expiry;
     for (unsigned i = 0; i < sessionActiveHomeRx1s; ++i) data.noteDataRx(expiry);
     assert(!select(expiry) && !peers.stations.channel);
+}
+
+static void interactiveHandoff() {
+    using namespace MtkAwdl;
+    const uint8_t owner[] = {6,5,4,3,2,1};
+    const uint8_t slots[16] = {149,149,149,149,1,1,1,1,149,149,149,149,1,1,1,1};
+    for (unsigned phoneIndex : {0u, 1u}) {
+        MtkAWDLInterface s;
+        AirportItlwm radio;
+        s.infraChannel = s.activeChannel = radio.physical = 1;
+        auto &co = s.lastCompletions;
+        co.visitsAvailable = co.offchan = co.dualWcid = co.concurrentWcid = true;
+        co.offchanNormalSwitch = co.peerApRole = true;
+        auto &ctrl = s.observedPeers[1 - phoneIndex];
+        auto &phone = s.observedPeers[phoneIndex];
+        for (auto *p : {&ctrl, &phone}) {
+            p->frames = 1;
+            p->lastFrameUS = p->lastScheduleUS = nowUS;
+            p->sync.awPeriodTU = 16;
+            p->sync.downCounterTU = 64;
+            memcpy(p->sync.channels, slots, 16);
+            memset(p->sync.opClasses, 128, 16);
+        }
+        memcpy(ctrl.address, owner, 6);
+        memcpy(phone.address, dst, 6);
+        ctrl.channel = 1;
+        phone.channel = 149;
+        co.resident14.generation = 7;
+        co.resident14.channel = 1;
+        co.resident14.rxMask = 0x41;
+        memcpy(co.residentPrimaryMac, owner, 6);
+        ctrl.noteDataRx(nowUS - 2 * visitOwnerStickyUS, true, 96);
+        for (unsigned i = 0; i < sessionSustainedDataRx1s; ++i) phone.noteDataRx(nowUS, false, 120);
+        s.servicePeers.bind(dst, true);
+        auto plan = [&] { s.submitVisitPlan(&radio, slots, false, nowUS); };
+        plan();
+        assert(radio.intent.stations.matches(owner, 1) && radio.intent.stations.interactive);
+        assert(radio.intent.llwVisit.channel == 149 && radio.intent.llwVisit.mask);
+        assert(radio.intent.stations.untilUS == ctrl.lastInteractiveUS + sessionHomeGraceUS);
+        // Hearing the same controller on the other band cannot move a
+        // working station or refresh the original channel's lease.
+        auto &other = s.observedPeers[2];
+        other = ctrl;
+        other.channel = 149;
+        for (unsigned i = 0; i < sessionSustainedDataRx1s; ++i) other.noteDataRx(nowUS, true, 96);
+        plan();
+        assert(radio.intent.stations.matches(owner, 1));
+        assert(radio.intent.stations.untilUS == ctrl.lastInteractiveUS + sessionHomeGraceUS);
+        other = {};
+        co.resident14.rxMask = 1;
+        plan();
+        assert(!radio.intent.stations.channel);
+        co.resident14.rxMask = 0x41;
+        ctrl.lastInteractiveUS = ctrl.lastDataRxUS = nowUS - sessionHomeGraceUS;
+        plan();
+        assert(!radio.intent.stations.channel);
+        assert(radio.intent.residency.matches(dst, s.servicePeers.binding.generation, nowUS));
+        assert(!radio.intent.residency.matches(owner, s.servicePeers.binding.generation, nowUS));
+        assert(!radio.intent.residency.matches(dst, s.servicePeers.binding.generation, s.servicePeers.mediaUntilUS));
+        auto idle = s.servicePeers;
+        idle.clearPlan();
+        VisitIntent keep{};
+        idle.describeVisit(keep, nowUS);
+        assert(keep.residency.matches(dst, idle.binding.generation, nowUS));
+        assert(!keep.llwGeneration && !keep.llwVisit.mask && !keep.stations.channel);
+        idle.retireBinding();
+        VisitIntent released{};
+        idle.describeVisit(released, nowUS);
+        assert(!released.residency.binding);
+
+        // A primary already held by media can yield to verified control
+        // traffic, even when both peers have active non-media connections.
+        memcpy(co.residentPrimaryMac, dst, 6);
+        co.resident14.channel = ctrl.channel = 149;
+        co.resident14.rxMask = 0x81;
+        memcpy(co.aggregateAck.address, dst, 6);
+        co.aggregateAck.channel = 149;
+        co.aggregateAck.timeUS = nowUS;
+        for (unsigned i = 0; i < sessionActiveHomeRx1s; ++i) ctrl.noteDataRx(nowUS, true, 100);
+        plan();
+        assert(radio.intent.stations.matches(owner, 149) && radio.intent.stations.interactive);
+        assert(s.servicePeers.joint.active(nowUS));
+        co.residentBulkAckUS = nowUS;
+        plan();
+        assert(!radio.intent.stations.channel);
+        co.residentBulkAckUS = nowUS - visitOwnerStickyUS;
+        plan();
+        assert(radio.intent.stations.matches(owner, 149));
+        phone.noteDataRx(nowUS, false, 1400);
+        plan();
+        assert(!radio.intent.stations.channel);
+        // Even a single control-size aggregate retains the regular policy
+        // when there is no recent interactive flow on the other side.
+        phone.lastBulkRxUS = 0;
+        ctrl.lastInteractiveUS = nowUS - visitOwnerStickyUS;
+        plan();
+        assert(!radio.intent.stations.channel);
+        co.aggregateAck = {};
+        co.resident14.channel = 149;
+        memcpy(co.residentPrimaryMac, owner, 6);
+        memcpy(co.aggregateAck.address, owner, 6);
+        co.aggregateAck.channel = 149;
+        co.aggregateAck.timeUS = co.residentBulkAckUS = nowUS;
+        phone.dataRxLast1s = phone.dataRateWindowFrames = 0;
+        plan();
+        assert(radio.intent.stations.matches(owner, 149) && !radio.intent.stations.interactive);
+    }
 }
 
 static void mixedHomeResidence() {
@@ -2053,6 +2200,7 @@ static void mixedHomeResidence() {
 int main() {
     jointVisitTx(0);
     jointVisitTx(16 * 1024);
+    interactiveHandoff();
     mixedHomeResidence();
     crossBandQueue();
     crossBandFairness();

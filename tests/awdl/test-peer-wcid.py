@@ -1795,7 +1795,7 @@ static void testDualStationRx()
                 checkBusyBaResponse(sc, second, tid, reenter);
 
     const unsigned startFreed = freed;
-    constexpr unsigned capacity = 36;
+    constexpr unsigned capacity = 48;
     uint8_t frames[capacity][48]{};
     Packet packets[capacity]{};
     unsigned used = 0;
@@ -1940,8 +1940,46 @@ static void testDualStationRx()
     b.llwRx.reset();
     b.rxBa[7] = {};
     assert(mwx_awdl_use_second(&sc, b.mac, 149) && !v.awayDataAllowed(149));
+    // Neither initial data nor a previous binding can request a DELBA.
+    sc.sc_awdl_concurrent = true;
+    auto &rx7 = b.rxBa[7];
+    auto burst = [&] {
+        for (unsigned i = 0; i < RxBa::recoveryBurstThreshold; ++i)
+            mwx_awdl_rx_ba_maybe_recover(&sc, true, 7, 149, false);
+        assert(!rx7.unackedBurstCount && !rx7.lastRecoveryDelbaUS);
+    };
+    burst();
+    b.retiredRx7 = {v.llwGeneration - 1, true};
+    burst();
+    b.retiredRx7.binding = v.llwGeneration;
+    v.visitTxNotBefore = rxBaNowUS + 1;
+    burst();
+    v.visitTxNotBefore = 0;
+    const auto visitEnd = v.visitEnd;
+    v.visitEnd = rxBaNowUS + visitTxMarginUS + 9999;
+    burst();
+    v.visitEnd = visitEnd;
+    v.cancelled = true;
+    burst();
+    v.cancelled = false;
+    sc.sc_awdl_offchan_rx_ba = false;
+    burst();
+    sc.sc_awdl_offchan_rx_ba = true;
+    rx7.pending = true;
+    burst();
+    rx7.pending = false;
+    // Continued QoS traffic after a local removal requests a fresh ADDBA.
+    // Direct delivery stays live and feeds the new receive window.
+    txPacket.length = 0;
+    for (uint16_t sn = 893; sn < 900; ++sn) data(b.mac, sn);
+    assert(!txPacket.length && !rx7.active);
     data(b.mac, 900);
-    assert(b.llwRx.valid);
+    assert(b.llwRx.valid && rx7.recoveryDelbas == 1 && !rx7.active);
+    assert(txPacket.length == baDelbaLength && txBytes[25] == baDelba);
+    assert(!memcmp(txBytes + 4, b.mac, 6) && !memcmp(txBytes + 16, b.mac, 6));
+    assert(ItlAWDL::read16(txBytes + 26) == 0x7000);
+    txPacket.length = 0;
+    assert(mwx_awdl_rx_ba_bar(&sc, &barPacket, 149) && !txPacket.length);
     for (uint8_t tid : {0, 6, 7}) {
         buildBaRequest(req, b.mac, firstMac, 7, 900, false, tid);
         assert(mwx_awdl_ba_rx(&sc, &p, 149));
@@ -1949,12 +1987,12 @@ static void testDualStationRx()
     }
     mwx_awdl_rx_ba_service(&sc, secondary, 7);
     assert(b.rxBa[7].active && !b.rxBa[7].responsePending && qb.head == 901);
+    assert(!b.retiredRx7.binding && !rx7.recoveryDelbas);
     assert(txPacket.length == baRequestLength && !memcmp(txBytes + 4, b.mac, 6));
     data(b.mac, 901);
     assert(qb.head == 902 && qa.head == 105 && a.rxBa[7].active);
     // A home descriptor for this binding shares its TID 7 receive window,
     // without enabling WCID 13 data transmission on the wrong band.
-    sc.sc_awdl_concurrent = true;
     v.phase = Phase::Home;
     assert(mwx_awdl_second_on_channel(&sc, b.mac, 1) && !mwx_awdl_use_second(&sc, b.mac, 1));
     data(b.mac, 902, 0, 1);

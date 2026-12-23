@@ -429,6 +429,8 @@ struct AnnouncementCompletions {
     bool infraDataBusy = false;
     uint8_t residentPrimaryMac[6]{};
     uint64_t residentPrimaryAckUS = 0;
+    uint64_t residentBulkAckUS = 0;
+    uint32_t residentBinding = 0;
     uint32_t splitBinding = 0, splitPrimary = 0, splitSecond = 0;
     struct Residency {
         uint32_t generation = 0;

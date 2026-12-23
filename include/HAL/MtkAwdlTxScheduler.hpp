@@ -103,6 +103,7 @@ struct CrossBandStats {
     uint32_t home = 0, away = 0, ownerBypass = 0, peerBypass = 0;
     uint32_t tcp = 0, tcpLate = 0, maxTcpUS = 0;
     uint32_t small = 0, ackOnly = 0, smallLate = 0, maxSmallUS = 0;
+    uint32_t ackLate = 0, ackRefill = 0;
     uint32_t priority = 0, extra = 0, peak = 0, rxWake = 0;
     uint32_t window = 0, flight = 0, tail = 0, busy = 0;
     uint32_t ownerFlow = 0, peerFlow = 0, pairs = 0, credit = 0, limit = 0, drains = 0, aged = 0;
@@ -149,7 +150,10 @@ struct CrossBandStats {
             maxTcpUS = waitUS > UINT32_MAX ? UINT32_MAX : uint32_t(waitUS);
         if (!CrossPeerFlows::smallTcp(frame)) return;
         ++small;
-        ackOnly += frame.bytes[67] == 0x10 && frame.length == 54 + (frame.bytes[66] >> 4) * 4;
+        if (CrossPeerFlows::ackOnly(frame)) {
+            ++ackOnly;
+            ackLate += waitUS >= visitPeriodUS;
+        }
         smallLate += waitUS >= visitPeriodUS;
         if (waitUS > maxSmallUS)
             maxSmallUS = waitUS > UINT32_MAX ? UINT32_MAX : uint32_t(waitUS);
@@ -166,6 +170,7 @@ struct CrossBandBatch {
     uint16_t index = UINT16_MAX, first = UINT16_MAX;
     unsigned initial = 0, sent = 0, ownerLimit = UINT32_MAX;
     bool tcpOnly = false, tcp = false, blocked = false, aged = false, priority = false;
+    bool mediaOwner = false;
 
     template<class Queue, class Frame, class Observations>
     void prepare(Queue &queue, Frame *frames, const Observations &peers,
@@ -267,14 +272,16 @@ struct CrossBandBatch {
             }
         }
         const auto queued = frames[index].queuedUS;
-        // A visit may have room for several transmissions but only a
-        // handful of completion callbacks. Start a bounded burst from the
-        // normal credit level and let it drain before starting another.
-        // Keep a full media burst free and leave the return guard intact.
+        // Normally a burst drains to the base credit level before refill.
+        // If the media peer holds the primary, a delayed reverse ACK may
+        // reuse a returned credit. It still needs its own visit, the full
+        // return guard and room for the next media burst.
         const bool burst = outstanding >= sharedLimit && grant.visit && grant.channel != grant.home &&
-            outstanding < burstLimit && initial <= sharedLimit &&
+            outstanding < burstLimit &&
             pending + Queue::mediaBurst < pacing.singleLimit && finish + pacing.guardUS < grant.untilUS &&
-            now >= queued && now - queued >= graceUS && CrossPeerFlows::smallTcp(frames[index]);
+            now >= queued && now - queued >= graceUS &&
+            (initial <= sharedLimit ? CrossPeerFlows::smallTcp(frames[index]) :
+             mediaOwner && now - queued >= visitPeriodUS && CrossPeerFlows::ackOnly(frames[index]));
         const bool full = outstanding >= sharedLimit && !burst;
         if (full || pending >= pacing.budget) {
             reserve(pacing, queued, now, false, stats);
@@ -315,6 +322,7 @@ struct CrossBandBatch {
         stats.pairs += sent == 2;
         stats.priority += priority;
         stats.extra += outstanding > sharedLimit;
+        stats.ackRefill += initial > sharedLimit;
         if (outstanding > stats.peak) stats.peak = outstanding;
         if (aged) {
             ++stats.aged;

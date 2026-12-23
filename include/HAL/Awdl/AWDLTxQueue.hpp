@@ -37,6 +37,11 @@ struct CrossPeerFlows {
             payload + 54 == f.length && header >= 20 && header <= payload;
     }
 
+    template<class Frame>
+    static bool ackOnly(const Frame &f) {
+        return smallTcp(f) && f.bytes[67] == 0x10 && f.length == 54 + (f.bytes[66] >> 4) * 4;
+    }
+
     // Inspect lane heads only. A short packet never passes older data on
     // the same connection, including connections in the overflow FIFO.
     template<class Frame>

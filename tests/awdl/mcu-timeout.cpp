@@ -759,6 +759,46 @@ struct VisitFixture : DualFixture {
     }
 };
 
+static void testPendingCompanion() {
+    using namespace MtkAwdl;
+    for (bool bind : {false, true}) {
+        VisitFixture f;
+        auto &sc = f.sc;
+        auto &v = sc.sc_offchan;
+        auto &p = sc.sc_awdl_peer;
+        sc.sc_awdl_concurrent = true;
+        p.rxBa[6].active = true;
+        p.lastDataRxUS = now - visitOwnerStickyUS;
+        const auto generation = p.generation;
+        const auto deletes = delbaSent;
+        v.llwGeneration = 0;
+        v.sessionMode = SessionMode::OffChannelSession;
+        v.setOwner(secondMac, now);
+        now += visitOwnerStickyUS - 1;
+        v.setOwner(secondMac, now);
+        v.visitEnd = now + 65000;
+        mwx_awdl_request_peer(&sc, secondMac, 149);
+        assert(!sc.sc_awdl_peer_requested_channel);
+        if (!bind) {
+            // Repeated visits without a binding cannot pin the old station.
+            ++now;
+            mwx_awdl_request_peer(&sc, secondMac, 149);
+            assert(sc.sc_awdl_peer_requested_channel == 149 && !sc.sc_awdl_station_request.secondary);
+            continue;
+        }
+        v.setOwner(p.mac, now);
+        v.sessionMode = SessionMode::HomeSession;
+        v.stations.home = v.stations.channel = v.dataChannel = 1;
+        v.stations.generation = v.llwGeneration = 18;
+        v.stations.untilUS = now + visitOwnerStickyUS;
+        memcpy(v.stations.primary, p.mac, 6);
+        f.queue();
+        mwx_awdl_peer_task(&sc);
+        assert(p.generation == generation && p.rxBa[6].active && delbaSent == deletes);
+        assert(sc.sc_awdl_second.matches(secondMac, 149));
+    }
+}
+
 static void testCrossBandResidency() {
     using namespace MtkAwdl;
     for (bool paired : {false, true}) {
@@ -872,6 +912,103 @@ static void testCrossBandResidency() {
     assert(!p.homeAggregateAck.timeUS);
 }
 
+static void testResidentPair() {
+    using namespace MtkAwdl;
+    for (bool parked : {true, false}) {
+        VisitFixture f(parked);
+        auto &sc = f.sc;
+        auto &v = sc.sc_offchan;
+        auto &a = sc.sc_awdl_peer;
+        auto &b = sc.sc_awdl_second;
+        sc.sc_awdl_concurrent = true;
+        f.queue();
+        mwx_awdl_peer_task(&sc);
+        a.rxBa[6].active = b.rxBa[7].active = true;
+        const auto primary = a.generation, media = b.generation;
+        const auto commands = sent, deletes = delbaSent;
+        // Expire the primary's radio assignment, keep the media binding,
+        // then resume on the opposite band without granting a new visit.
+        now += sessionHomeGraceUS + 1000000;
+        v.phase = parked ? Phase::Away : Phase::Home;
+        v.sessionMode = parked ? SessionMode::OffChannelSession : SessionMode::HomeSession;
+        v.dataChannel = parked ? 149 : 1;
+        v.stations = {};
+        v.visitEnd = now + 65000;
+        v.llwVisit.validUntilUS = now + 5000000;
+        v.residency.binding = v.llwGeneration;
+        v.residency.untilUS = now + 5000000;
+        memcpy(v.residency.mac, b.mac, 6);
+        const auto ch = v.dataChannel;
+        assert(!v.assigned(now) && mwx_awdl_resident_pair(&sc, now));
+        mwx_awdl_note_transfer(&sc, a.mac, ch, bulkPacketBytes, 6, now);
+        mwx_awdl_note_transfer(&sc, b.mac, ch, bulkPacketBytes, 0, now);
+        mwx_awdl_note_transfer(&sc, a.mac, ch, bulkPacketBytes - 1, 0, now);
+        assert(!a.transfer.timeUS);
+        mwx_awdl_request_peer(&sc, a.mac, ch);
+        assert(!sc.sc_awdl_peer_requested_channel && mwx_awdl_parked_rx_ba(&sc, a.mac, ch));
+        assert(!snapshot(&sc, ch).peerWcidActive && !v.assigned(now));
+        // A migration queued before the companion became usable is
+        // revalidated even if the primary generation did not change.
+        const auto until = v.residency.untilUS;
+        v.residency.untilUS = now;
+        mwx_awdl_request_peer(&sc, a.mac, ch);
+        assert(sc.sc_awdl_peer_requested_channel == ch);
+        v.residency.untilUS = until;
+        mwx_awdl_peer_task(&sc);
+        assert(a.generation == primary && b.generation == media && a.rxBa[6].active && b.rxBa[7].active);
+        assert(commands == sent && deletes == delbaSent);
+        ++v.llwGeneration;
+        assert(!mwx_awdl_keep_profile(&sc, a.mac, ch, now));
+        --v.llwGeneration;
+        sc.sc_awdl_concurrent = false;
+        assert(!mwx_awdl_keep_profile(&sc, a.mac, ch, now));
+        sc.sc_awdl_concurrent = true;
+        // Missing schedule information does not free the stations or
+        // authorize any new traffic for the installed companion.
+        const auto window = v.llwVisit;
+        v.llwGeneration = 0;
+        v.llwVisit = {};
+        assert(mwx_awdl_keep_profile(&sc, a.mac, ch, now));
+        const auto view = snapshot(&sc, ch);
+        assert(view.residentBinding == b.visitGeneration && !view.splitBinding && !view.second.active);
+        assert(!mwx_awdl_use_second(&sc, b.mac, 149) && !mwx_awdl_bound_second(&sc, b.mac));
+        v.phase = Phase::Home;
+        assert(!mwx_awdl_second_idle(&sc, now));
+        assert(!sc.sc_awdl_second_idle_us);
+        ++v.residency.mac[5];
+        assert(!snapshot(&sc, 1).residentBinding);
+        --v.residency.mac[5];
+        v.llwGeneration = v.residency.binding;
+        v.llwVisit = window;
+        v.phase = parked ? Phase::Away : Phase::Home;
+        // A transfer can request aggregation. Its evidence cannot carry
+        // over to the next secondary or outlive the migration request.
+        mwx_awdl_note_transfer(&sc, a.mac, ch, bulkPacketBytes, 0, now);
+        assert(!mwx_awdl_keep_profile(&sc, a.mac, ch, now));
+        ++b.generation;
+        assert(mwx_awdl_keep_profile(&sc, a.mac, ch, now));
+        --b.generation;
+        now += visitOwnerStickyUS;
+        v.visitEnd = now + 65000;
+        assert(mwx_awdl_keep_profile(&sc, a.mac, ch, now));
+        mwx_awdl_note_transfer(&sc, a.mac, ch, bulkPacketBytes, 0, now);
+        mwx_awdl_request_peer(&sc, a.mac, ch);
+        assert(sc.sc_awdl_peer_requested_channel == ch);
+        mwx_awdl_peer_task(&sc);
+        assert(a.active && a.channel == ch && a.generation != primary && !b.staMayExist);
+        assert(!a.transfer.timeUS && b.retiredRx7.binding == v.llwGeneration);
+        // Only the original binding may recover the retired agreement.
+        // Neither installation inherits an active reorder window.
+        v.phase = Phase::Away;
+        if (!parked) ++v.llwGeneration;
+        v.residency.binding = v.llwGeneration;
+        f.queue();
+        mwx_awdl_peer_task(&sc);
+        assert(b.active && b.generation != media && !b.rxBa[7].active);
+        assert(b.retiredRx7.binding == (parked ? v.llwGeneration : 0));
+    }
+}
+
 static void testCrossBandHandoff() {
     auto reserve = [](mwx_softc &sc) {
         sc.sc_awdl_concurrent = true;
@@ -945,6 +1082,27 @@ static void testCrossBandHandoff() {
             assert(a.generation == first && a.ba.active() && b.generation == second && b.rxBa[7].active);
         }
         assert(sent == commands);
+    }
+    // A short aggregate cannot veto the handoff indefinitely. A real payload
+    // completing between the request and its worker must still prevent DELBA.
+    {
+        VisitFixture f(false);
+        auto &sc = f.sc;
+        reserve(sc);
+        auto &slot = sc.sc_awdl_peer;
+        auto &ack = sc.sc_awdl_completions.aggregateAck;
+        memcpy(ack.address, slot.mac, 6);
+        ack.channel = slot.channel;
+        ack.timeUS = now;
+        mwx_awdl_request_peer(&sc, secondMac, 149);
+        assert(!sc.sc_awdl_peer_requested_channel);
+        sc.sc_offchan.stations.interactive = true;
+        mwx_awdl_request_peer(&sc, secondMac, 149);
+        assert(sc.sc_awdl_peer_requested_channel == 149);
+        const auto prior = delbaSent;
+        slot.lastBulkAckUS = now;
+        mwx_awdl_peer_task(&sc);
+        assert(!sent && prior == delbaSent && slot.matches(sc.sc_offchan.llwPeer, 149));
     }
     // A stale request must not send DELBA or mutate either hardware table.
     for (unsigned i = 0; i < 6; ++i) {
@@ -1365,7 +1523,9 @@ int main() {
     testConcurrentCancellation();
     testConcurrentRecovery();
     testDualAdmission();
+    testPendingCompanion();
     testCrossBandResidency();
+    testResidentPair();
     testCrossBandHandoff();
     testVisitStation();
     testDualStations();

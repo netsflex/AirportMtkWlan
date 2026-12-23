@@ -11,6 +11,9 @@ constexpr uint64_t visitLeadUS = 10000;
 constexpr uint64_t visitTxMarginUS = 15000;
 constexpr uint16_t serviceHomeGapMs = 60;
 constexpr uint64_t peerTxHoldUS = 800000;
+// Large ordinary packets in either direction protect a file transfer
+// when control traffic on both peers is sufficient to qualify for BA.
+constexpr unsigned bulkPacketBytes = 1024;
 // Away-channel sync holdover: an iPhone in Idle/Low Power on ch 149 is often heard
 // every 2.1-3.1 s across off-channel sweeps; crystal drift over 6 s is < 0.15 ms (< 1% AW).
 constexpr uint64_t awayScheduleFreshUS = 6000000;
@@ -453,6 +456,7 @@ struct CrossBandStations {
     uint8_t primary[6]{}, channel = 0, home = 0;
     uint32_t generation = 0;
     uint64_t untilUS = 0, replyUntilUS = 0;
+    bool interactive = false;
 
     bool active(uint8_t currentHome, uint32_t binding, uint64_t now) const {
         return binding && generation == binding && home == currentHome && now < untilUS;
@@ -475,6 +479,18 @@ struct PeerTxGrant {
     bool freshReply(uint64_t now) const { return rxUS && now >= rxUS && now < replyUntil(); }
 };
 
+// A binding can outlive a peer calendar. This record only protects an
+// already installed station. It cannot grant a visit or authorize a frame.
+struct CompanionResidency {
+    uint64_t untilUS = 0;
+    uint32_t binding = 0;
+    uint8_t mac[6]{};
+
+    bool matches(const uint8_t *peer, uint32_t generation, uint64_t now) const {
+        return binding && binding == generation && now < untilUS && !memcmp(mac, peer, 6);
+    }
+};
+
 struct VisitIntent {
     VisitPeerWindow peer{};
     uint64_t urgentUntil = 0;
@@ -491,6 +507,7 @@ struct VisitIntent {
     bool guardServicePeers = false;
     uint8_t llwPeer[6] = {};
     uint32_t llwGeneration = 0;
+    CompanionResidency residency{};
     VisitPeerWindow llwVisit{};
     CrossBandStations stations{};
     HomePair homePair{};

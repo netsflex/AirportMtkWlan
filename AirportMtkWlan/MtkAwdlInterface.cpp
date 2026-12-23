@@ -2103,9 +2103,10 @@ void MtkAWDLInterface::publishHomeTx(const MtkAwdl::AnnouncementCompletions &cou
             wait[Stats::Window], wait[Stats::Credit], wait[Stats::Limit], wait[Stats::Tail], wait[Stats::Busy]);
         setProperty("MtkAwdlCrossFair", text);
         snprintf(text, sizeof(text),
-            "small=%u ackOnly=%u late=%u maxUS=%u priority=%u extra=%u peak=%u rxWake=%u",
+            "small=%u ackOnly=%u late=%u maxUS=%u priority=%u extra=%u peak=%u rxWake=%u "
+            "ackLate=%u ackRefill=%u",
             crossTx.small, crossTx.ackOnly, crossTx.smallLate, crossTx.maxSmallUS,
-            crossTx.priority, crossTx.extra, crossTx.peak, crossTx.rxWake);
+            crossTx.priority, crossTx.extra, crossTx.peak, crossTx.rxWake, crossTx.ackLate, crossTx.ackRefill);
         setProperty("MtkAwdlCrossTCP", text);
         crossTx.publishedUS = now;
         crossTx.dirty = false;
@@ -2259,7 +2260,8 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
         setProperty("MtkAwdlIPv6RadioQueued", dataTxQueued, 32);
         setProperty("MtkAwdlIPv6UnicastQueued", dataAckQueued, 32);
     }
-    const bool residencyChanged = counts.resident14 != lastCompletions.resident14 ||
+    const bool residencyChanged = counts.residentBinding != lastCompletions.residentBinding ||
+        counts.resident14 != lastCompletions.resident14 ||
         counts.resident13 != lastCompletions.resident13;
     const bool secondChanged = counts.dualWcid != lastCompletions.dualWcid ||
         counts.concurrentWcid != lastCompletions.concurrentWcid ||
@@ -2424,9 +2426,9 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     if (residencyChanged || !lastCompletions.peerWcid) {
         char status[128];
         const auto &a = counts.resident14, &b = counts.resident13;
-        snprintf(status, sizeof(status), "gen14=%u ch14=%u rx14=0x%x gen13=%u ch13=%u rx13=0x%x",
+        snprintf(status, sizeof(status), "gen14=%u ch14=%u rx14=0x%x gen13=%u ch13=%u rx13=0x%x pair=%u",
             a.generation, unsigned(a.channel), unsigned(a.rxMask),
-            b.generation, unsigned(b.channel), unsigned(b.rxMask));
+            b.generation, unsigned(b.channel), unsigned(b.rxMask), counts.residentBinding);
         setProperty("MtkAwdlResidency", status);
     }
     if (secondChanged || !lastCompletions.peerWcid) {
@@ -2809,7 +2811,7 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
         hardwareMacActive && appliedHardwareMac == __atomic_load_n(&requestedMac, __ATOMIC_RELAXED);
     const bool splitEnabled = serviceEnabled && lastCompletions.concurrentWcid && lastCompletions.dualWcid &&
         lastCompletions.offchanNormalSwitch && lastCompletions.peerApRole && !lastCompletions.peerRaFixed;
-    servicePeers.selectStations(splitEnabled, radio, observedPeers, lastCompletions.aggregateAck, now, peer);
+    servicePeers.selectStations(splitEnabled, radio, observedPeers, lastCompletions, now, peer);
     const auto &stations = servicePeers.stations;
     if (stations.channel) {
         homeSessionLive = homeSessionRecent = hasHomeOwner = stations.channel == infraChannel;
@@ -3409,6 +3411,8 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     if (crossBand) {
         homeTx.stop(txQueue);
         cross.prepare(txQueue, dataFrames, observedPeers, plan, counts, infraChannel, activeChannel, now, crossTx);
+        cross.mediaOwner = counts.serviceGeneration == servicePeers.binding.generation &&
+            servicePeers.binding.matches(plan.ownerMac);
         // A supplemental service visit is limited to its intended peers.
         if (serviceOnly && cross.grant.untilUS) {
             const auto &w = servicePeers.dataWindow;
@@ -4268,7 +4272,8 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch,
             dataSlot = oldestSlot;
         }
         if (dataSlot) {
-            dataSlot->noteDataRx(rxUS);
+            const bool interactive = frame[0] == 0x88 && (frame[24] & 15) == 6 && view.ip.bytes[6] == 6;
+            dataSlot->noteDataRx(rxUS, interactive, view.ip.length);
             wakeForPeerReply(view.source, channel);
         }
         const uint32_t rxRate1s = dataSlot ? dataSlot->recentDataRx1s(rxUS) : 0;
