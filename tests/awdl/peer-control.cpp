@@ -252,6 +252,15 @@ static void testControl() {
     assert(!iface.llwSetup.enabled && !flows.entries[0].sent && flows.entries[1].sent);
     assert(iface.peerCache.live==2 && !iface.peerCache.depth);
 
+    // Admission changes as soon as the peer manager accepts a request,
+    // even if the radio has not issued a new visit plan yet.
+    auto &sp = iface.servicePeers;
+    sp.replies = {timeUS + 100000, 7, 0xf0f0, 1};
+    sp.solo.update(sp.replies, SoloWindowStats::Open);
+    assert(!iface.request(b) && !sp.replies.mask);
+    assert(sp.solo.exits == 1 && sp.solo.last == SoloWindowStats::Request);
+    tx.reset();
+
     // Per-peer dependencies are explicit. A delete held by a native UMI
     // transaction cannot block another key or be overtaken by its own re-add.
     iface.bind(a,true);

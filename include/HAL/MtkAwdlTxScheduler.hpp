@@ -99,7 +99,43 @@ struct TxPacing {
     }
 };
 
+// A home reception authorizes only the reverse flow. Retain the tuple, not
+// the packet, and use the original arrival time across reorder releases.
+struct OwnerAck {
+    uint8_t peer[6]{}, reverse[36]{}, channel = 0;
+    uint32_t generation = 0, binding = 0;
+    uint64_t rxUS = 0;
+    uint32_t received = 0, window = 0, tail = 0, credit = 0, busy = 0, denied = 0, error = 0;
+    uint32_t sent = 0, solo = 0, maxWaitUS = 0, away = 0, awayLate = 0;
+
+    bool note(const uint8_t *mac, uint8_t ch, const AnnouncementCompletions &counts,
+              const uint8_t *ip, size_t length, uint64_t at) {
+        if (!counts.resident14.generation || at <= rxUS ||
+            memcmp(counts.residentPrimaryMac, mac, 6) || length < 60 || ip[6] != 6) return false;
+        const unsigned header = (ip[52] >> 4) * 4;
+        if (header < 20 || length <= 40 + header) return false;
+        memcpy(peer, mac, 6);
+        memcpy(reverse, ip + 24, 16);
+        memcpy(reverse + 16, ip + 8, 16);
+        memcpy(reverse + 32, ip + 42, 2);
+        memcpy(reverse + 34, ip + 40, 2);
+        channel = ch;
+        generation = counts.resident14.generation;
+        binding = counts.serviceGeneration;
+        rxUS = at;
+        ++received;
+        return true;
+    }
+
+    template<class Frame>
+    bool matches(const Frame &f) const {
+        return !f.lowLatency && CrossPeerFlows::ackOnly(f) &&
+            !memcmp(f.bytes, peer, 6) && !memcmp(f.bytes + 22, reverse, sizeof(reverse));
+    }
+};
+
 struct CrossBandStats {
+    OwnerAck ownerAck{};
     uint32_t home = 0, away = 0, ownerBypass = 0, peerBypass = 0;
     uint32_t tcp = 0, tcpLate = 0, maxTcpUS = 0;
     uint32_t small = 0, ackOnly = 0, smallLate = 0, maxSmallUS = 0;
@@ -167,15 +203,83 @@ struct CrossBandBatch {
     static constexpr unsigned burstLimit = sharedLimit + 4;
     static constexpr uint64_t graceUS = visitPeriodUS / 16;
     PeerTxGrant grant{};
+    PeerTxGrant reply{};
+    uint64_t ackCloseUS = 0;
+    uint16_t ackIndex = UINT16_MAX;
     uint16_t index = UINT16_MAX, first = UINT16_MAX;
     unsigned initial = 0, sent = 0, ownerLimit = UINT32_MAX;
     bool tcpOnly = false, tcp = false, blocked = false, aged = false, priority = false;
     bool mediaOwner = false;
 
+    // At most one owner ACK per pump, after media and the ordinary shared
+    // peer. Never cross an older segment on the same connection.
+    template<class Queue, class Frame, class Deadline>
+    void prepareAck(Queue &queue, Frame *frames, const SessionPlan &plan,
+                    const AnnouncementCompletions &counts, uint8_t home, uint64_t now,
+                    CrossBandStats &stats, Deadline endOfWindow) {
+        auto &ack = stats.ownerAck;
+        if (!queue.count || queue.cursor != queue.head || !plan.matchesOwner(ack.peer) ||
+            ack.channel != home || !ack.generation || ack.generation != counts.resident14.generation ||
+            ack.binding != counts.serviceGeneration ||
+            !plan.matchesOwner(counts.residentPrimaryMac) || counts.visitId) return;
+        reply.home = reply.channel = home;
+        reply.rxUS = ack.rxUS;
+        if (!reply.freshReply(now)) return;
+        if (first == Queue::none) {
+            if (!plan.matchesOwner(frames[queue.head].bytes)) return;
+            const uint8_t noPeer[6]{};
+            queue.cross.extend(frames, queue.head, plan.ownerMac, noPeer);
+        }
+        const auto &flows = queue.cross.owner;
+        for (auto mask = flows.streams; mask; mask &= mask - 1) {
+            const auto i = flows.lane[__builtin_ctz(mask)].first;
+            const auto &f = frames[i];
+            if (!ack.matches(f) || now < f.queuedUS || now - f.queuedUS >= peerTxHoldUS) continue;
+            stats.dirty = true;
+            const auto end = endOfWindow();
+            reply.untilUS = end < reply.replyUntil() ? end : reply.replyUntil();
+            if (reply.untilUS <= now + reply.packetUS) {
+                ++ack.window;
+                return;
+            }
+            ackCloseUS = counts.ownerAckCloseUS;
+            if (ackCloseUS <= now + reply.packetUS) {
+                ++ack.tail;
+                return;
+            }
+            memcpy(reply.owner, ack.peer, 6);
+            memcpy(reply.destination, ack.peer, 6);
+            reply.dataChannel = plan.dataChannel;
+            reply.ownerGeneration = ack.generation;
+            reply.binding = counts.serviceGeneration;
+            ackIndex = i;
+            return;
+        }
+    }
+
+    bool ackReady(const TxPacing &pacing, unsigned pending, uint64_t now, CrossBandStats &stats) {
+        if (ackIndex == UINT16_MAX) return false;
+        const auto ahead = reply.packetUS * (initial + sent) + uint64_t(pending) * pacing.packetUS;
+        const auto finish = now + ahead + reply.packetUS;
+        if (finish >= ackCloseUS) {
+            ++stats.ownerAck.tail;
+        } else if (initial + sent >= sharedLimit || pending >= pacing.singleLimit) {
+            ++stats.ownerAck.credit;
+            stats.retryOnCompletion = true;
+        } else {
+            reply.aheadUS = uint32_t(ahead);
+            if (finish < reply.untilUS) return true;
+            ++stats.ownerAck.window;
+        }
+        ackIndex = UINT16_MAX;
+        return false;
+    }
+
     template<class Queue, class Frame, class Observations>
     void prepare(Queue &queue, Frame *frames, const Observations &peers,
                  const SessionPlan &plan, const AnnouncementCompletions &counts,
                  uint8_t home, uint8_t channel, uint64_t now, CrossBandStats &stats) {
+        initial = counts.sharedInFlight;
         if (!queue.count || queue.cursor != queue.head) return;
         auto i = queue.head;
         if (plan.matchesOwner(frames[i].bytes))
@@ -188,7 +292,6 @@ struct CrossBandBatch {
         first = i;
         stats.observe(i, f.queuedUS, now);
         queue.cross.extend(frames, queue.head, plan.ownerMac, mac);
-        initial = counts.sharedInFlight;
         const bool visiting = channel != home;
         grant.home = home;
         grant.channel = channel;
@@ -256,7 +359,7 @@ struct CrossBandBatch {
         // Charge an additional non-aggregated transmission for each
         // outstanding borrowed descriptor, including earlier picks here.
         const unsigned outstanding = initial + sent;
-        const auto finish = now + 1500ULL * (1 + outstanding) + uint64_t(pending) * pacing.packetUS;
+        const auto finish = now + grant.packetUS * (1 + outstanding) + uint64_t(pending) * pacing.packetUS;
         if (finish >= grant.untilUS) {
             stats.blocked(CrossBandStats::Tail);
             return false;

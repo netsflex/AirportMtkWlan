@@ -173,6 +173,70 @@ inline uint64_t visitEntryLead(uint32_t lastEnterUS, uint8_t homeChannel, uint8_
     return lead > 35000 ? 35000 : lead;
 }
 
+// A subset of the advertised home slots on the same clock as the visit.
+// A lone primary is pinned to its WCID generation. Joint visits instead
+// require the current companion assignment at submission.
+struct OwnerReplySlots {
+    uint64_t untilUS = 0;
+    uint32_t generation = 0;
+    uint16_t mask = 0;
+    uint8_t home = 0;
+
+    uint64_t endUS(uint8_t channel, uint64_t phaseUS, uint64_t now) const {
+        if (!mask || !home || channel != home || now >= untilUS) return 0;
+        constexpr auto cycle = visitPeriodUS * 16;
+        const auto phase = (now % cycle + cycle - phaseUS % cycle) % cycle;
+        const unsigned slot = unsigned(phase / visitPeriodUS);
+        if (!(mask & (1u << slot))) return 0;
+        auto end = now + visitPeriodUS - phase % visitPeriodUS;
+        for (unsigned i = 1; i < 16 && (mask & (1u << ((slot + i) & 15))); ++i)
+            end += visitPeriodUS;
+        return end < untilUS ? end : untilUS;
+    }
+};
+
+// Divide one dense peer cycle into three visits. The first entry leads
+// the peer's return to the social channel. Compute every edge from the
+// same epoch so the fractional third of a microsecond never accumulates.
+struct SoloCadence {
+    static constexpr uint64_t cycleUS = 16 * visitPeriodUS;
+    static constexpr unsigned visits = 3;
+    static constexpr uint64_t homeUS = serviceHomeGapMs * 1000ULL;
+    static constexpr uint64_t returnUS = 9000;
+    uint64_t untilUS = 0;
+    uint32_t generation = 0;
+    uint16_t leadUS = 0;
+    uint8_t firstSlot = 0, home = 0;
+
+    bool active(uint64_t now) const { return generation && now < untilUS; }
+
+    uint64_t entryOffset(unsigned index) const {
+        return (cycleUS + firstSlot * visitPeriodUS - leadUS + index * cycleUS / visits) % cycleUS;
+    }
+
+    // At home, hold for the next departure only during the reserved
+    // break. A late start can still use the remainder of an open visit.
+    VisitRun window(uint64_t epoch, uint64_t now) const {
+        const auto origin = (epoch + entryOffset(0)) % cycleUS;
+        const auto phase = (now % cycleUS + cycleUS - origin) % cycleUS;
+        const auto next = (phase * visits + visits - 1) / cycleUS + 1;
+        const auto edge = now + (next * cycleUS / visits - phase);
+        if (edge <= now + returnUS + homeUS) return {edge, 0};
+        return {now, edge - returnUS - homeUS};
+    }
+
+    // TLV 18 can describe whole entries only. Omit the entry containing
+    // the middle of each home dwell. No home-channel TX is granted here.
+    uint16_t breaks() const {
+        uint16_t mask = 0;
+        for (unsigned i = 0; i < visits; ++i) {
+            const auto middle = (entryOffset(i) + cycleUS - homeUS / 2) % cycleUS;
+            mask |= uint16_t(1u << (middle / visitPeriodUS));
+        }
+        return mask;
+    }
+};
+
 struct VisitPeerWindow {
     enum class Purpose : uint8_t { Session, Follow, Browse, Setup, Joint };
     uint64_t cyclePhaseUS, validUntilUS;
@@ -186,6 +250,8 @@ struct VisitPeerWindow {
     bool supplemental = false;
     uint64_t dataUntilUS = 0;
     Purpose purpose = Purpose::Session;
+    OwnerReplySlots replies{};
+    SoloCadence cadence{};
 
     bool opportunistic() const {
         return purpose == Purpose::Follow || purpose == Purpose::Browse;
@@ -470,10 +536,14 @@ struct CrossBandStations {
 // A synchronous grant for one ordinary unicast. It cannot change the
 // station assignment, request a visit or extend a radio deadline.
 struct PeerTxGrant {
+    static constexpr uint64_t packetUS = 1500;
     uint8_t owner[6]{}, destination[6]{};
     uint8_t home = 0, channel = 0, dataChannel = 0;
     uint32_t visit = 0, binding = 0;
     uint64_t rxUS = 0, untilUS = 0;
+    // The parked primary also needs a live station and time to drain
+    // outstanding data before the next departure.
+    uint32_t ownerGeneration = 0, aheadUS = 0;
 
     uint64_t replyUntil() const { return rxUS + (channel == home ? 40000ULL : 60000ULL); }
     bool freshReply(uint64_t now) const { return rxUS && now >= rxUS && now < replyUntil(); }

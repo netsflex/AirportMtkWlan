@@ -294,6 +294,17 @@ inline bool isLLWControl(const uint8_t *frame, size_t length)
     return length <= llwControlMax && isLLWData(frame, length);
 }
 
+inline bool isOwnerTcpAck(const uint8_t *frame, size_t length)
+{
+    ItlAWDL::IPv6PayloadView view{};
+    if (length < 24 || frame[0] != 0x08 || frame[1] || (frame[4] & 1) ||
+        ItlAWDL::parseIPv6DataPayload(frame + 24, length - 24, &view) != ItlAWDL::ParseResult::Valid)
+        return false;
+    const auto *ip = view.bytes;
+    return view.length >= 60 && ip[6] == 6 && ip[53] == 0x10 &&
+        view.length == 40u + (ip[52] >> 4) * 4u;
+}
+
 inline bool buildData(const uint8_t *ethernet, size_t length, uint16_t sequence,
                       uint8_t *output, size_t capacity, size_t &written,
                       bool qos = false, bool *clearedEct1 = nullptr, bool llw = false, bool appleProbe = false)

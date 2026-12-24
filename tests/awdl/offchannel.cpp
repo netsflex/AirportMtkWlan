@@ -31,13 +31,18 @@ enum { MWX_HW_MT7922 = 1, MWX_HW_MT7921 = 99, IEEE80211_M_STA = 2, IEEE80211_S_R
 struct ieee80211_channel { int ic_freq, ic_flags; };
 #define IEEE80211_CHAN_ANYC ((ieee80211_channel*)-1)
 struct Node { ieee80211_channel *ni_chan; };
-struct If { int if_flags = IFF_RUNNING, if_link_state = LINK_STATE_UP, if_snd = 0; };
+struct Queue {
+    bool queue = true, active = false, pending = false;
+    operator bool() const { return active; }
+};
+struct If { int if_flags = IFF_RUNNING, if_link_state = LINK_STATE_UP; Queue if_snd; };
 struct Ic {
     int ic_state = IEEE80211_S_RUN, ic_opmode = IEEE80211_M_STA;
     If ic_if;
     bool ic_wcl_scan_requested = false;
     bool ic_wcl_scan_idle = false, ic_wcl_scan_active = false;
     bool ic_wcl_join_requested = false, ic_wcl_mac_reconfig = false;
+    bool ic_mgtq = false;
     Node *ic_bss;
     ieee80211_channel ic_channels[256]{}, *ic_ibss_chan;
 };
@@ -64,6 +69,12 @@ struct mwx_softc {
         unsigned generation, inFlight, dataInFlight;
         struct { unsigned inFlight; } ba;
         struct { struct { unsigned inFlight; } tx; } llw;
+        bool active;
+        struct { bool active; } rxBa[8];
+        uint8_t mac[6], channel;
+        bool matches(const uint8_t *addr, uint8_t ch) const {
+            return active && channel == ch && !memcmp(mac, addr, 6);
+        }
     } sc_awdl_peer{}, sc_awdl_second{};
     uint32_t sc_offchan_filter_bits = 0;
     uint16_t sc_offchan_late_mask = 0;
@@ -165,8 +176,11 @@ void mt7921_mac_set_timing(mwx_softc *, uint8_t ch) {
     assert(sim.rf == (sim.savedFilter & ~(bits | visitBit)));
     sim.timing.push_back(ch);
 }
-void ifq_set_oactive(int *q) { *q = 1; }
-void ifq_clr_oactive(int *q) { *q = 0; }
+void ifq_set_oactive(Queue *q) { q->active = true; }
+void ifq_clr_oactive(Queue *q) { q->active = false; }
+bool ifq_is_oactive(Queue *q) { return q->active; }
+bool ifq_empty(Queue *q) { return !q->pending; }
+bool mq_empty(bool *pending) { return !*pending; }
 void mwx_start(If *ifp) { assert(!ifp->if_snd); ++sim.resumes; }
 void wakeup(void *) {}
 void mwx_reset(mwx_softc *sc) { assert(sc->sc_hard_reset); sc->sc_resetting = true; }
@@ -214,6 +228,86 @@ static void sharedGrants() {
     g.untilUS = now + 8000;
     assert(v.acceptsGrant(g, other, 1, now));
     assert(!v.acceptsGrant(g, first, 1, now));
+    {
+        auto h = v;
+        auto owner = g;
+        memcpy(owner.destination, first, 6);
+        owner.ownerGeneration = 7;
+        auto valid = [&] { return h.acceptsGrant(owner, first, 1, now, 7); };
+        assert(!valid());
+        h.peer = {now, now + 16 * MtkAwdl::visitPeriodUS, uint32_t(MtkAwdl::visitPeriodUS), 0xf0f0, 149};
+        h.peer.purpose = MtkAwdl::VisitPeerWindow::Purpose::Joint;
+        h.peer.replies = {h.peer.validUntilUS, 0, 0x0f0f, 1};
+        memcpy(h.peer.address, first, 6);
+        assert(!valid());
+        h.guardServicePeers = true;
+        memcpy(h.llwPeer, other, 6);
+        memcpy(h.stations.primary, first, 6);
+        h.stations.home = h.home;
+        h.stations.channel = h.dataChannel;
+        h.stations.generation = h.llwGeneration;
+        h.stations.untilUS = now + 2000;
+        assert(!valid());
+        h.stations.untilUS = h.peer.validUntilUS;
+        assert(valid());
+        assert(!h.acceptsGrant(owner, first, 1, now, 8));
+        assert(!h.acceptsGrant(owner, first, 1, owner.untilUS - 1500, 7));
+        assert(!h.acceptsGrant(owner, other, 1, now, 7));
+        h.homeSince = now;
+        assert(!valid());
+        h.homeSince = 0;
+        h.ownerSinceUS = now;
+        assert(!valid());
+        h.ownerSinceUS = 0;
+        h.drain.holdUntil = now + 3000;
+        assert(!valid());
+        h.drain.clear();
+        h.phase = Phase::Leaving;
+        assert(!valid());
+        h.phase = Phase::Home;
+        const auto boundary = now - 4 * MtkAwdl::visitPeriodUS + h.entryLead(149);
+        const auto margin = MtkAwdl::visitTxMarginUS;
+        h.peer.cyclePhaseUS = boundary + margin + owner.packetUS;
+        assert(h.ownerAckCloseUS(now, 7) == now + owner.packetUS);
+        assert(!valid());
+        h.peer.cyclePhaseUS += 1000;
+        assert(valid());
+        owner.aheadUS = 2000;
+        assert(!valid());
+        owner.aheadUS = 0;
+        h.drain.leadUS = 2000;
+        assert(!valid());
+        h.drain.clear();
+        h.drain.leadUS = 0;
+        h.enterTime.last = 31000;
+        assert(!valid());
+        h.enterTime.last = 0;
+        assert(valid());
+        // The slowest owner completion closes this tail only. Fast
+        // completions cannot shrink its guard within the same dwell.
+        auto &ack = h.ownerAck;
+        ack.submit(7);
+        ack.observe(7, now, 35000);
+        ack.observe(7, now, 500);
+        assert(!valid() && ack.guardUS(7) == 38000 && !h.drain.leadUS);
+        assert(ack.guardUS(8) == margin);
+        ack.observe(7, now + 1, 200);
+        assert(ack.guardUS(7) == 33250);
+        ack.observe(7, now + 2, UINT64_MAX);
+        assert(ack.guardUS(7) == MtkAwdl::visitPeriodUS);
+        h.peer.cyclePhaseUS = boundary + MtkAwdl::visitPeriodUS + owner.packetUS + 1;
+        assert(valid());
+        ack.submit(8);
+        ack.observe(7, now + 3, 60000);
+        ack.observe(8, now + 3, 500);
+        assert(ack.guardUS(8) == margin);
+        h.peer.cyclePhaseUS = now - 8 * MtkAwdl::visitPeriodUS + 1000;
+        assert(!valid());
+        h.peer.cyclePhaseUS = now;
+        assert(valid());
+        ++h.llwGeneration;
+        assert(!valid());
+    }
     assert(!v.acceptsGrant(g, other, 1, g.untilUS));
     g.rxUS = now - 40000;
     assert(!v.acceptsGrant(g, other, 1, now));
@@ -259,16 +353,20 @@ static void visitAccounting() {
         v.away = 149;
         for (auto tag : {MwxAwdlTx::Sync, MwxAwdlTx::Service, MwxAwdlTx::VerifiedService,
                          MwxAwdlTx::BaAction, MwxAwdlTx::BaRequest, MwxAwdlTx::LlwAction, MwxAwdlTx::Data,
-                         MwxAwdlTx::GroupData, MwxAwdlTx::SharedData, MwxAwdlTx::UnicastMI, MwxAwdlTx::None}) {
+                         MwxAwdlTx::GroupData, MwxAwdlTx::SharedData, MwxAwdlTx::OwnerAck, MwxAwdlTx::UnicastMI, MwxAwdlTx::None}) {
             assign(&sc, &old, tag);
             assert(old.mt_awdl_visit == (old.mt_awdl_away ? v.managementVisit : 0));
-            bool data = tag == MwxAwdlTx::Data || tag == MwxAwdlTx::GroupData || tag == MwxAwdlTx::SharedData;
-            assert(sc.sc_awdl_completions.sharedInFlight == unsigned(tag == MwxAwdlTx::SharedData));
-            if (tag == MwxAwdlTx::SharedData) assert(old.mt_awdl == MwxAwdlTx::Data);
+            const bool shared = tag == MwxAwdlTx::SharedData || tag == MwxAwdlTx::OwnerAck;
+            bool data = tag == MwxAwdlTx::Data || tag == MwxAwdlTx::GroupData || shared;
+            assert(sc.sc_awdl_completions.sharedInFlight == unsigned(shared));
+            assert(old.mt_awdl_owner_ack == (tag == MwxAwdlTx::OwnerAck));
+            assert(v.ownerAck.inFlight == unsigned(tag == MwxAwdlTx::OwnerAck));
+            if (shared) assert(old.mt_awdl == MwxAwdlTx::Data);
             assert(sc.sc_awdl_completions.dataInFlight == unsigned(data));
             assert(v.awayMgmtInFlight == unsigned(phase == Phase::Away && !data && tag != MwxAwdlTx::None));
             release(&sc, &old);
-            assert(!old.mt_awdl_shared && !sc.sc_awdl_completions.sharedInFlight);
+            assert(!old.mt_awdl_owner_ack && !old.mt_awdl_shared && !sc.sc_awdl_completions.sharedInFlight);
+            assert(!v.ownerAck.inFlight);
             assert(!old.mt_awdl_visit && !v.awayMgmtInFlight && !sc.sc_awdl_completions.dataInFlight);
         }
     }
@@ -469,6 +567,7 @@ static void crossBandDrain() {
     assert(stuck.sc_tid6.data.radio[1].phase == uint8_t(Phase::Home));
     assert(s.lastErr == EBUSY && s.drain.hardBusy == 1 && s.drain.busyOther == 1);
     assert(!s.drain.busyLlw && !s.drain.busyShared && !s.drain.holdUntil);
+    assert(!s.ownerAck.busy);
     assert(!sim.nulls[1] && sim.commands.empty() && s.retryAfter == sim.now + 25000);
     release(&stuck, &group);
     assert(!stuck.sc_offchan_task && !mwx_offchan_due(&stuck, next) && !s.drain.holdUntil);
@@ -480,6 +579,17 @@ static void crossBandDrain() {
     s.visit(blocked, {1, 0, 1}, next, {149, CMD_CBW_80MHZ, 155});
     assert(s.enters == 1 && s.returns == 1 && s.fails == 1);
     assert(s.drain.leadUS == 8000 && !s.drain.holdUntil);
+    {
+        Txwi ack{};
+        stuck.sc_awdl_peer.generation = 4;
+        assign(&stuck, &ack, MwxAwdlTx::OwnerAck);
+        assert(ack.mt_awdl_generation == 4 && !ack.mt_awdl_peer);
+        assert(blocked.drain() == EBUSY);
+        assert(s.drain.busyShared == 1 && s.ownerAck.busy == 1);
+        assert(s.ownerAck.guardUS(4) == MtkAwdl::visitPeriodUS);
+        release(&stuck, &ack);
+        assert(!s.ownerAck.inFlight);
+    }
 
     // A short remaining run cannot afford a soft wait. A delayed worker
     // cannot indefinitely extend the hold by re-evaluating the same plan.
@@ -545,6 +655,104 @@ static void crossBandDrain() {
     sim.now = start - MtkAwdl::visitLeadUS;
     assert(mwx_offchan_due(&changed, next) && !c.drain.holdUntil);
 }
+static void soloResidence() {
+    using namespace MtkAwdl;
+    constexpr auto cycle = 16 * visitPeriodUS;
+    constexpr auto epoch = RtgClock::wrapUS - 2 * cycle + 777;
+    for (unsigned gap = 0; gap < 16; ++gap) {
+        sim = {};
+        mwx_softc sc;
+        auto &v = sc.sc_offchan;
+        auto &station = sc.sc_awdl_peer;
+        station.generation = 9;
+        station.active = station.rxBa[6].active = true;
+        station.mac[0] = 6;
+        station.channel = 149;
+        sc.sc_ic.ic_channels[1] = {2412, 0};
+        sc.node.ni_chan = &sc.sc_ic.ic_channels[1];
+        sc.sc_ic.ic_wcl_join_requested = true;
+        v.home = 1;
+        v.sessionMode = SessionMode::OffChannelSession;
+        v.minHomeGapMs = serviceHomeGapMs;
+        v.normalSwitch = true;
+        v.dataChannel = 149;
+        v.setOwner(station.mac, epoch);
+        v.peer = {epoch % cycle, epoch + 10 * cycle, uint32_t(visitPeriodUS),
+                  uint16_t(~(1u << gap)), 149, uint16_t(1u << gap), 80};
+        memcpy(v.peer.address, station.mac, 6);
+        const auto first = (gap + 1) & 15;
+        const auto anchor = epoch + first * visitPeriodUS - 26000;
+        v.peer.cadence = {epoch + 9 * cycle, 9, 26000, uint8_t(first), 1};
+        MwxOffchannel::Visit req{};
+        MwxVisitRadio radio{&sc};
+        auto due = [&] { return mwx_offchan_due(&sc, req); };
+        // Cross the AW counter wrap and vary both move times. Slow
+        // returns must delay departure without moving the next edge.
+        for (unsigned n = 0; n < 18; ++n) {
+            const auto start = anchor + n * cycle / 3;
+            const auto next = anchor + (n + 1) * cycle / 3;
+            sim.now = std::max(start, v.homeSince + 60000) - 1;
+            assert(!due());
+            ++sim.now;
+            assert(due() && req.cadenceGeneration == 9 && req.end == next - 69000);
+            assert(req.txStartUS == (n % 3 == 0 ? start + 26000 : 0));
+            const auto entered = sim.now;
+            assert(entered >= v.homeSince + 60000 && entered <= start + 4000);
+            sim.moveUS = n % 2 ? 6000 : 4000;
+            v.visit(radio, {1,0,1}, req, {149,CMD_CBW_80MHZ,155});
+            assert(sim.now == req.end + 2 * sim.moveUS && v.homeSince == sim.now);
+            assert(v.phase == Phase::Home && !v.ownerAckCloseUS(sim.now, 9));
+        }
+        assert(v.cadenceVisits == 18 && v.returns == 18 && v.peerVisits == 18 && !v.fails);
+
+        sim.now = anchor + 6 * cycle + 10000;
+        assert(due());
+        sc.sc_ic.ic_state = IEEE80211_S_SCAN;
+        assert(!mwx_offchan_cadence_ready(&sc, sim.now) && !due());
+        sc.sc_ic.ic_state = IEEE80211_S_RUN;
+        for (auto *busy : {&sc.sc_ic.ic_if.if_snd.pending, &sc.sc_ic.ic_mgtq,
+                           &sc.sc_ic.ic_wcl_scan_requested,
+                           &sc.sc_ic.ic_wcl_mac_reconfig, &sc.sc_awdl_second.active,
+                           &v.homeTuned, &v.dwellTuned, &sc.sc_offchan_bgscan}) {
+            *busy = true;
+            assert(!due() && !v.drain.holdUntil);
+            *busy = false;
+        }
+        ++station.generation;
+        assert(!due());
+        --station.generation;
+        station.rxBa[6].active = false;
+        assert(!due());
+        station.rxBa[6].active = true;
+        assert(due());
+        const auto end = req.end;
+        v.latestReturn = sim.now + 435000;
+        v.applyPlan(req);
+        v.phase = Phase::Away;
+        v.away = 149;
+        v.awaySince = sim.now + 14000;
+        v.peer.cyclePhaseUS += 2000;
+        v.applyPlan(v.plan(v.awaySince + 50000));
+        assert(v.visitEnd == end && v.txUntil() == end - visitTxMarginUS);
+        assert(v.canTransmitData(v.txUntil() - 1) && !v.canTransmitData(v.txUntil()));
+        v.phase = Phase::Home;
+        v.away = 0;
+        v.noteInfraData(120, sim.now);
+        assert(!due() && !v.cadenceAllowed(sim.now + 99999));
+        sim.now += 100000;
+        assert(due());
+        sim.noAck = true;
+        v.visit(radio, {1,0,1}, req);
+        assert(v.pmFail == 1 && v.retryAfter == sim.now + 80000 && v.returns == 18);
+        // A failed PM handshake falls back to the ordinary retry path.
+        v.peer.cadence = {};
+        sim.now = v.retryAfter;
+        assert(due() && !req.cadenceGeneration && req.end > end);
+        v.noteInfraData(100, sim.now, true);
+        assert(v.cadenceHoldUntil >= sim.now + cycle);
+    }
+}
+
 static void jointResidence() {
     using namespace MtkAwdl;
     constexpr auto slot = visitPeriodUS;
@@ -1122,6 +1330,7 @@ int main() {
     schedule();
     crossBandDrain();
     supplementalVisit();
+    soloResidence();
     jointResidence();
     homeResidence();
     adaptivePacing();

@@ -80,6 +80,16 @@ When a home session takes over, a second peer with a recent away data ACK or rec
 
 Supplemental media visits allow up to 131 ms of dwell and require at least 60 ms back home between visits. Scan exclusion, power-save handshakes, retry backoff and the return margin still apply. The LLW FIFO checks the binding generation, channel, peer window and HAL transmit interval before each submission. It can submit up to four frames per batch. A waiting frame leaves the ordinary home FIFO free to drain.
 
+### Returning TCP ACKs on the home channel
+
+With a 2.4 GHz association, a single resident 5 GHz owner with active TID 6 RX BA can advertise home slots shared by the native and peer schedules. Only pure TCP ACKs for a recently received reverse flow can use this path. Ordinary traffic keeps its original route. A pending unicast MI, LLW setup or active media, another active peer or a busy infrastructure link takes precedence.
+
+IO80211 can retain the LLW binding and traffic registration after a stream stops. Once the six-second media hold expires, the owner can use shared home slots while the companion stays registered. The driver continues to learn the companion's schedule. A matching unicast MI can restart setup before station selection. A new LLW submission or delivery also revokes the single-owner opportunity without waiting for a new registration.
+
+During the handoff the radio must report no installed LLW generation before the single-owner ACK path can transmit. The primary WCID generation, TID 6 agreement and peer clock must still match. Joint replies require the current companion generation.
+
+An IPv6 TCP data segment below 1,024 bytes on TID 6 identifies one incoming flow for up to 1.5 seconds. Only another small data segment on that flow renews the interval. Larger segments on that connection share a 16 KiB burst allowance across both channels, replenished over eight 65,536 µs slots. Exceeding it restores the usual bulk hold. Large packets from another flow and outbound bulk ACK evidence retain their original protection. Dual-station selection still sees every large packet.
+
 ### Following a resident peer from 2.4 GHz
 
 With concurrent WCIDs and normal channel switching enabled on MT7922, a 2.4 GHz home session can use the following opportunities. The counters in `MtkAwdlOffchanStats` count entries into the away phase. They do not measure packet delivery.
@@ -174,6 +184,8 @@ Discovery sweeps, standalone operation, same-band visits and MT7921 use the orig
 | `MtkAwdlDualWcid.concurrent`, `ordinaryAdd` | Ordinary admission policy and cumulative successful secondary installs without an LLW binding. |
 | `MtkAwdlSecondAggTxSent` | Successful firmware completions of TID 0 frames submitted with aggregation enabled on WCID 13. Included in `MtkAwdlPeerAggTxSent`. |
 | `MtkAwdlSchedulerEnabled` | Peer control and the scheduler option allow independent scheduling. The home and cross-band paths have separate admission checks. |
+| `MtkAwdlSoloWindow` | `gate` gives the current single-owner decision. On 2.4 GHz, `gate=open` can coexist with `MtkLLWPeers.bound=1` after the media hold expires. `last`, `lastGen` and `lastMask` retain the most recent exit reason, station generation and previous home mask. The per-reason counters count exits, once per open interval. `burstPkts` counts large segments within the allowance. `rate` means the allowance was exceeded, `bulkRx` means other protected RX evidence and `bulkTx` means outbound bulk traffic. |
+| `MtkAwdlOwnerAck` | `homeMask` is the current reply mask, including joint windows. `solo` counts the single-owner subset of `sent`. `tail` counts admission attempts rejected near departure. A queued ACK can be checked more than once. |
 | `MtkAwdlCrossTx` | `home` and `away` count borrowed submissions. `ownerBypass` and `peerBypass` count successful submissions ahead of the other destination. `tcp` covers all borrowed TCP traffic. `tcpLate` counts those submissions that waited at least 65,536 µs in the driver queue. `maxTcpUS` is the maximum such TCP queue time across all borrowed TCP submissions. |
 | `MtkAwdlCrossTx` limits | `window`, `flight`, `tail` and `busy` count scheduling attempts blocked by eligibility, outstanding frames, remaining time or a HAL retry. Multiple attempts can refer to one packet. `pending`, `ok`, `fail` and `maxDoneUS` cover all borrowed frames and measure outstanding work, firmware results and maximum descriptor completion time. |
 | `MtkAwdlCrossTCP` | `small` counts small borrowed TCP submissions. `ackOnly` counts the subset with only the ACK flag and no payload. `late` counts small frames queued for at least 65,536 µs and `maxUS` reports their maximum queue time across all small frames. These counters do not identify applications. |

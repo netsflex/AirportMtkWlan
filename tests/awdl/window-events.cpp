@@ -71,6 +71,8 @@ struct IOTimerEventSource {
 };
 struct MtkAWDLInterface : IO80211AWDLProtocol {
     bool peerControlEnabled = false;
+    struct { bool enabled = false; } homeTx;
+    struct { bool dirty = false; } crossTx;
     uint64_t requestedMac = 2;
     bool canShareHome(const uint8_t *, uint64_t, bool) const;
     MtkAwdl::ServicePeers servicePeers;
@@ -97,7 +99,7 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
         uint32_t frames, channel;
         uint8_t address[6];
         uint64_t lastFrameUS, lastDataRxUS, lastScheduleUS;
-        uint64_t lastInteractiveUS = 0, lastBulkRxUS = 0;
+        uint64_t lastInteractiveUS = 0, lastBulkRxUS = 0, lastSoloBulkRxUS = 0;
         uint32_t drx1s = 0;
         ItlAWDL::PeerSyncInfo sync;
         uint32_t recentDataRx1s(uint64_t) const { return drx1s; }
@@ -367,6 +369,152 @@ static void mixedClock(unsigned shift, uint64_t phase) {
     assert(i.awStartPosted == i.awEndPosted);
 }
 
+static void soloClock(uint8_t social) {
+    using namespace MtkAwdl;
+    MtkAWDLInterface i;
+    i.infraChannel = 1;
+    i.activeChannel = social;
+    i.hardwareMacActive = i.peerControlEnabled = i.homeTx.enabled = true;
+    auto &co = i.lastCompletions;
+    co.radioBw = 20;
+    co.offchanNormalSwitch = co.dualWcid = co.concurrentWcid = co.peerApRole = true;
+    co.resident14.generation = 9;
+    co.resident14.rxMask = 0x40;
+    co.resident14.channel = social;
+    const uint64_t base = RtgClock::wrapUS - 8 * visitPeriodUS + 777;
+    fakeNow = base;
+    auto &p = i.observedPeers[0];
+    p.address[0] = co.residentPrimaryMac[0] = 6;
+    p.channel = social;
+    p.frames = 1;
+    p.drx1s = sessionSustainedDataRx1s;
+    p.lastInteractiveUS = p.lastScheduleUS = p.lastDataRxUS = p.lastFrameUS = base;
+    p.sync.awPeriodTU = 16;
+    p.sync.awCounter = 0xffe0;
+    p.sync.downCounterTU = 64;
+    for (unsigned j = 0; j < 16; ++j) {
+        p.sync.channels[j] = i.visitSlots[j] = (j & 4) ? 1 : social;
+        p.sync.opClasses[j] = (j & 4) ? 81 : 128;
+    }
+    const auto &intent = i.controller.intent;
+    assert(i.serviceVisitPlan(&i.controller) && !intent.peer.replies.mask);
+    assert(i.serviceVisitPlan(&i.controller) && intent.peer.replies.mask == 0xf0f0);
+    MwxOffchannel::State radio{};
+    radio.home = 1;
+    radio.enabled = radio.syncEnabled = radio.normalSwitch = true;
+    radio.sessionMode = intent.sessionMode;
+    radio.dataChannel = intent.dataChannel;
+    radio.setOwner(intent.ownerMac, base);
+    radio.peer = intent.peer;
+    assert(!radio.homeDataAllowed(1,1) && !radio.ownerAckCloseUS(base,9));
+    const auto end = base + 4 * visitPeriodUS;
+    assert(radio.plan(base).end + radio.returnMarginUS == end);
+    // Both sides use the same AW epoch, including the 16-bit wrap.
+    for (unsigned n = 0; n < 16; ++n) {
+        fakeNow = base + n * visitPeriodUS;
+        i.activeChannel = (n & 4) ? 1 : social;
+        i.dispatchAwWindow(&i, &i.timer);
+        uint32_t reported;
+        memcpy(&reported, i.payload, sizeof(reported));
+        assert(reported == uint16_t(0xffe0 + 4*n) && i.payload[28] == i.activeChannel);
+        assert(radio.peer.present(social, fakeNow) == !(n & 4));
+        const auto until = i.servicePeers.ownerReplyEnd(i.currentSessionPlan, i.observedPeers, 1, fakeNow);
+        assert(until == ((n & 4) ? base + ((n & 8) + 8) * visitPeriodUS : 0));
+    }
+    const auto now = end + 1000;
+    PeerTxGrant g{};
+    memcpy(g.owner, p.address, 6);
+    memcpy(g.destination, p.address, 6);
+    g.home = g.channel = 1;
+    g.dataChannel = social;
+    g.ownerGeneration = 9;
+    g.rxUS = now - 1;
+    g.untilUS = now + 8000;
+    auto accepts = [&] { return radio.acceptsGrant(g, p.address, 1, now, 9); };
+    assert(accepts() && !radio.assigned(now));
+    assert(!radio.acceptsGrant(g, p.address, 1, now, 10));
+    radio.peer.replies.mask &= ~(1u << 12);
+    assert(!accepts());
+    radio.peer = intent.peer;
+    radio.peer.replies.untilUS = g.untilUS - 1;
+    assert(!accepts());
+    radio.peer = intent.peer;
+    ++radio.peer.replies.generation;
+    assert(!accepts());
+    radio.peer = intent.peer;
+    radio.llwGeneration = 1;
+    assert(!accepts());
+    // A companion takes over the calendar without inheriting solo grants.
+    auto &b = i.observedPeers[1];
+    b = p;
+    b.address[0] = 10;
+    b.lastInteractiveUS = b.lastDataRxUS = b.drx1s = 0;
+    i.servicePeers.bind(b.address, true);
+    assert(!i.servicePeers.ownerRepliesActive(co, fakeNow));
+    assert(i.serviceVisitPlan(&i.controller) && i.servicePeers.joint.active(fakeNow));
+    assert(intent.llwGeneration && !intent.peer.replies.generation);
+    auto &sp = i.servicePeers;
+    const auto binding = intent.llwGeneration;
+    co.serviceGeneration = binding;
+    sp.traffic(b.address, "RemoteCamera", 12, true);
+    sp.noteDelivery(b.address, social, fakeNow);
+    auto replan = [&](uint64_t t) {
+        fakeNow = t;
+        p.lastInteractiveUS = p.lastScheduleUS = p.lastDataRxUS = p.lastFrameUS = t;
+        b.lastScheduleUS = b.lastFrameUS = t;
+        assert(i.serviceVisitPlan(&i.controller));
+        assert(sp.binding.generation == binding && sp.active == 1);
+        assert(intent.guardServicePeers && !i.currentSessionPlan.allowHomeData);
+    };
+    const auto expires = sp.mediaUntilUS;
+    replan(expires - 1);
+    assert(sp.joint.active(fakeNow) && sp.ownerRepliesActive(co, fakeNow));
+    assert(!sp.bind(b.address, true));
+    replan(expires);
+    assert(!intent.llwGeneration && !intent.residency.binding && !intent.stations.channel);
+    assert(!sp.joint.active(fakeNow) && sp.replies.generation == 9);
+    assert(sp.replies.mask == 0xf0f0 && !memcmp(i.currentSessionPlan.tlv18.channels, i.visitSlots, 16));
+    // The last completion can still describe the previous joint plan.
+    assert(!sp.ownerRepliesActive(co, fakeNow));
+    co.serviceGeneration = 0;
+    assert(sp.ownerRepliesActive(co, fakeNow));
+    radio.peer = intent.peer;
+    radio.llwGeneration = intent.llwGeneration;
+    radio.guardServicePeers = intent.guardServicePeers;
+    assert(radio.ownerAckCloseUS(fakeNow + 4 * visitPeriodUS + 1000, 9));
+    auto disabled = sp;
+    assert(disabled.bind(b.address, false) && disabled.active == 1);
+    assert(!disabled.mediaWindow.mask && disabled.ownerRepliesActive(co, fakeNow));
+    assert(disabled.rtg.epochUS == sp.rtg.epochUS);
+
+    // A request for another station only borrows its own opportunity.
+    const uint8_t body[] = {1, 0, 0};
+    auto request = [&](const uint8_t *mac) {
+        assert(i.unicastMI.capture(mac, body, sizeof(body), body, sizeof(body), fakeNow)
+               == UnicastMI::Result::Accepted);
+        replan(fakeNow);
+    };
+    request(p.address);
+    assert(!sp.replies.mask && sp.mediaUntilUS == expires);
+    i.unicastMI.reset();
+    replan(fakeNow);
+    assert(sp.ownerRepliesActive(co, fakeNow));
+    // A matching request must restore the pair in the very first plan.
+    request(b.address);
+    assert(sp.starting && sp.joint.active(fakeNow) && intent.llwGeneration == binding);
+    assert(!sp.replies.generation && !sp.ownerRepliesActive(co, fakeNow));
+    i.unicastMI.reset();
+    replan(sp.mediaUntilUS);
+    assert(sp.ownerRepliesActive(co, fakeNow));
+    assert(sp.routesMedia(b.address, fakeNow));
+    sp.noteMedia(b.address, fakeNow);
+    assert(!sp.ownerRepliesActive(co, fakeNow));
+    replan(fakeNow);
+    assert(sp.joint.active(fakeNow) && intent.llwGeneration == binding && !sp.starting);
+    assert(i.servicePeers.retireBinding());
+    assert(!i.servicePeers.replies.mask && !i.servicePeers.rtg.active(fakeNow));
+}
+
 static void jointClock(unsigned shift, uint8_t social) {
     using namespace MtkAwdl;
     MtkAWDLInterface i;
@@ -468,6 +616,7 @@ static void jointClock(unsigned shift, uint8_t social) {
 
 int main() {
     visitIntent();
+    for (auto ch : {44,149}) soloClock(ch);
     for (unsigned shift = 0; shift < 16; ++shift)
         for (auto ch : {44,149}) jointClock(shift, ch);
     for (unsigned shift = 0; shift < 16; ++shift)

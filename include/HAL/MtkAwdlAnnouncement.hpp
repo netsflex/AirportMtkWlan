@@ -379,6 +379,8 @@ struct AnnouncementCompletions {
     uint32_t visitId = 0, serviceGeneration = 0;
     uint32_t sharedInFlight = 0, sharedAcked = 0, sharedFailed = 0;
     uint32_t sharedMaxCompletionUS = 0;
+    uint32_t ownerAckOK = 0, ownerAckFailed = 0, ownerAckMaxUS = 0;
+    uint64_t ownerAckCloseUS = 0;
     uint32_t peerGeneration = 0, peerDataInFlight = 0;
     uint8_t txRateIdx = 0;
     uint8_t peerBw = 20;
@@ -427,6 +429,7 @@ struct AnnouncementCompletions {
     bool dualWcid = false;
     bool concurrentWcid = false;
     bool infraDataBusy = false;
+    uint16_t soloLeadUS = 0;
     uint8_t residentPrimaryMac[6]{};
     uint64_t residentPrimaryAckUS = 0;
     uint64_t residentBulkAckUS = 0;

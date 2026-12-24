@@ -141,9 +141,9 @@ descriptor = """
 using std::min;
 static unsigned mbuf_len(unsigned n) { return n; }
 static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsigned tid = 0,
-                         bool useOther = false, bool sharedTx = false) {
-    struct { uint8_t mt_awdl_away; bool mt_awdl_shared; uint8_t mt_llw_flags; }
-        record{sc->sc_offchan.away, sharedTx, 0}, *mt = &record;
+                         bool useOther = false, bool sharedTx = false, bool ownerAck = false) {
+    struct { uint8_t mt_awdl_away; bool mt_awdl_shared; uint8_t mt_llw_flags; bool mt_awdl_owner_ack; }
+        record{sc->sc_offchan.away, sharedTx, 0, ownerAck}, *mt = &record;
     constexpr uint16_t sequence = 17;
     auto &destination = useOther ? sc->sc_awdl_second : sc->sc_awdl_peer;
     constexpr bool unicast = true, baAction = false;
@@ -160,6 +160,14 @@ static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsign
     header[24] = tid;
     const uint8_t snap[] = {0xaa,0xaa,3,0,0,0,0x86,0xdd};
     memcpy(header + (fc == 8 ? 24 : 26), snap, 8);
+    if (ownerAck) {
+        uint8_t ip[60]{};
+        ip[0]=0x60; ip[5]=20; ip[6]=6; ip[52]=0x50; ip[53]=0x10;
+        size_t written=0;
+        assert(ItlAWDL::buildIPv6DataPayload(ip,sizeof(ip),sequence,header+24,
+            sizeof(header)-24,&written)==ItlAWDL::BuildResult::Ready && written+24==m);
+        assert(MtkAwdl::isOwnerTcpAck(header,m) && !MtkAwdl::isLLWData(header,m));
+    }
     memcpy(header + 4, destination.mac, 6);
 """ + dedicated + rate + "lastFlags=mt->mt_llw_flags; lastTxd5=txp->txwi[5]; return MwxAwdlPeer::fixedDataRate(rateVal, width); }"
 
@@ -273,6 +281,10 @@ int main()
     visit.sc_awdl_peer.width = {CMD_CBW_80MHZ, 155};
     assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_he_2ss_mcs11, {CMD_CBW_80MHZ, 155}));
     const auto basic = MwxAwdlPeer::fixedDataRate(expected_ofdm(11), narrow);
+    visit.sc_awdl_tx_channel = 1;
+    assert(dataTxd6(&visit, 100, 8, 0, false, true, true) == basic);
+    assert(!lastFlags && !lastTxd5);
+    visit.sc_awdl_tx_channel = 157;
     assert(dataTxd6(&visit, 138) == basic && dataTxd6(&visit, 140, 0x88) == dataTxd6(&visit));
     assert(!lastTxd5 && !visit.sc_awdl_completions.llwNegotiation.requests);
     assert(dataTxd6(&visit, 140, 0x88, 7) == basic);

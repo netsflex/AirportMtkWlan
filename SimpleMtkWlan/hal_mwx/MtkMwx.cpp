@@ -445,7 +445,7 @@ struct mwx_tx_radiotap_header {
 
 #endif
 
-enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI, SharedData };
+enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI, SharedData, OwnerAck };
 
 struct mwx_txwi {
 	struct mt76_txwi		*mt_desc;
@@ -459,7 +459,7 @@ struct mwx_txwi {
 	MwxAwdlTx			mt_awdl;
 	uint32_t			mt_awdl_epoch;
 	uint32_t			mt_awdl_visit;
-	bool				mt_awdl_peer, mt_awdl_second;
+	bool				mt_awdl_peer, mt_awdl_second, mt_awdl_owner_ack;
 	uint8_t				mt_llw_flags;
 	uint32_t			mt_awdl_generation;
 	bool				mt_awdl_aggregate, mt_llw7, mt_awdl_shared;
@@ -3257,7 +3257,12 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 	if (sc->sc_offchan_tag_pm) sc->sc_offchan_pm_index = mt->mt_idx;
 	mt->mt_awdl_away = awdlAnnouncement != MwxAwdlTx::None && sc->sc_offchan.phase == Phase::Away ?
 	    sc->sc_offchan.away : 0;
-	mt->mt_awdl_shared = awdlAnnouncement == MwxAwdlTx::SharedData;
+	mt->mt_awdl_owner_ack = awdlAnnouncement == MwxAwdlTx::OwnerAck;
+	if (mt->mt_awdl_owner_ack) {
+		mt->mt_awdl_generation = sc->sc_awdl_peer.generation;
+		sc->sc_offchan.ownerAck.submit(mt->mt_awdl_generation);
+	}
+	mt->mt_awdl_shared = mt->mt_awdl_owner_ack || awdlAnnouncement == MwxAwdlTx::SharedData;
 	mt->mt_llw_flags = 0;
 	if (mt->mt_awdl_shared) {
 		++sc->sc_awdl_completions.sharedInFlight;
@@ -3342,7 +3347,7 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 				txp->txwi[5] |= htole32(MT_TXD5_TX_STATUS_HOST | MwxOffchannel::LLWVisitTx::statusPid);
 			}
 			constexpr uint32_t basicRate = (MT_PHY_TYPE_OFDM << MT_TX_RATE_MODE_SHIFT) | 11;
-			const uint32_t rateVal = llwControl ? basicRate : mwx_awdl_rate_val(sc, channel >= 36,
+			const uint32_t rateVal = (llwControl || mt->mt_awdl_owner_ack) ? basicRate : mwx_awdl_rate_val(sc, channel >= 36,
 			    width.code == CMD_CBW_80MHZ && sc->sc_capa.num_streams >= 2, heMcs, second);
 			const uint32_t mode = (rateVal & MT_TX_RATE_MODE_MASK) >> MT_TX_RATE_MODE_SHIFT;
 			// Off-channel CH_SWITCH_SCAN_BYPASS_DPD keeps BSS_0 width in firmware RA,
@@ -3531,7 +3536,8 @@ mwx_rx_deliver(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_rxinfo *rx
 	    (wh->i_fc[1] & IEEE80211_FC1_DIR_MASK) == IEEE80211_FC1_DIR_FROMDS &&
 	    !(wh->i_addr1[0] & 1) && ic->ic_bss && ni == ic->ic_bss &&
 	    IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid))
-		sc->sc_offchan.noteInfraData(uint32_t(mbuf_pkthdr_len(m)), mwx_now_us());
+		sc->sc_offchan.noteInfraData(uint32_t(mbuf_pkthdr_len(m)), mwx_now_us(),
+		    (wh->i_fc[1] & IEEE80211_FC1_MORE_DATA) != 0);
 #endif
 	/* send the frame to the 802.11 layer */
 	ieee80211_inputm(ifp, m, ni, rxi, ml);
@@ -5325,6 +5331,8 @@ mwx_txwi_put(struct mwx_softc *sc, struct mwx_txwi *mt)
 			--sc->sc_awdl_completions.dataInFlight;
 		if (mt->mt_awdl_shared && sc->sc_awdl_completions.sharedInFlight)
 			--sc->sc_awdl_completions.sharedInFlight;
+		if (mt->mt_awdl_owner_ack && sc->sc_offchan.ownerAck.inFlight)
+			--sc->sc_offchan.ownerAck.inFlight;
 		if ((mt->mt_llw_flags & MwxOffchannel::LLWVisitTx::home) && sc->sc_offchan.drain.llwInFlight)
 			--sc->sc_offchan.drain.llwInFlight;
 		if (!sc->sc_awdl_completions.dataInFlight)
@@ -5348,6 +5356,7 @@ mwx_txwi_put(struct mwx_softc *sc, struct mwx_txwi *mt)
 		mt->mt_awdl_peer = mt->mt_awdl_second = false;
 	}
 	mt->mt_llw7 = mt->mt_awdl_aggregate = mt->mt_awdl_shared = false;
+	mt->mt_awdl_owner_ack = false;
 	mt->mt_awdl = MwxAwdlTx::None;
 #endif
 
@@ -11220,13 +11229,22 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 					}
 					counts.unicastReportedSent += (status == 0);
 					if (mt->mt_awdl_shared) {
-						counts.sharedAcked += status == 0;
-						counts.sharedFailed += status != 0;
 						uint64_t ns = 0;
 						absolutetime_to_nanoseconds(mach_absolute_time() - mt->mt_awdl_queue_time, &ns);
 						const auto us = ns / 1000;
-						if (us > counts.sharedMaxCompletionUS)
-							counts.sharedMaxCompletionUS = us > UINT32_MAX ? UINT32_MAX : uint32_t(us);
+						auto &maximum = mt->mt_awdl_owner_ack ? counts.ownerAckMaxUS : counts.sharedMaxCompletionUS;
+						if (us > maximum) maximum = us > UINT32_MAX ? UINT32_MAX : uint32_t(us);
+						if (mt->mt_awdl_owner_ack) {
+							counts.ownerAckOK += status == 0;
+							counts.ownerAckFailed += status != 0;
+							if (mt->mt_awdl_epoch == sc->sc_awdl_channel_epoch &&
+							    mt->mt_awdl_generation == peer.generation)
+								sc->sc_offchan.ownerAck.observe(peer.generation,
+								    sc->sc_offchan.homeSince, us);
+						} else {
+							counts.sharedAcked += status == 0;
+							counts.sharedFailed += status != 0;
+						}
 					} else if (!status && mt->mt_awdl_epoch == sc->sc_awdl_channel_epoch &&
 					    mt->mt_mbuf && mbuf_len(mt->mt_mbuf) >= 10) {
 						const auto *destination = mtod(mt->mt_mbuf, const uint8_t *) + 4;
@@ -16025,11 +16043,17 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 		return kIOReturnNotReady;
 	const bool qos = data && bytes[0] == 0x88;
 	const bool llwData = data && MtkAwdl::isLLWData(bytes, length);
-	// Shared unicast borrows the current physical window only. Revalidate
-	// before allocating a descriptor and never initiate a station handoff.
+	// Borrow the current physical window without touching either station.
+	const bool ownerAck = grant && grant->ownerGeneration;
+	if (ownerAck && (sc->sc_awdl_assoc_channel != channel || !sc->sc_awdl_dev_active ||
+	    !sc->sc_awdl_peer.matchesPeer(bytes + 4) ||
+	    (!grant->binding && (!sc->sc_awdl_peer.rxBa[6].active ||
+	        sc->sc_awdl_peer.channel != sc->sc_offchan.dataChannel)) ||
+	    !MtkAwdl::isOwnerTcpAck(bytes, length)))
+		return kIOReturnNotReady;
 	if (grant && (kind != MtkAwdl::TxKind::Data || bytes[0] != 0x08 || llwData ||
 	    !sc->sc_awdl_concurrent || !sc->sc_awdl_dual || sc->sc_hwtype != MWX_HW_MT7922 ||
-	    !sc->sc_offchan.acceptsGrant(*grant, bytes + 4, channel, mwx_now_us())))
+	    !sc->sc_offchan.acceptsGrant(*grant, bytes + 4, channel, mwx_now_us(), sc->sc_awdl_peer.generation)))
 		return kIOReturnNotReady;
 	if (!grant && (data || kind == MtkAwdl::TxKind::GroupData) && sc->sc_offchan.phase == Phase::Home &&
 	    sc->sc_offchan.sessionMode == MtkAwdl::SessionMode::OffChannelSession &&
@@ -16077,7 +16101,8 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 		ItlAWDL::write16(frame + 22, ba.nextSequence << 4);
 	mbuf_setlen(packet, length);
 	mbuf_pkthdr_setlen(packet, length);
-	if (mwx_tx(sc, packet, node, doorbell, grant ? MwxAwdlTx::SharedData : tags[unsigned(kind)]) != 0)
+	const auto tag = ownerAck ? MwxAwdlTx::OwnerAck : grant ? MwxAwdlTx::SharedData : tags[unsigned(kind)];
+	if (mwx_tx(sc, packet, node, doorbell, tag) != 0)
 		return kIOReturnIOError;
 	if (llwData && qos && sc->sc_hwtype==MWX_HW_MT7922) {
 		auto &llw = txPeer.llw;
@@ -16208,6 +16233,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	}
 	counts.visitId = visit.phase == Phase::Away ? visit.managementVisit : 0;
 	counts.serviceGeneration = visit.llwGeneration;
+	counts.ownerAckCloseUS = visit.ownerAckCloseUS(now, counts.resident14.generation);
 	if (visit.assigned(mwx_now_us())) {
 		counts.splitBinding = visit.llwGeneration;
 		if (peer.matches(visit.ownerMac, visit.dataChannel)) counts.splitPrimary = peer.generation;
@@ -16263,6 +16289,9 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	counts.ch149Allowed = mwx_offchan_allowed(com, 149);
 	counts.ch44Allowed = mwx_offchan_allowed(com, 44);
 	counts.ch6Allowed = mwx_offchan_allowed(com, 6);
+	counts.soloLeadUS = counts.concurrentWcid && counts.resident14.channel == 149 &&
+	    (counts.resident14.rxMask & (1u << 6)) && mwx_offchan_cadence_ready(com, now) ?
+	    uint16_t(visit.entryLead(149)) : 0;
 	counts.rxBaDiag.head = com->sc_awdl_reorder[0].head;
 	counts.rxBaDiag.queued = com->sc_awdl_reorder[0].queued;
 	if (other.active && other.rxBa[7].active) {

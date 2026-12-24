@@ -315,19 +315,21 @@ private:
         uint64_t lastActionRxUS = 0;
         uint64_t lastDataRxUS = 0;
         uint32_t dataRxFrames = 0;
-        uint64_t lastInteractiveUS = 0, lastBulkRxUS = 0;
+        uint64_t lastInteractiveUS = 0, lastBulkRxUS = 0, lastSoloBulkRxUS = 0;
         uint64_t dataRateWindowUS = 0;
         uint32_t dataRateWindowFrames = 0;
         uint32_t dataRxLast1s = 0;
         uint64_t lastKeepaliveUS = 0;
-        void noteDataRx(uint64_t rxUS, bool interactive = false, unsigned length = 0) {
+        void noteDataRx(uint64_t rxUS, bool interactive = false, unsigned length = 0, bool burst = false) {
             ++dataRxFrames;
             if (rxUS > lastDataRxUS)
                 lastDataRxUS = rxUS;
             if (interactive && rxUS > lastInteractiveUS)
                 lastInteractiveUS = rxUS;
-            if (length >= MtkAwdl::bulkPacketBytes && rxUS > lastBulkRxUS)
-                lastBulkRxUS = rxUS;
+            if (length >= MtkAwdl::bulkPacketBytes) {
+                if (rxUS > lastBulkRxUS) lastBulkRxUS = rxUS;
+                if (!burst && rxUS > lastSoloBulkRxUS) lastSoloBulkRxUS = rxUS;
+            }
             if (!dataRateWindowUS || rxUS < dataRateWindowUS) {
                 dataRateWindowUS = rxUS;
                 dataRateWindowFrames = 1;

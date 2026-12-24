@@ -8,7 +8,7 @@ namespace MtkAwdl {
 // traffic can authorize following that station across bands.
 struct HomeVisits {
     static constexpr unsigned queueLimit = 32;
-    uint64_t windowUS = 0, busyUntilUS = 0, browseUntilUS = 0;
+    uint64_t windowUS = 0, busyUntilUS = 0, browseUntilUS = 0, bulkTxUntilUS = 0;
     uint32_t bytes = 0;
 
     static bool mdnsQuery(const uint8_t *frame, unsigned length) {
@@ -29,8 +29,11 @@ struct HomeVisits {
     }
 
     void noteTx(const uint8_t *frame, unsigned length, uint64_t now) {
-        if (!(frame[0] & 1)) noteData(length, now);
-        else if (mdnsQuery(frame, length)) browseUntilUS = now + 2 * sessionHomeYieldUS;
+        if (!(frame[0] & 1)) {
+            noteData(length, now);
+            // Protect an upload before the first firmware completion.
+            if (length >= bulkPacketBytes) bulkTxUntilUS = now + visitOwnerStickyUS;
+        } else if (mdnsQuery(frame, length)) browseUntilUS = now + 2 * sessionHomeYieldUS;
     }
 
     // Reject patterns that need long excursions, including runs spanning

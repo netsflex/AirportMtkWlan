@@ -28,6 +28,7 @@ struct Visit {
     bool aligned = false;
     uint8_t widthMhz = 20;
     uint64_t txStartUS = 0;
+    uint32_t cadenceGeneration = 0;
 };
 
 // Drain AWDL data while the radio and the infrastructure queue are still
@@ -100,6 +101,39 @@ struct HomeDrain {
     }
 };
 
+// TX_FREE includes firmware and host reporting delay. Budget that delay
+// only for borrowed primary ACKs, independently of the radio's hard drain.
+struct OwnerAckDrain {
+    uint32_t inFlight, busy;
+    uint32_t generation, peakUS;
+    uint64_t window;
+
+    void submit(uint32_t gen) {
+        if (generation != gen) {
+            peakUS = 0;
+            generation = gen;
+        }
+        ++inFlight;
+    }
+
+    uint32_t guardUS(uint32_t gen) const {
+        return gen && generation == gen && peakUS > MtkAwdl::visitTxMarginUS ?
+            peakUS : uint32_t(MtkAwdl::visitTxMarginUS);
+    }
+
+    void observe(uint32_t gen, uint64_t homeSince, uint64_t elapsedUS) {
+        if (!gen || gen != generation) return;
+        // Decay at most once per home dwell. A burst of fast completions
+        // in the same dwell must not erase a slow report at the edge.
+        if (window != homeSince) peakUS -= peakUS / 8;
+        window = homeSince;
+        const auto cap = MtkAwdl::visitPeriodUS;
+        const auto sample = elapsedUS >= cap - HomeDrain::dispatchUS ?
+            cap : elapsedUS + HomeDrain::dispatchUS;
+        if (peakUS < sample) peakUS = uint32_t(sample);
+    }
+};
+
 // Tags describe the submission. A TX_FREE event can arrive on a later
 // visit or after the station has been replaced.
 struct LLWVisitTx {
@@ -164,6 +198,8 @@ struct State {
     MtkAwdl::VisitPeerWindow peer;
     uint32_t sweepVisits, peerVisits, serviceVisits;
     uint32_t followVisits, browseVisits, setupVisits;
+    uint32_t cadenceGeneration, cadenceVisits;
+    uint64_t cadenceHoldUntil;
     uint16_t visitDwellMs;
     // Leave time for the five-millisecond TX drain and a same-band radio move.
     static constexpr uint64_t returnMarginUS = 5000 + MtkAwdl::visitLeadUS;
@@ -199,6 +235,7 @@ struct State {
     uint32_t actionRx, localDataRx, dataAck, dataFailed;
     Latency enterTime, returnTime;
     HomeDrain drain;
+    OwnerAckDrain ownerAck;
     LLWVisitTx llwTx;
 
     bool matchesOwner(const uint8_t *mac) const {
@@ -288,6 +325,18 @@ struct State {
     uint64_t entryLead(uint8_t target) const {
         return MtkAwdl::visitEntryLead(enterTime.last, home, target);
     }
+    bool cadenceAllowed(uint64_t now) const {
+        return normalSwitch && !homeTuned && !dwellTuned && !paused && !consecutivePmFails &&
+            home && home <= 14 && !infraBusy(now) && now >= cadenceHoldUntil;
+    }
+    bool cadenceActive(uint64_t now) const {
+        return peer.cadence.active(now) && cadenceAllowed(now) &&
+            sessionMode == MtkAwdl::SessionMode::OffChannelSession && !allowHomeData &&
+            minHomeGapMs == MtkAwdl::serviceHomeGapMs && !llwGeneration &&
+            peer.cadence.home == home && peer.channel == 149 && dataChannel == peer.channel &&
+            peer.purpose == MtkAwdl::VisitPeerWindow::Purpose::Session && !peer.supplemental &&
+            !peer.replies.mask && matchesOwner(peer.address) && peerAligned(now);
+    }
     Visit plan(uint64_t now) const {
         using Purpose = MtkAwdl::VisitPeerWindow::Purpose;
         const bool joint = peer.purpose == Purpose::Joint;
@@ -333,7 +382,9 @@ struct State {
             // Return before the first advertised home slot. A joint run
             // already includes both stations and has its own length bound.
             const bool follow = peer.purpose == Purpose::Follow;
-            if (joint || follow) {
+            const bool returningForAck = peer.replies.generation &&
+                peer.replies.endUS(home, peer.cyclePhaseUS, run.endUS);
+            if (joint || follow || returningForAck) {
                 if (run.endUS <= now + returnMarginUS) return {};
                 run.endUS -= returnMarginUS;
             }
@@ -341,8 +392,15 @@ struct State {
                 const auto cap = uint16_t((follow ? 4 : 2) * MtkAwdl::visitPeriodUS / 1000);
                 if (dwell > cap) dwell = cap;
             }
-            return {peer.channel, run.endUS, dwell,
-                    clamp(homeTuned ? homeMs : gap, gap, 2000), true, true, widthMhz, run.slotStartUS};
+            uint32_t generation = 0;
+            if (cadenceActive(now)) {
+                const auto window = peer.cadence.window(peer.cyclePhaseUS, now);
+                if (window.enterUS > now) return {};
+                if (window.endUS < run.endUS) run.endUS = window.endUS;
+                generation = peer.cadence.generation;
+            }
+            return {peer.channel, run.endUS, dwell, clamp(homeTuned ? homeMs : gap, gap, 2000),
+                    true, true, widthMhz, run.slotStartUS, generation};
         }
         // Expiration must never turn a targeted visit into a blind sweep.
         if (joint || peer.supplemental) return {};
@@ -434,15 +492,49 @@ struct State {
         return phase == Phase::Home && channel == home && assigned(now) &&
             now < stations.replyUntilUS && !memcmp(mac, llwPeer, 6);
     }
-    bool acceptsGrant(const MtkAwdl::PeerTxGrant &g, const uint8_t *mac, uint8_t ch, uint64_t now) const {
+    // Reserve time before the *start* of the retune, not the first away
+    // slot. The pump and the final hardware gate consult the same deadline.
+    uint64_t ownerAckCloseUS(uint64_t now, uint32_t generation) const {
+        using Purpose = MtkAwdl::VisitPeerWindow::Purpose;
+        if (!generation || !enabled || !syncEnabled || !normalSwitch || paused ||
+            phase != Phase::Home || allowHomeData || !home || home > 14 || drain.holding(now) ||
+            sessionMode != MtkAwdl::SessionMode::OffChannelSession ||
+            peer.periodUS != MtkAwdl::visitPeriodUS || peer.supplemental ||
+            !peer.replies.endUS(home, peer.cyclePhaseUS, now) ||
+            !peerAligned(now) || peer.channel != dataChannel || !matchesOwner(peer.address) ||
+            peer.present(dataChannel, now)) return 0;
+        if (peer.purpose == Purpose::Joint) {
+            if (peer.replies.generation || !assigned(now)) return 0;
+        } else if (peer.purpose != Purpose::Session || llwGeneration ||
+                   peer.replies.generation != generation) return 0;
+        const auto next = peer.nextRun(now, entryLead(peer.channel));
+        const auto margin = drain.leadUS + ownerAck.guardUS(generation);
+        return next.enterUS > now + margin ? next.enterUS - margin : 0;
+    }
+    bool acceptsGrant(const MtkAwdl::PeerTxGrant &g, const uint8_t *mac, uint8_t ch, uint64_t now,
+                      uint32_t primaryGeneration = 0) const {
         if (!enabled || !syncEnabled || !normalSwitch || paused || !home || home > 14 ||
             g.home != home || g.dataChannel != dataChannel || g.channel != ch || ch != physical() ||
-            !matchesOwner(g.owner) || !mac || (mac[0] & 1) || matchesOwner(mac) ||
+            !matchesOwner(g.owner) || !mac || (mac[0] & 1) ||
             memcmp(g.destination, mac, 6) || g.binding != llwGeneration || now >= g.untilUS)
             return false;
         const bool off = sessionMode == MtkAwdl::SessionMode::OffChannelSession;
         if (off ? !MtkAwdl::isSocial5G(dataChannel) :
             (sessionMode != MtkAwdl::SessionMode::HomeSession || dataChannel != home)) return false;
+        if (g.ownerGeneration) {
+            const auto finish = now + g.aheadUS + g.packetUS;
+            if (ch != home || g.visit ||
+                !matchesOwner(mac) || g.ownerGeneration != primaryGeneration ||
+                !g.freshReply(now) || g.rxUS < homeSince || g.rxUS < ownerSinceUS ||
+                g.untilUS > g.replyUntil() || g.untilUS > peer.validUntilUS ||
+                (g.binding && g.untilUS > stations.untilUS) ||
+                g.untilUS > peer.replies.endUS(home, peer.cyclePhaseUS, now) ||
+                finish >= g.untilUS)
+                return false;
+            // A new plan may have brought the departure forward since dequeue.
+            return finish < ownerAckCloseUS(now, primaryGeneration);
+        }
+        if (matchesOwner(mac)) return false;
         if (phase == Phase::Home)
             return !g.visit && (allowHomeData || (off && g.freshReply(now) && g.untilUS <= g.replyUntil()));
         return phase == Phase::Away && !cancelled && g.visit && g.visit == managementVisit &&
@@ -470,8 +562,14 @@ struct State {
         const uint64_t until = now + homeBusyGraceUS;
         if (until > homeBusyUntil) homeBusyUntil = until;
     }
-    void noteInfraData(uint32_t bytes, uint64_t now) {
+    void holdCadence(uint64_t until) {
+        if (until > cadenceHoldUntil) cadenceHoldUntil = until;
+    }
+    void noteInfraData(uint32_t bytes, uint64_t now, bool moreData = false) {
         if (!enabled || !bytes) return;
+        // Even a small infrastructure flow or buffered AP traffic can
+        // need the ordinary cadence before reaching the bulk threshold.
+        holdCadence(now + (moreData ? MtkAwdl::SoloCadence::cycleUS : infraWindowUS));
         if (!infraWindowStartUS || now < infraWindowStartUS || now - infraWindowStartUS >= infraWindowUS) {
             infraWindowStartUS = now;
             infraWindowBytes = bytes;
@@ -504,6 +602,11 @@ struct State {
     }
 
     void applyPlan(Visit request) {
+        // A clock refresh may shorten a visit, never roll the same
+        // station's departure forward into the following third.
+        if (inVisit() && cadenceGeneration && cadenceGeneration == request.cadenceGeneration &&
+            visitEnd < request.end) request.end = visitEnd;
+        cadenceGeneration = request.cadenceGeneration;
         activeVisit = request.active;
         alignedVisit = request.aligned;
         visitTxNotBefore = request.aligned && request.txStartUS > 1000ULL ? request.txStartUS - 1000ULL : 0;
@@ -567,6 +670,7 @@ struct State {
                 lastSweepBoosted = activeVisit && !alignedVisit;
                 if (alignedVisit) ++peerVisits;
                 else ++sweepVisits;
+                if (cadenceGeneration) ++cadenceVisits;
                 if (alignedVisit && peer.supplemental) {
                     using Purpose = MtkAwdl::VisitPeerWindow::Purpose;
                     ++serviceVisits;
@@ -614,6 +718,7 @@ struct State {
         const auto finished = radio.now();
         if (moved) homeSince = finished;
         if (error) {
+            holdCadence(finished + MtkAwdl::SoloCadence::cycleUS);
             ++fails;
             if (!paused) lastErr = uint32_t(error);
             if (pmFailed && !cancelled) {

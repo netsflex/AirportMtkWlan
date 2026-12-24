@@ -16,12 +16,13 @@ mwx_offchan_publish(struct mwx_softc *sc)
     if (!controller) return;
     const auto &v = sc->sc_offchan;
     const char *names[] = {"Home", "Entering", "OffChannel", "Leaving", "Recovery"};
-    char stats[640];
+    char stats[768];
+    const bool solo = v.cadenceActive(mwx_now_us());
     snprintf(stats, sizeof(stats),
         "en=%u 2g=%u dwellMs=%u homeMs=%u enters=%u returns=%u fails=%u pmFail=%u lastErr=%u "
         "enterUs=%u/%u/%u retUs=%u/%u/%u cur=%u awayBw=%u rx=%u tx=%u state=%s mode=%s hd=%u ib=%u paused=%u "
         "rxOpen=%u actionRx=%u localDataRx=%u dataAck=%u dataFail=%u boost=%u peerAlign=%u sweep=%u peerVis=%u serviceVis=%u "
-        "follow=%u browse=%u setup=%u",
+        "follow=%u browse=%u setup=%u soloGen=%u soloBreaks=0x%04x soloVisits=%u",
         v.enabled, v.twoGHz, v.dwellMs, v.homeMs, v.enters, v.returns, v.fails, v.pmFail, v.lastErr,
         v.enterTime.minimum, v.enterTime.last, v.enterTime.maximum, v.returnTime.minimum,
         v.returnTime.last, v.returnTime.maximum, v.physical(), unsigned(v.awayWidthMhz()),
@@ -30,7 +31,8 @@ mwx_offchan_publish(struct mwx_softc *sc)
         unsigned(v.allowHomeData), unsigned(v.infraBusy(mwx_now_us())), v.paused,
         v.openUnicast, v.actionRx, v.localDataRx, v.dataAck, v.dataFailed,
         v.discoveryBoost, v.peerAligned(mwx_now_us()), v.sweepVisits, v.peerVisits, v.serviceVisits,
-        v.followVisits, v.browseVisits, v.setupVisits);
+        v.followVisits, v.browseVisits, v.setupVisits, solo ? v.peer.cadence.generation : 0,
+        solo ? unsigned(v.peer.cadence.breaks()) : 0, v.cadenceVisits);
     sc->sc_offchan_published_rx = v.rx;
     sc->sc_offchan_published_tx = v.tx;
     sc->sc_offchan_published_us = mwx_now_us();
@@ -41,10 +43,12 @@ mwx_offchan_publish(struct mwx_softc *sc)
     const auto &drain = v.drain;
     snprintf(stats, sizeof(stats),
         "hold=%u leadUs=%u armed=%u early=%u preBusy=%u pending=%u drained=%u expired=%u hardWait=%u hardBusy=%u "
-        "llw=%u shared=%u other=%u returnBusy=%u moveFail=%u returnFail=%u",
+        "llw=%u shared=%u other=%u returnBusy=%u moveFail=%u returnFail=%u "
+        "ackBusy=%u ackFlight=%u ackGuardUs=%u",
         drain.holding(sc->sc_offchan_published_us), drain.leadUS, drain.armed, drain.early, drain.preBusy,
         drain.pending, drain.drained, drain.expired, drain.hardWait, drain.hardBusy, drain.busyLlw, drain.busyShared,
-        drain.busyOther, drain.returnBusy, drain.moveFailed, drain.returnFailed);
+        drain.busyOther, drain.returnBusy, drain.moveFailed, drain.returnFailed,
+        v.ownerAck.busy, v.ownerAck.inFlight, v.ownerAck.guardUS(sc->sc_awdl_peer.generation));
     controller->setProperty("MtkAwdlDrain", stats);
     const auto &tx = v.llwTx;
     snprintf(stats, sizeof(stats),
@@ -144,6 +148,22 @@ mwx_offchan_allowed(struct mwx_softc *sc, uint8_t ch)
 }
 
 static bool
+mwx_offchan_cadence_ready(struct mwx_softc *sc, uint64_t now)
+{
+    const auto &v = sc->sc_offchan;
+    auto &ic = sc->sc_ic;
+    // WCL retains ic_wcl_join_requested after association. The RUN and
+    // link checks in the normal visit gate distinguish a completed join.
+    if (sc->sc_hwtype != MWX_HW_MT7922 || !v.cadenceAllowed(now) ||
+        ic.ic_wcl_mac_reconfig || !mwx_offchan_ready(sc, true)) return false;
+    // The visit worker itself stops output while away. Inspect queues
+    // only at home, after the infrastructure path has resumed.
+    auto &q = ic.ic_if.if_snd;
+    return v.phase != Phase::Home ||
+        (q.queue && !ifq_is_oactive(&q) && ifq_empty(&q) && mq_empty(&ic.ic_mgtq));
+}
+
+static bool
 mwx_offchan_due(struct mwx_softc *sc, MwxOffchannel::Visit &visit)
 {
     auto &v = sc->sc_offchan;
@@ -165,6 +185,15 @@ mwx_offchan_due(struct mwx_softc *sc, MwxOffchannel::Visit &visit)
     if (!cross || !visit.aligned) {
         v.drain.clear();
         return due;
+    }
+    // Both timer lookahead and the queued worker must still refer to the
+    // same receiver. An intervening completion can invalidate the intent.
+    const auto &station = sc->sc_awdl_peer;
+    if (v.peer.cadence.active(now) && (!mwx_offchan_cadence_ready(sc, now) ||
+        !visit.cadenceGeneration || station.generation != visit.cadenceGeneration ||
+        !station.matches(v.ownerMac, visit.channel) || !station.rxBa[6].active || sc->sc_awdl_second.active)) {
+        v.drain.clear();
+        return false;
     }
     return v.drain.ready(visit, now, due, sc->sc_awdl_completions.dataInFlight);
 }
@@ -216,6 +245,10 @@ struct MwxVisitRadio {
                     ++v.drain.hardBusy;
                     v.drain.busyLlw += v.drain.llwInFlight != 0;
                     v.drain.busyShared += counts.sharedInFlight != 0;
+                    if (v.ownerAck.inFlight) {
+                        ++v.ownerAck.busy;
+                        v.ownerAck.observe(sc->sc_awdl_peer.generation, v.homeSince, MtkAwdl::visitPeriodUS);
+                    }
                     v.drain.busyOther += counts.dataInFlight > v.drain.llwInFlight + counts.sharedInFlight;
                 }
                 return EBUSY;
@@ -274,7 +307,10 @@ struct MwxVisitRadio {
         sc->sc_offchan_pm_index = 0;
         return err;
     }
-    void pm0() { (void)mwx_send_null_pm(sc, 0); }
+    void pm0() {
+        if (mwx_send_null_pm(sc, 0))
+            sc->sc_offchan.holdCadence(now() + MtkAwdl::SoloCadence::cycleUS);
+    }
     uint32_t filter() const { return mwx_read(sc, MT_WF_RFCR(0)); }
     int move(MwxOffchannel::Channel ch, bool crossBand) {
         int path = 0;
@@ -633,6 +669,7 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
         v.homeSince = now;
         if (sc->sc_tid6.enabled) sc->sc_tid6.radio(now, v);
         v.infraWindowStartUS = v.infraBusyUntil = 0;
+        v.cadenceHoldUntil = 0;
         v.infraWindowBytes = 0;
         v.consecutivePmFails = 0;
         mwx_offchan_publish(sc);
