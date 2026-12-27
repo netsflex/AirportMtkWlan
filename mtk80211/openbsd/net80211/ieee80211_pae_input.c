@@ -165,10 +165,14 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
 
     /* discard EAPOL-Key frames with an unknown descriptor version */
     desc = info & EAPOL_KEY_VERSION_MASK;
-    if (desc < EAPOL_KEY_DESC_V1 || desc > EAPOL_KEY_DESC_V3)
+    if (ni->ni_rsnakms == IEEE80211_AKM_SAE) {
+        if (ni->ni_rsnprotos != IEEE80211_PROTO_RSN ||
+            ni->ni_rsncipher != IEEE80211_CIPHER_CCMP ||
+            desc != EAPOL_KEY_DESC_AKM_DEFINED)
+            EAPOL_KEY_DROP("SAE needs RSN CCMP and AKM-defined version");
+    } else if (desc < EAPOL_KEY_DESC_V1 || desc > EAPOL_KEY_DESC_V3) {
         EAPOL_KEY_DROP("unknown key version");
-
-    if (ieee80211_is_sha256_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
+    } else if (ieee80211_is_sha256_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
         if (desc != EAPOL_KEY_DESC_V3)
             EAPOL_KEY_DROP("sha256 akm needs v3");
     } else if (ni->ni_rsncipher == IEEE80211_CIPHER_CCMP ||
@@ -778,7 +782,8 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
                 ni->ni_port_valid = 1;
                 ieee80211_set_link_state(ic, LINK_STATE_UP);
             }
-            if (ni->ni_flags & IEEE80211_NODE_PMK) {
+            // SAE already cached the scalar-derived PMKID at Confirm.
+            if ((ni->ni_flags & IEEE80211_NODE_PMK) && ni->ni_rsnakms != IEEE80211_AKM_SAE) {
                 ieee80211_pmksa_add(ic, (enum ieee80211_akm)ni->ni_rsnakms,
                     ni->ni_bssid, ni->ni_pmk, IEEE80211_PMK_INFINITE);
             }

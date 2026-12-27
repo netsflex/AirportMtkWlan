@@ -430,6 +430,16 @@ ieee80211_derive_ptk(enum ieee80211_akm akm, const u_int8_t *pmk,
     memcpy(&buf[12], ret ? anonce : snonce, EAPOL_KEY_NONCE_LEN);
     memcpy(&buf[44], ret ? snonce : anonce, EAPOL_KEY_NONCE_LEN);
 
+    if (akm == IEEE80211_AKM_SAE) {
+        // Group 19 with CCMP-128: KCK, KEK and TK are each 16 bytes.
+        // The SHA-256 KDF encodes the requested length and omits the label NUL.
+        static const u_int8_t label[] = "Pairwise key expansion";
+        const size_t ptklen = sizeof(ptk->kck) + sizeof(ptk->kek) + 16;
+        memset(ptk, 0, sizeof(*ptk));
+        ieee80211_kdf(pmk, IEEE80211_PMK_LEN, label, sizeof(label) - 1,
+            buf, sizeof(buf), (u_int8_t *)ptk, ptklen);
+        return;
+    }
     kdf = ieee80211_is_sha256_akm(akm) ? ieee80211_kdf : ieee80211_prf;
     (*kdf)(pmk, IEEE80211_PMK_LEN, (const u_int8_t *)"Pairwise key expansion", 23,
         buf, sizeof buf, (u_int8_t *)ptk, sizeof(*ptk));
@@ -514,6 +524,7 @@ ieee80211_eapol_key_mic(struct ieee80211_eapol_key *key, const u_int8_t *kck)
         /* truncate HMAC-SHA1 to its 128 MSBs */
         memcpy(key->mic, digest, EAPOL_KEY_MIC_LEN);
         break;
+    case EAPOL_KEY_DESC_AKM_DEFINED:
     case EAPOL_KEY_DESC_V3:
         AES_CMAC_Init(&ctx.cmac);
         AES_CMAC_SetKey(&ctx.cmac, kck);
@@ -580,6 +591,7 @@ ieee80211_eapol_key_encrypt(struct ieee80211com *ic,
         rc4_crypt(&ctx.rc4, data, data, len);
         break;
     case EAPOL_KEY_DESC_V2:
+    case EAPOL_KEY_DESC_AKM_DEFINED:
     case EAPOL_KEY_DESC_V3:
         if (len < 16 || (len & 7) != 0) {
             /* insert padding */
@@ -633,6 +645,7 @@ ieee80211_eapol_key_decrypt(struct ieee80211_eapol_key *key,
         rc4_crypt(&ctx.rc4, data, data, len);
         return 0;
     case EAPOL_KEY_DESC_V2:
+    case EAPOL_KEY_DESC_AKM_DEFINED:
     case EAPOL_KEY_DESC_V3:
         /* Key Data Length must be a multiple of 8 */
         if (len < 16 + 8 || (len & 7) != 0)
