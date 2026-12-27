@@ -144,6 +144,15 @@ static bool gSkipMt7921Srs = false;
 // hci_le_set_ext_scan_param_sync. Default off; the stock MT7922 returns 0
 // scan reports with extended scan so discovery will be broken while enabled.
 static bool gExtScanDiag = false;
+// AAC-LC instead of Apple AAC-ELD on Sequoia (default on, -mtkbtnoaaclc disables).
+// AirPods get only silence from the MT7921 host with AAC-ELD (vendor codec
+// 004C:8001, which relies on bluetoothd's BT-clock timesync; HCI_Read_Clock
+// returns handle 0x0000 on MT7921, so bluetoothd logs "Failed to read BT clock"),
+// send AVRCP Pause ~3 s after START and reset when playback resumes. iPhone and
+// Android use plain AAC-LC with the same AirPods. bluetoothd's own
+// "A2DP" -> "DisableAACELD" preference is honoured only on internal builds.
+static bool gForceAacLc = true;
+static bool gFixA2dpClock = true;
 static IOLock *gHciStateLock = nullptr;
 
 static void setUsbVidPidProperties(IOService *svc)
@@ -197,23 +206,69 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
     return true;
 }
 
+/*
+ * #62: bluetoothd pages are patched in memory as they are validated. When the
+ * kernel validates a page again while it still holds the patches, the modified
+ * code fails the signature check and the process is killed with SIGBUS
+ * ("Page has restart bit set"). Keep each patched page's original and patched
+ * bytes: restore the original before the native validator runs, then put the
+ * patched bytes back once it passed. Mirrors BTLEAdvFixup's handling.
+ */
+namespace {
+constexpr size_t kMaxPatchedPages = 16;
+struct PatchedPageRecord {
+    vnode_t vp;
+    uint32_t vid;
+    uint64_t offset;
+    uint8_t original[PAGE_SIZE];
+    uint8_t patched[PAGE_SIZE];
+};
+PatchedPageRecord g_patchedPages[kMaxPatchedPages];
+size_t g_patchedPageNext = 0;
+IOLock *g_patchedPagesLock = nullptr;
+uint8_t g_pageScratch[PAGE_SIZE];
+
+PatchedPageRecord *findPatchedPage(vnode_t vp, uint32_t vid, uint64_t offset)
+{
+    for (size_t i = 0; i < kMaxPatchedPages; ++i) {
+        auto &r = g_patchedPages[i];
+        if (r.vp == vp && r.vid == vid && r.offset == offset)
+            return &r;
+    }
+    return nullptr;
+}
+}  // namespace
+
 static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_object_offset_t pageOffset,
                                   const void *data, int *validatedP, int *taintedP, int *nxP)
 {
+    void *page = const_cast<void *>(data);
+    char path[PATH_MAX] = {};
+    int pathLen = PATH_MAX;
+    const bool relevant = vp && data &&
+        vn_getpath(vp, path, &pathLen) == 0 &&
+        strncmp(path, "/usr/sbin/", 10) == 0 &&
+        (strcmp(path + 10, "BlueTool") == 0 || strcmp(path + 10, "bluetoothd") == 0);
+
+    PatchedPageRecord *again = nullptr;
+    if (relevant && g_patchedPagesLock) {
+        IOLockLock(g_patchedPagesLock);
+        again = findPatchedPage(vp, vnode_vid(vp), pageOffset);
+        // Only write the page back when the bytes actually differ. A memcpy of
+        // identical bytes still dirties a clean decmpfs page; the pager then
+        // cannot reconcile it with the compressed chunk on a later page-in and
+        // APFS raises "compressed data hash mismatch" -> SIGBUS (restart bit).
+        if (again && memcmp(page, again->original, PAGE_SIZE) != 0)
+            memcpy(page, again->original, PAGE_SIZE);
+        memcpy(g_pageScratch, page, PAGE_SIZE);
+    }
+
     FunctionCast(patchedCsValidatePage, callbackMtkBtPatcher->oldCsValidatePage)(
         vp, pager, pageOffset, data, validatedP, taintedP, nxP);
 
-    if (!vp || !data)
+    if (!relevant)
         return;
 
-    char path[PATH_MAX];
-    int pathLen = PATH_MAX;
-    if (vn_getpath(vp, path, &pathLen) != 0)
-        return;
-    if (strncmp(path, "/usr/sbin/", 10) != 0)
-        return;
-
-    void *page = const_cast<void *>(data);
     if (strcmp(path + 10, "BlueTool") == 0) {
         // Skip Broadcom USB DFU serial flash update without needing /etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
         static constexpr char kSkipFind[51] = "/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate";
@@ -334,6 +389,51 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
                 apply(kDupFind,    kDupRepl,    sizeof(kDupFind),    "DupFilter");
             }
         }  // !gExtScanDiag
+
+        // ForceAacLc (Sequoia 15.8.3 / 24H241 x86_64): skip Apple AAC-ELD in
+        // A2DP codec selection and do not register the local AAC-ELD source
+        // endpoint, so AAC-LC (codec 2) is negotiated with AirPods.
+        if (gForceAacLc && getKernelVersion() < KernelVersion::Tahoe) {
+            // Selection: testb $1,%r15b; jne no_eld -> jmp no_eld
+            static constexpr uint8_t kAacSelFind[] = {
+                0x44,0x8a,0x7d,0xbe, 0x41,0xf6,0xc7,0x01, 0x75,0x2f,
+                0x80,0xbb,0x58,0x01,0x00,0x00,0x00, 0x74,0x26 };
+            static constexpr uint8_t kAacSelRepl[] = {
+                0x44,0x8a,0x7d,0xbe, 0x41,0xf6,0xc7,0x01, 0xeb,0x2f,
+                0x80,0xbb,0x58,0x01,0x00,0x00,0x00, 0x74,0x26 };
+            // Local endpoints: movb %al,-0x29(%rbp); testb %al,%al; jne no_eld_sep
+            //               -> movb $1,-0x29(%rbp); jmp no_eld_sep (same as the pref path)
+            static constexpr uint8_t kAacSepFind[] = {
+                0x88,0x45,0xd7, 0x84,0xc0, 0x0f,0x85,0x6f,0x01,0x00,0x00 };
+            static constexpr uint8_t kAacSepRepl[] = {
+                0xc6,0x45,0xd7,0x01, 0xe9,0x71,0x01,0x00,0x00, 0x90,0x90 };
+            if (KernelPatcher::findAndReplace(page, PAGE_SIZE, kAacSelFind, sizeof(kAacSelFind),
+                                              kAacSelRepl, sizeof(kAacSelRepl)))
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd ForceAacLc (codec selection)");
+            if (KernelPatcher::findAndReplace(page, PAGE_SIZE, kAacSepFind, sizeof(kAacSepFind),
+                                              kAacSepRepl, sizeof(kAacSepRepl)))
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd ForceAacLc (local AAC-ELD endpoint)");
+        }
+
+        // A2dpClock (Sequoia 15.8.3 / 24H241 x86_64): before each A2DP start bluetoothd
+        // reads the controller's native clock and uses it as the base of the RTP
+        // timestamps. MT7921 answers HCI_Read_Clock (which = 0) with handle 0, so the
+        // completion finds no link, logs "Failed to read BT clock" and drops the valid
+        // clock. Timestamps then restart from ~0 at every AVDTP START, i.e. they jump
+        // backwards. The link is only looked up for that check, not used afterwards, so
+        // always take the success path. The HCI status is still checked by the handler.
+        if (gFixA2dpClock && getKernelVersion() < KernelVersion::Tahoe) {
+            // testl %r14d,%r14d; je ok -> jmp ok
+            static constexpr uint8_t kClkFind[] = {
+                0x41,0x89,0xc6, 0x48,0x8d,0x7d,0xef, 0xe8,0xcb,0x50,0xe9,0xff,
+                0x45,0x85,0xf6, 0x74,0x25, 0x48,0x8d,0x05,0x8b,0x09,0x68,0x00, 0x48,0x8b,0x18 };
+            static constexpr uint8_t kClkRepl[] = {
+                0x41,0x89,0xc6, 0x48,0x8d,0x7d,0xef, 0xe8,0xcb,0x50,0xe9,0xff,
+                0x45,0x85,0xf6, 0xeb,0x25, 0x48,0x8d,0x05,0x8b,0x09,0x68,0x00, 0x48,0x8b,0x18 };
+            if (KernelPatcher::findAndReplace(page, PAGE_SIZE, kClkFind, sizeof(kClkFind),
+                                              kClkRepl, sizeof(kClkRepl)))
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd A2dpClock");
+        }
 
         // 3. Allow MtkLoadRomPatch to return 0 instead of 0x72 when /etc/bluetool/BT_RAM_CODE_MT7922*
         //    is not present on disk (firmware is already loaded by SimpleMtkBtFw/AirportMtkBtFw).
@@ -570,6 +670,31 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
             }
         }
     }
+
+    if (g_patchedPagesLock) {
+        // Put the patched bytes back (including any other hook in this chain,
+        // e.g. BlueToolFixup) once the page passed validation.
+        if (again) {
+            if (validatedP && *validatedP && !(taintedP && *taintedP) &&
+                memcmp(page, again->patched, PAGE_SIZE) != 0)
+                memcpy(page, again->patched, PAGE_SIZE);
+        } else if (memcmp(g_pageScratch, page, PAGE_SIZE) != 0) {
+            // Only remember pages we actually modified. Recording (and later
+            // restoring) an unmodified page would dirty a clean decmpfs page
+            // and trip APFS "compressed data hash mismatch" on page-in; it also
+            // churns this small ring with the thousands of untouched pages,
+            // evicting real patch records so a re-validated patched page sees
+            // its patched bytes and fails the signature check.
+            auto &record = g_patchedPages[g_patchedPageNext];
+            g_patchedPageNext = (g_patchedPageNext + 1) % kMaxPatchedPages;
+            record.vp = vp;
+            record.vid = vnode_vid(vp);
+            record.offset = pageOffset;
+            memcpy(record.original, g_pageScratch, PAGE_SIZE);
+            memcpy(record.patched, page, PAGE_SIZE);
+        }
+        IOLockUnlock(g_patchedPagesLock);
+    }
 }
 
 bool CAirportMtkBtPatcher::_randomAddressInit = false;
@@ -580,10 +705,16 @@ bool CAirportMtkBtPatcher::init()
     callbackMtkBtPatcher = this;
     gSkipMt7921Srs = checkKernelArgument("-mtkbtno7921srs");
     gExtScanDiag = checkKernelArgument("-mtkbtextscan");
+    gForceAacLc = !checkKernelArgument("-mtkbtnoaaclc");
+    gFixA2dpClock = !checkKernelArgument("-mtkbtnoclkfix");
+    if (gForceAacLc && getKernelVersion() < KernelVersion::Tahoe)
+        SYSLOG(DRV_NAME, "[AAC] Forcing AAC-LC instead of AAC-ELD (-mtkbtnoaaclc disables)");
     if (gExtScanDiag)
         SYSLOG(DRV_NAME, "[DIAG] -mtkbtextscan enabled: native ext scan + HCI hex trace");
     if (!gHciStateLock)
         gHciStateLock = IOLockAlloc();
+    if (!g_patchedPagesLock)
+        g_patchedPagesLock = IOLockAlloc();
     if (!g_btPatchLogLock)
         g_btPatchLogLock = IOLockAlloc();
     if (getKernelVersion() < KernelVersion::Monterey) {

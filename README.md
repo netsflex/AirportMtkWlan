@@ -16,19 +16,20 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ## Which Download Should You Pick?
 
-`v2.4.7` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
+`v2.4.8` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
 
-| Track | Release Asset (`v2.4.7`) | What's Included | Best For |
+| Track | Release Asset (`v2.4.8`) | What's Included | Best For |
 |---|---|---|---|
-| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.7.zip`** | `AirportMtkWlan.kext` (Tahoe with `awdl0` / Sequoia Wi-Fi 6 + opt-in `-mtkawdl=1`), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay |
-| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.7.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
+| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.8.zip`** | `AirportMtkWlan.kext` (Tahoe with `awdl0` / Sequoia Wi-Fi 6 + opt-in `-mtkawdl=1`), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay |
+| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.8.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
 
 > [!CAUTION]
 > **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
 > Before booting `AirportMtkWlan.kext`, **completely remove `SimpleMtkWlan.kext`** (and legacy `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`) from `EFI/OC/Kexts/`, disable or remove it in `EFI/OC/config.plist`, and remove any copy from `/Library/Extensions/` (then run `sudo kmutil clear-staging` if `/Library/Extensions/` had it). Running or leaving both kexts active breaks Wi-Fi attach and kext loading.
 
 > [!TIP]
-> **Verified AirDrop & AWDL status (`v2.4.7`)**:
+> **Verified AirDrop & AWDL status (`v2.4.8`)**:
+> - **`v2.4.8` Highlights**: Fixes `bluetoothd` APFS `decmpfs` page-dirtying `SIGBUS` crash loops (`PR #68`), forces AAC-LC for AirPods on Sequoia (`PR #66`, `-mtkbtnoaaclc` disables), fixes `AirportMtkBtPatcher` USB reset/re-enumeration `g_btPatchLogSvc` use-after-free panic (`#56`), and clears `MT_WF_RFCR` AWDL RX drop bits in the associated `HomeOnly` path (`#65`).
 > - **Strategy B Multi-Channel Off-Channel AWDL (`PR #54`) & Sequoia Bring-Up (`PR #61`)**: Supports cross-channel AirDrop and non-social 5 GHz AP channels (`149`/`157`/`161` etc.) on Tahoe by default, plus opt-in MT7921 Sequoia 15.8.3 (`24H241`) `awdl0` bidirectional AirDrop (~2.5 MB/s) when `-mtkawdl=1` is set (`docs/awdl-sequoia-24H241.md`).
 > - **Opt-In Continuity Camera `llw0` (`PR #60`)**: Adds opt-in `llw0` companion interface (`-mtkllw`, TID 7 Block Ack & unicast MI tracking) for wireless iPhone microphone capture (`docs/llw0-camera.md`).
 > - **MT7922 / RZ616 (`14c3:7922`, `14c3:0616`)**: HE80 + HW TX A-MSDU enabled by default — **693 Mbps TX / 579 Mbps RX** peak in iOS 27 testing (`PR #44`), **62.44 MB/s** (`PR #54`) and **500 MB `Mac ↔ iPhone` AirDrop transfers in under 1 minute both ways** with working sleep/wake (`#43`, `#54`).
@@ -64,7 +65,7 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ### Option A — Graphical OpenCore Installer (Recommended)
 
-Download either **`AirportMtkWlan-Installer-v2.4.7.zip`** (Full Suite: Wi-Fi + Bluetooth + AWDL/AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.7.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
+Download either **`AirportMtkWlan-Installer-v2.4.8.zip`** (Full Suite: Wi-Fi + Bluetooth + AWDL/AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.8.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
 
 1. Launch **`AirportMtkWlan Installer.app`**.
 2. Pick your EFI partition (or click **Mount System EFI** / **Browse...** to point at `EFI/OC`).
@@ -172,6 +173,8 @@ Accepts either `<string>` or `<data>` (`mtk-*` and `nmx-*` prefixes both work):
 | `-mtkbtno7921srs` / `-smbtcompatoff` | off | Falls back non-BAM MT7921 BT to BCM mode / disables `AirportMtkBtPatcher` |
 | `-mtkbtfwresetoff` | off | Disable timeout recovery in AirportMtkBtFw. Wi-Fi leaves Bluetooth alone by default. See [Bluetooth recovery](docs/bluetooth-recovery.md) for per-board options and diagnostics. |
 | `-mtkbt2mphy` | off | Opt-in LE 2M default connection PHY (`HCI_OP_LE_SET_DEFAULT_PHY`) |
+| `-mtkbtnoaaclc` | off | Sequoia 15.8.3 (`24H241`): keeps Apple AAC-ELD for AirPods. By default `AirportMtkBtPatcher` makes `bluetoothd` use AAC-LC, because AirPods play no sound with AAC-ELD on MT79xx (pause after ~3 s) |
+| `-mtkbtnoclkfix` | off | Sequoia 15.8.3 (`24H241`): keeps `bluetoothd`'s original `HCI_Read_Clock` check. By default `AirportMtkBtPatcher` makes it accept MT7921 replies (connection handle 0), otherwise AirPods stay silent on every playback after the first A2DP suspend |
 | `-mtknoawdl` | off | Keeps `awdl0` disabled when running the Full Suite kext |
 | `-mtkawdl=1` | off | Opt-in Sequoia 15.8.3 (`24H241`) native `awdl0` / AirDrop (`PR #61`) |
 | `-mtkllw` | off | Opt-in `llw0` companion interface for Continuity Camera wireless mic (`PR #60`) |
