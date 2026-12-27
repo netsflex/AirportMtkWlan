@@ -2387,10 +2387,16 @@ ieee80211_recv_auth(struct ieee80211com *ic, mbuf_t m,
     DPRINTF(("auth %d seq %d from %s\n", algo, seq,
              ether_sprintf((u_int8_t *)wh->i_addr2)));
     
-    if (algo == IEEE80211_AUTH_ALG_SAE) {
-        ieee80211_sae_rx_auth(ic, m, ni, seq, status);
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_state == IEEE80211_S_AUTH &&
+        ic->ic_bss && ic->ic_bss->ni_rsnakms == IEEE80211_AKM_SAE) {
+        // Only a verified SAE Confirm may advance this connection to ASSOC.
+        if (algo == IEEE80211_AUTH_ALG_SAE &&
+            IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid))
+            ieee80211_sae_rx_auth(ic, m, ic->ic_bss, seq, status);
         return;
     }
+    if (algo == IEEE80211_AUTH_ALG_SAE)
+        return;
 
     /* only "open" auth mode is supported */
     if (algo != IEEE80211_AUTH_ALG_OPEN) {
