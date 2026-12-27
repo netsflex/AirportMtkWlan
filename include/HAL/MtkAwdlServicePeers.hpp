@@ -723,14 +723,11 @@ struct ServicePeers {
     void reset() {
         // Keep serial monotonic across sync disable and companion recreation.
         binding = {};
-        homeVisits = {};
-        soloRx = {};
-        solo.update({}, SoloWindowStats::Off);
         starting = false;
         mediaUntilUS = 0;
-        clearPlan();
         memset(services, 0, sizeof(services));
         active = 0;
+        clearEvidence();
     }
 
     void clearEvidence() {

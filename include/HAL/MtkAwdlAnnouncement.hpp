@@ -197,12 +197,6 @@ struct PeerTxStatus {
         rate = txs0 & 0x3fff;
         bw = uint8_t(20u << ((txs0 >> 29) & 3));
     }
-
-    bool operator==(const PeerTxStatus &other) const {
-        return raw == other.raw && lastRawWcid == other.lastRawWcid && lastRawPid == other.lastRawPid &&
-            samples == other.samples && ampdu == other.ampdu && baErrors == other.baErrors &&
-            rate == other.rate && bw == other.bw;
-    }
 };
 
 constexpr unsigned awdlPeerObservationLimit = 8;

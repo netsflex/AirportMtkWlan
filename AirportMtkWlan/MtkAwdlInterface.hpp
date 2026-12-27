@@ -260,6 +260,7 @@ private:
     bool hasDataRoom() const {
         return homeTx.active ? txQueue.size() < dataCapacity + llwQueued : txQueue.count < dataCapacity;
     }
+    void updateCompletions(AirportItlwm *, const MtkAwdl::AnnouncementCompletions &, bool initial = false);
     void publishHomeTx(const MtkAwdl::AnnouncementCompletions &);
     void wakeForPeerReply(const uint8_t *, uint32_t);
     bool ipv6Enabled = false;

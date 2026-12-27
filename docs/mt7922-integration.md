@@ -13,7 +13,9 @@ indications from [PR #60](https://github.com/Arxusion/AirportMtkWlan/pull/60).
 | LLW receive handoff | When TID 7 reordering starts, skip the contiguous prefix already delivered directly to Skywalk. Preserve the first unconfirmed sequence number and the firmware starting sequence. | [Receive timing](llw-rx-timing.md) |
 | AWDL scheduling | Restore standalone channel tuning when infrastructure Wi-Fi is idle. Track service registrations, the LLW binding and radio ownership separately. Discard queued media from retired bindings. | [Peer control](llw0-camera.md#peer-control) |
 | Concurrent stations | On a compatible 5 GHz home channel, WCIDs 14 and 13 share one BSS. Each station tracks its own rate, sequence numbers and BA agreements. Pending requests are retained per TID. | [Dual WCID](llw0-camera.md#experimental-dual-wcid-on-mt7922) |
-| Cross-channel MI and LLW | Share an existing 5 GHz visit when peer windows overlap. A pending MI or live LLW binding can schedule bounded visits during discovery or a home session. | [Service visits](llw0-camera.md#cross-channel-service-visits) |
+| Cross-channel MI and LLW | Combine native RTG timing and peer schedules for visits and TLV 18. An idle LLW registration can outlive its radio reservation. | [Service visits](llw0-camera.md#cross-channel-service-visits) |
+| Cross-band data | Keep station identities across short retunes. Schedule eligible unicast flows independently and admit reverse TCP ACKs in shared home slots. | [Home replies](llw0-camera.md#returning-tcp-acks-on-the-home-channel) and [cross-band TX](llw0-camera.md#cross-band-unicast-transmission) |
+| LLW reorder and diagnostics | Use arrival time to expire buffered TID 7 frames from the bound peer. Correlate RX, reorder and late PM completions by driver time. | [Counters and traces](llw0-camera.md#reading-the-counters) |
 
 ## Selecting a comparison
 
@@ -37,8 +39,9 @@ Keep a bootable copy of the previous EFI. Choose one configuration per boot.
 The second station can share a 5 GHz home channel or serve the bound LLW
 peer during a 5 GHz visit from 2.4 GHz. The latter path uses only the
 overlap of the LLW schedule and the physical visit. The timing owner
-stays in place. A shared BSS retune waits for confirmed secondary removal. A rejected delete
-defers another retune attempt until the retry interval expires.
+stays in place. Temporary radio visits can preserve both stations.
+Replacing the shared BSS requires confirmed secondary removal. A rejected
+delete defers another attempt until the retry interval expires.
 
 Closing the LLW companion retires its binding and queued media. Independent
 AWDL service registrations remain valid. A deferred Block Ack response
@@ -126,8 +129,10 @@ stalled or which layer missed a TLV.
 ## Regression checks
 
 Host tests cover secondary retry and idle cleanup, bootstrap errors,
-per-destination TX limits, overlapping RX BA requests, rapid sync restarts
-and unicast MI eligibility. Run `bash tests/run-all.sh` and
+per-destination TX limits, overlapping RX BA requests, local TID 7 resets,
+rapid sync restarts and unicast MI eligibility. They also check that the
+scheduler sees updated bindings, ACK times and Wi-Fi demand even when the
+published counters stay unchanged. Run `bash tests/run-all.sh` and
 `bash tests/awdl/check-sequoia-protocol-abi.sh`.
 
 For hardware regression checks, compare both connection orders with the

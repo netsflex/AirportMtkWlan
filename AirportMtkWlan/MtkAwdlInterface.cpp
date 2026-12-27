@@ -1534,14 +1534,10 @@ void MtkAWDLInterface::announcementTimerFired(OSObject *owner, IOTimerEventSourc
     for (uint64_t due : deadlines)
         if (due > now && due - now < delayUS)
             delayUS = due - now;
-    if (interface->windowEvidence.reliable() &&
-        (interface->ipv6Enabled || interface->announcements.due(true, now))) {
-        const auto next = interface->peerSchedule.usUntilPresentAw(
-            now, false, ItlAWDL::kPeerCrossChannelStaleUS);
-        if (next && next < delayUS)
-            delayUS = next;
-    } else if (interface->ipv6Enabled && interface->dataPause.paused &&
-               interface->peerSchedule.timingUsable(now, false, ItlAWDL::kPeerCrossChannelStaleUS)) {
+    const bool followWindow = interface->windowEvidence.reliable() &&
+        (interface->ipv6Enabled || interface->announcements.due(true, now));
+    if (followWindow || (interface->ipv6Enabled && interface->dataPause.paused &&
+        interface->peerSchedule.timingUsable(now, false, ItlAWDL::kPeerCrossChannelStaleUS))) {
         const auto next = interface->peerSchedule.usUntilPresentAw(
             now, false, ItlAWDL::kPeerCrossChannelStaleUS);
         if (next && next < delayUS)
@@ -2246,27 +2242,6 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     if (counts.second.active && !visiting && counts.second.channel == infraChannel)
         dataActivity.note(counts.second.mac, counts.second.lastAckUS);
     serviceNativeKeepalives(controller, clockUS(), counts.unicastAcks);
-    lastCompletions.awayAck = counts.awayAck;
-    lastCompletions.aggregateAck = counts.aggregateAck;
-    lastCompletions.offchan = counts.offchan;
-    lastCompletions.offchan2g = counts.offchan2g;
-    lastCompletions.visitsAvailable = counts.visitsAvailable;
-    // Queue pressure and the PM cooldown can change without an AWDL completion.
-    lastCompletions.soloLeadUS = counts.soloLeadUS;
-    if (counts.standaloneChannel != lastCompletions.standaloneChannel) {
-        lastCompletions.standaloneChannel = counts.standaloneChannel;
-        setProperty("MtkAwdlStandaloneChannel", counts.standaloneChannel, 32);
-    }
-    const bool regChanged = lastCompletions.ch149Allowed != counts.ch149Allowed ||
-        lastCompletions.ch44Allowed != counts.ch44Allowed ||
-        lastCompletions.ch6Allowed != counts.ch6Allowed;
-    lastCompletions.ch149Allowed = counts.ch149Allowed;
-    lastCompletions.ch44Allowed = counts.ch44Allowed;
-    lastCompletions.ch6Allowed = counts.ch6Allowed;
-    lastCompletions.radioBw = counts.radioBw;
-    lastCompletions.awayBw = counts.awayBw;
-    if (regChanged)
-        serviceVisitPlan(controller);
     if (dataRxSeen != publishedDataRxSeen) {
         publishedDataRxSeen = dataRxSeen;
         setProperty("MtkAwdlIPv6RadioRx", dataRxSeen, 32);
@@ -2286,135 +2261,89 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
         setProperty("MtkAwdlIPv6RadioQueued", dataTxQueued, 32);
         setProperty("MtkAwdlIPv6UnicastQueued", dataAckQueued, 32);
     }
-    const bool residencyChanged = counts.residentBinding != lastCompletions.residentBinding ||
-        counts.resident14 != lastCompletions.resident14 ||
-        counts.resident13 != lastCompletions.resident13;
-    const bool secondChanged = counts.dualWcid != lastCompletions.dualWcid ||
-        counts.concurrentWcid != lastCompletions.concurrentWcid ||
-        counts.splitBinding != lastCompletions.splitBinding ||
-        counts.splitPrimary != lastCompletions.splitPrimary || counts.splitSecond != lastCompletions.splitSecond ||
-        counts.ordinaryAdds != lastCompletions.ordinaryAdds ||
-        !counts.second.sameState(lastCompletions.second) || counts.secondAdds != lastCompletions.secondAdds ||
-        counts.secondRemoves != lastCompletions.secondRemoves || counts.secondErrors != lastCompletions.secondErrors;
-    if ((!secondChanged && !residencyChanged && counts.sent == lastCompletions.sent && counts.failed == lastCompletions.failed &&
-         counts.dataSent == lastCompletions.dataSent && counts.dataFailed == lastCompletions.dataFailed &&
-         counts.txRateIdx == lastCompletions.txRateIdx &&
-         counts.peerWcid == lastCompletions.peerWcid &&
-         counts.peerGeneration == lastCompletions.peerGeneration &&
-         counts.peerWcidActive == lastCompletions.peerWcidActive &&
-         counts.peerChannel == lastCompletions.peerChannel &&
-         counts.peerTxAmsdu == lastCompletions.peerTxAmsdu &&
-         counts.peerBaAmsdu == lastCompletions.peerBaAmsdu &&
-         !memcmp(counts.peerMac, lastCompletions.peerMac, sizeof(counts.peerMac)) &&
-         counts.peerWcidErrors == lastCompletions.peerWcidErrors &&
-         counts.peerWcidEvicts == lastCompletions.peerWcidEvicts &&
-         counts.peerWcidLastError == lastCompletions.peerWcidLastError &&
-         counts.peerWcidFailStep == lastCompletions.peerWcidFailStep &&
-         counts.peerBaState == lastCompletions.peerBaState &&
-         counts.peerBaWinSize == lastCompletions.peerBaWinSize &&
-         counts.peerBaReqSent == lastCompletions.peerBaReqSent &&
-         counts.peerBaReqAcked == lastCompletions.peerBaReqAcked &&
-         counts.peerBaReqFailed == lastCompletions.peerBaReqFailed &&
-         counts.peerBaRxAny == lastCompletions.peerBaRxAny &&
-         counts.peerBaRxRespSent == lastCompletions.peerBaRxRespSent &&
-         counts.peerBaRxRespAcked == lastCompletions.peerBaRxRespAcked &&
-         counts.peerBaRxRespFailed == lastCompletions.peerBaRxRespFailed &&
-         counts.peerBaRxReq == lastCompletions.peerBaRxReq &&
-         counts.peerTxStatus == lastCompletions.peerTxStatus &&
-         counts.unicastLastFailStatus == lastCompletions.unicastLastFailStatus &&
-         counts.peerTxSampleRequests == lastCompletions.peerTxSampleRequests &&
-         counts.peerAggTxSent == lastCompletions.peerAggTxSent &&
-         counts.peerAggTxFailed == lastCompletions.peerAggTxFailed &&
-         counts.peerAggTxAway == lastCompletions.peerAggTxAway &&
-         counts.peerAggTxHome == lastCompletions.peerAggTxHome &&
-         counts.peerNonAggTxSent == lastCompletions.peerNonAggTxSent &&
-         counts.peerNonAggTxFailed == lastCompletions.peerNonAggTxFailed &&
-         counts.peerAggLastStatus == lastCompletions.peerAggLastStatus &&
-         counts.bgScanDeferred == lastCompletions.bgScanDeferred &&
-         counts.peerWtblProfile == lastCompletions.peerWtblProfile &&
-         counts.peerMaxBw == lastCompletions.peerMaxBw &&
-         counts.peerCapMask == lastCompletions.peerCapMask &&
-         counts.peerMatchingSco == lastCompletions.peerMatchingSco &&
-         counts.peerTwoStage == lastCompletions.peerTwoStage &&
-         counts.peerBssConnected == lastCompletions.peerBssConnected &&
-         counts.peerApRole == lastCompletions.peerApRole &&
-         counts.peerRaFixed == lastCompletions.peerRaFixed &&
-         counts.peerRaFixedStatus == lastCompletions.peerRaFixedStatus &&
-         counts.peerTuneGen == lastCompletions.peerTuneGen &&
-         counts.peerBaRxRejectFilter == lastCompletions.peerBaRxRejectFilter &&
-         counts.peerBaRxRejectResponder == lastCompletions.peerBaRxRejectResponder &&
-         counts.peerBaRxAwayDeclines == lastCompletions.peerBaRxAwayDeclines &&
-         counts.peerReorderDrops == lastCompletions.peerReorderDrops &&
-         counts.peerReorderTimeouts == lastCompletions.peerReorderTimeouts &&
-         counts.offchanRxBa == lastCompletions.offchanRxBa &&
-         counts.offchanNormalSwitch == lastCompletions.offchanNormalSwitch &&
-         counts.rxBaDiag == lastCompletions.rxBaDiag &&
-         counts.baTrace == lastCompletions.baTrace &&
-         counts.bssHeReady == lastCompletions.bssHeReady &&
-         counts.peerHeSeen == lastCompletions.peerHeSeen &&
-         counts.peerHeActive == lastCompletions.peerHeActive &&
-         counts.peerFixedBa == lastCompletions.peerFixedBa &&
-         counts.peerRxBaEnabled == lastCompletions.peerRxBaEnabled &&
-         counts.peerBaRxTidMask == lastCompletions.peerBaRxTidMask &&
-         counts.peerBaRxActiveTidMask == lastCompletions.peerBaRxActiveTidMask &&
-         counts.peerBaRxReconfigs == lastCompletions.peerBaRxReconfigs &&
-         counts.peerBaRxOtherTid == lastCompletions.peerBaRxOtherTid &&
-         counts.peerBw == lastCompletions.peerBw &&
-         counts.radioBw == lastCompletions.radioBw &&
-         counts.peerBaRxRejected == lastCompletions.peerBaRxRejected &&
-         counts.peerBaRxLastStatus == lastCompletions.peerBaRxLastStatus &&
-         counts.peerBaRespOk == lastCompletions.peerBaRespOk &&
-         counts.peerBaDelba == lastCompletions.peerBaDelba &&
-         counts.peerBaErrors == lastCompletions.peerBaErrors &&
-         counts.peerBaLastError == lastCompletions.peerBaLastError))
-        return;
-    setProperty("MtkAwdlTxFirmwareSent", counts.sent, 32);
-    setProperty("MtkAwdlTxFirmwareFailed", counts.failed, 32);
-    setProperty("MtkAwdlTxFirmwareServiceSent", counts.serviceSent, 32);
-    setProperty("MtkAwdlTxFirmwareServiceFailed", counts.serviceFailed, 32);
-    setProperty("MtkAwdlTxFirmwareLastStatus", counts.lastStatus, 32);
-    setProperty("MtkAwdlWindowAirDropPTRFirmwareSent", counts.verifiedServiceSent - peerFirmwareBaseline, 32);
-    setProperty("MtkAwdlWindowCompletionLastUS", counts.verifiedCompletionLastUS, 32);
-    setProperty("MtkAwdlWindowCompletionMaxUS", counts.verifiedCompletionMaxUS, 32);
-    setProperty("MtkAwdlIPv6FirmwareSent", counts.dataSent, 32);
-    setProperty("MtkAwdlIPv6UnicastFirmwareSent", counts.unicastReportedSent, 32);
-    setProperty("MtkAwdlIPv6UnicastFirmwareFailed", counts.unicastReportedFailed, 32);
-    setProperty("MtkAwdlIPv6UnicastLastStatus", counts.unicastLastFailStatus, 32);
-    setProperty("MtkAwdlPeerTxSampleRequests", counts.peerTxSampleRequests, 32);
-    setProperty("MtkAwdlPeerTxRawTxs", counts.peerTxStatus.raw, 32);
-    setProperty("MtkAwdlPeerTxRawLastWcid", counts.peerTxStatus.lastRawWcid, 32);
-    setProperty("MtkAwdlPeerTxRawLastPid", counts.peerTxStatus.lastRawPid, 32);
-    setProperty("MtkAwdlPeerAggTxSent", counts.peerAggTxSent, 32);
-    if (counts.secondAggTxSent != lastCompletions.secondAggTxSent)
-        setProperty("MtkAwdlSecondAggTxSent", counts.secondAggTxSent, 32);
-    setProperty("MtkAwdlPeerAggTxFailed", counts.peerAggTxFailed, 32);
-    setProperty("MtkAwdlPeerAggTxAway", counts.peerAggTxAway, 32);
-    setProperty("MtkAwdlPeerAggTxHome", counts.peerAggTxHome, 32);
-    setProperty("MtkAwdlPeerNonAggTxSent", counts.peerNonAggTxSent, 32);
-    setProperty("MtkAwdlPeerNonAggTxFailed", counts.peerNonAggTxFailed, 32);
-    setProperty("MtkAwdlPeerAggLastStatus", counts.peerAggLastStatus, 32);
-    setProperty("MtkAwdlBgScanDeferred", counts.bgScanDeferred, 32);
-    setProperty("MtkAwdlBssHeReady", counts.bssHeReady);
-    setProperty("MtkAwdlPeerHeSeen", counts.peerHeSeen);
-    setProperty("MtkAwdlPeerHeActive", counts.peerHeActive);
-    setProperty("MtkAwdlPeerWtblProfile", counts.peerWtblProfile, 32);
-    setProperty("MtkAwdlPeerMaxBw", counts.peerMaxBw, 32);
-    setProperty("MtkAwdlPeerCapMask", counts.peerCapMask, 32);
-    setProperty("MtkAwdlPeerMatchingSco", counts.peerMatchingSco);
-    setProperty("MtkAwdlPeerTwoStage", counts.peerTwoStage);
-    setProperty("MtkAwdlPeerBssConnected", counts.peerBssConnected);
-    setProperty("MtkAwdlPeerApRole", counts.peerApRole);
-    setProperty("MtkAwdlPeerRaFixed", counts.peerRaFixed, 32);
-    setProperty("MtkAwdlPeerRaFixedStatus", UInt64(counts.peerRaFixedStatus), 64);
-    setProperty("MtkAwdlPeerTuneGeneration", counts.peerTuneGen, 32);
-    setProperty("MtkAwdlPeerBaRxRejectFilter", counts.peerBaRxRejectFilter, 32);
-    setProperty("MtkAwdlPeerBaRxRejectResponder", counts.peerBaRxRejectResponder, 32);
-    setProperty("MtkAwdlPeerBaRxAwayDeclines", counts.peerBaRxAwayDeclines, 32);
-    setProperty("MtkAwdlOffchanRxBa", counts.offchanRxBa);
-    setProperty("MtkAwdlOffchanNormalSwitch", counts.offchanNormalSwitch);
-    setProperty("MtkAwdlPeerReorderDrops", counts.peerReorderDrops, 32);
-    setProperty("MtkAwdlPeerReorderTimeouts", counts.peerReorderTimeouts, 32);
-    {
+    updateCompletions(controller, counts);
+}
+
+void MtkAWDLInterface::updateCompletions(AirportItlwm *controller,
+                                         const MtkAwdl::AnnouncementCompletions &counts, bool initial)
+{
+    using Snapshot = MtkAwdl::AnnouncementCompletions;
+    const auto &previous = lastCompletions;
+    const bool regChanged = counts.ch149Allowed != previous.ch149Allowed ||
+        counts.ch44Allowed != previous.ch44Allowed || counts.ch6Allowed != previous.ch6Allowed;
+    const bool residencyChanged = counts.residentBinding != previous.residentBinding ||
+        counts.resident14 != previous.resident14 ||
+        counts.resident13 != previous.resident13;
+    const bool secondChanged = counts.dualWcid != previous.dualWcid ||
+        counts.concurrentWcid != previous.concurrentWcid ||
+        counts.splitBinding != previous.splitBinding ||
+        counts.splitPrimary != previous.splitPrimary || counts.splitSecond != previous.splitSecond ||
+        counts.ordinaryAdds != previous.ordinaryAdds ||
+        !counts.second.sameState(previous.second) || counts.secondAdds != previous.secondAdds ||
+        counts.secondRemoves != previous.secondRemoves || counts.secondErrors != previous.secondErrors;
+
+    // Keep each property and its change check together. RX progress is frequent
+    // and does not require publishing an entire station snapshot.
+    auto number = [&](const char *key, auto member, unsigned bits = 32) {
+        if (initial || counts.*member != previous.*member)
+            setProperty(key, UInt64(counts.*member), bits);
+    };
+    auto flag = [&](const char *key, bool Snapshot::*member) {
+        if (initial || counts.*member != previous.*member)
+            setProperty(key, counts.*member);
+    };
+    auto txNumber = [&](const char *key, auto member) {
+        if (initial || counts.peerTxStatus.*member != previous.peerTxStatus.*member)
+            setProperty(key, counts.peerTxStatus.*member, 32);
+    };
+    number("MtkAwdlStandaloneChannel", &Snapshot::standaloneChannel);
+    number("MtkAwdlTxFirmwareSent", &Snapshot::sent);
+    number("MtkAwdlTxFirmwareFailed", &Snapshot::failed);
+    number("MtkAwdlTxFirmwareServiceSent", &Snapshot::serviceSent);
+    number("MtkAwdlTxFirmwareServiceFailed", &Snapshot::serviceFailed);
+    number("MtkAwdlTxFirmwareLastStatus", &Snapshot::lastStatus);
+    if (initial || counts.verifiedServiceSent != previous.verifiedServiceSent)
+        setProperty("MtkAwdlWindowAirDropPTRFirmwareSent", counts.verifiedServiceSent - peerFirmwareBaseline, 32);
+    number("MtkAwdlWindowCompletionLastUS", &Snapshot::verifiedCompletionLastUS);
+    number("MtkAwdlWindowCompletionMaxUS", &Snapshot::verifiedCompletionMaxUS);
+    number("MtkAwdlIPv6FirmwareSent", &Snapshot::dataSent);
+    number("MtkAwdlIPv6UnicastFirmwareSent", &Snapshot::unicastReportedSent);
+    number("MtkAwdlIPv6UnicastFirmwareFailed", &Snapshot::unicastReportedFailed);
+    number("MtkAwdlIPv6UnicastLastStatus", &Snapshot::unicastLastFailStatus);
+    number("MtkAwdlPeerTxSampleRequests", &Snapshot::peerTxSampleRequests);
+    txNumber("MtkAwdlPeerTxRawTxs", &MtkAwdl::PeerTxStatus::raw);
+    txNumber("MtkAwdlPeerTxRawLastWcid", &MtkAwdl::PeerTxStatus::lastRawWcid);
+    txNumber("MtkAwdlPeerTxRawLastPid", &MtkAwdl::PeerTxStatus::lastRawPid);
+    number("MtkAwdlPeerAggTxSent", &Snapshot::peerAggTxSent);
+    number("MtkAwdlSecondAggTxSent", &Snapshot::secondAggTxSent);
+    number("MtkAwdlPeerAggTxFailed", &Snapshot::peerAggTxFailed);
+    number("MtkAwdlPeerAggTxAway", &Snapshot::peerAggTxAway);
+    number("MtkAwdlPeerAggTxHome", &Snapshot::peerAggTxHome);
+    number("MtkAwdlPeerNonAggTxSent", &Snapshot::peerNonAggTxSent);
+    number("MtkAwdlPeerNonAggTxFailed", &Snapshot::peerNonAggTxFailed);
+    number("MtkAwdlPeerAggLastStatus", &Snapshot::peerAggLastStatus);
+    number("MtkAwdlBgScanDeferred", &Snapshot::bgScanDeferred);
+    flag("MtkAwdlBssHeReady", &Snapshot::bssHeReady);
+    flag("MtkAwdlPeerHeSeen", &Snapshot::peerHeSeen);
+    flag("MtkAwdlPeerHeActive", &Snapshot::peerHeActive);
+    number("MtkAwdlPeerWtblProfile", &Snapshot::peerWtblProfile);
+    number("MtkAwdlPeerMaxBw", &Snapshot::peerMaxBw);
+    number("MtkAwdlPeerCapMask", &Snapshot::peerCapMask);
+    flag("MtkAwdlPeerMatchingSco", &Snapshot::peerMatchingSco);
+    flag("MtkAwdlPeerTwoStage", &Snapshot::peerTwoStage);
+    flag("MtkAwdlPeerBssConnected", &Snapshot::peerBssConnected);
+    flag("MtkAwdlPeerApRole", &Snapshot::peerApRole);
+    number("MtkAwdlPeerRaFixed", &Snapshot::peerRaFixed);
+    number("MtkAwdlPeerRaFixedStatus", &Snapshot::peerRaFixedStatus, 64);
+    number("MtkAwdlPeerTuneGeneration", &Snapshot::peerTuneGen);
+    number("MtkAwdlPeerBaRxRejectFilter", &Snapshot::peerBaRxRejectFilter);
+    number("MtkAwdlPeerBaRxRejectResponder", &Snapshot::peerBaRxRejectResponder);
+    number("MtkAwdlPeerBaRxAwayDeclines", &Snapshot::peerBaRxAwayDeclines);
+    flag("MtkAwdlOffchanRxBa", &Snapshot::offchanRxBa);
+    flag("MtkAwdlOffchanNormalSwitch", &Snapshot::offchanNormalSwitch);
+    number("MtkAwdlPeerReorderDrops", &Snapshot::peerReorderDrops);
+    number("MtkAwdlPeerReorderTimeouts", &Snapshot::peerReorderTimeouts);
+    if (initial || !(counts.rxBaDiag == previous.rxBaDiag)) {
         char rxBaSummary[320];
         const auto &d = counts.rxBaDiag;
         snprintf(rxBaSummary, sizeof(rxBaSummary),
@@ -2426,16 +2355,17 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
             unsigned(d.second7Head), unsigned(d.second7Queued));
         setProperty("MtkAwdlRxBaStats", rxBaSummary);
     }
-    if (counts.baTrace.gen != lastCompletions.baTrace.gen || !lastCompletions.baTrace.gen)
+    if (initial || !(counts.baTrace == previous.baTrace))
         setProperty("MtkAwdlBaTrace", counts.baTrace.text);
-    setProperty("MtkAwdlIPv6FirmwareFailed", counts.dataFailed, 32);
-    setProperty("MtkAwdlTxRateIdx", counts.txRateIdx, 32);
-    setProperty("MtkAwdlPeerWcid", counts.peerWcid, 32);
-    setProperty("MtkAwdlPeerWcidActive", counts.peerWcidActive);
-    setProperty("MtkAwdlPeerChannel", counts.peerChannel, 32);
-    setProperty("MtkAwdlPeerWcidErrors", counts.peerWcidErrors, 32);
-    setProperty("MtkAwdlPeerWcidEvicts", counts.peerWcidEvicts, 32);
-    {
+    number("MtkAwdlIPv6FirmwareFailed", &Snapshot::dataFailed);
+    number("MtkAwdlTxRateIdx", &Snapshot::txRateIdx);
+    number("MtkAwdlPeerWcid", &Snapshot::peerWcid);
+    flag("MtkAwdlPeerWcidActive", &Snapshot::peerWcidActive);
+    number("MtkAwdlPeerChannel", &Snapshot::peerChannel);
+    number("MtkAwdlPeerWcidErrors", &Snapshot::peerWcidErrors);
+    number("MtkAwdlPeerWcidEvicts", &Snapshot::peerWcidEvicts);
+    if (initial || counts.peerWcidActive != previous.peerWcidActive ||
+        (counts.peerWcidActive && memcmp(counts.peerMac, previous.peerMac, sizeof(counts.peerMac)))) {
         char peerMacStr[24];
         if (counts.peerWcidActive) {
             snprintf(peerMacStr, sizeof(peerMacStr), "%02x:%02x:%02x:%02x:%02x:%02x",
@@ -2446,10 +2376,10 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
             setProperty("MtkAwdlPeerWcidMac", "none");
         }
     }
-    setProperty("MtkAwdlPeerWcidLastError", UInt64(counts.peerWcidLastError), 64);
-    setProperty("MtkAwdlPeerWcidFailStep", counts.peerWcidFailStep, 32);
+    number("MtkAwdlPeerWcidLastError", &Snapshot::peerWcidLastError, 64);
+    number("MtkAwdlPeerWcidFailStep", &Snapshot::peerWcidFailStep);
     static const char *const baStates[] = {"idle", "requested", "active", "failed", "disabled"};
-    if (residencyChanged || !lastCompletions.peerWcid) {
+    if (initial || residencyChanged) {
         char status[128];
         const auto &a = counts.resident14, &b = counts.resident13;
         snprintf(status, sizeof(status), "gen14=%u ch14=%u rx14=0x%x gen13=%u ch13=%u rx13=0x%x pair=%u",
@@ -2457,7 +2387,7 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
             b.generation, unsigned(b.channel), unsigned(b.rxMask), counts.residentBinding);
         setProperty("MtkAwdlResidency", status);
     }
-    if (secondChanged || !lastCompletions.peerWcid) {
+    if (initial || secondChanged) {
         const auto &s = counts.second;
         char status[320];
         snprintf(status, sizeof(status),
@@ -2469,39 +2399,47 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
             unsigned(counts.concurrentWcid), counts.ordinaryAdds, counts.splitBinding, counts.splitPrimary, counts.splitSecond);
         setProperty("MtkAwdlDualWcid", status);
     }
-    setProperty("MtkAwdlPeerBaState", baStates[unsigned(counts.peerBaState)]);
-    setProperty("MtkAwdlPeerBaWinSize", counts.peerBaWinSize, 32);
-    setProperty("MtkAwdlPeerTxAmsdu", counts.peerTxAmsdu);
-    setProperty("MtkAwdlPeerBaAmsdu", counts.peerBaAmsdu);
-    setProperty("MtkAwdlPeerBaReqSent", counts.peerBaReqSent, 32);
-    setProperty("MtkAwdlPeerBaReqAcked", counts.peerBaReqAcked, 32);
-    setProperty("MtkAwdlPeerBaReqFailed", counts.peerBaReqFailed, 32);
-    setProperty("MtkAwdlPeerBaRxAny", counts.peerBaRxAny, 32);
-    setProperty("MtkAwdlPeerBaRxRespSent", counts.peerBaRxRespSent, 32);
-    setProperty("MtkAwdlPeerBaRxRespAcked", counts.peerBaRxRespAcked, 32);
-    setProperty("MtkAwdlPeerBaRxRespFailed", counts.peerBaRxRespFailed, 32);
-    setProperty("MtkAwdlPeerBaRxReq", counts.peerBaRxReq, 32);
-    setProperty("MtkAwdlPeerTxSampleBw", counts.peerTxStatus.bw, 32);
-    setProperty("MtkAwdlPeerTxSampleRate", counts.peerTxStatus.rate, 32);
-    setProperty("MtkAwdlPeerTxBaErrorSamples", counts.peerTxStatus.baErrors, 32);
-    setProperty("MtkAwdlPeerTxAmpduSamples", counts.peerTxStatus.ampdu, 32);
-    setProperty("MtkAwdlPeerTxSamples", counts.peerTxStatus.samples, 32);
-    setProperty("MtkAwdlPeerFixedBa", counts.peerFixedBa);
-    setProperty("MtkAwdlPeerRxBaEnabled", counts.peerRxBaEnabled);
-    setProperty("MtkAwdlPeerBaRxTidMask", counts.peerBaRxTidMask, 32);
-    setProperty("MtkAwdlPeerBaRxActiveTidMask", counts.peerBaRxActiveTidMask, 32);
-    setProperty("MtkAwdlPeerBaRxReconfigs", counts.peerBaRxReconfigs, 32);
-    setProperty("MtkAwdlPeerBaRxOtherTid", counts.peerBaRxOtherTid, 32);
-    setProperty("MtkAwdlPeerBw", counts.peerBw, 32);
-    setProperty("MtkAwdlPeerBaRxRejected", counts.peerBaRxRejected, 32);
-    setProperty("MtkAwdlPeerBaRxLastStatus", counts.peerBaRxLastStatus, 32);
-    setProperty("MtkAwdlPeerBaRespOk", counts.peerBaRespOk, 32);
-    setProperty("MtkAwdlPeerBaDelba", counts.peerBaDelba, 32);
-    setProperty("MtkAwdlPeerBaErrors", counts.peerBaErrors, 32);
-    setProperty("MtkAwdlPeerBaLastError", UInt64(counts.peerBaLastError), 64);
-    if (!lastCompletions.serviceSent && counts.serviceSent)
+    if (initial || counts.peerBaState != previous.peerBaState)
+        setProperty("MtkAwdlPeerBaState", baStates[unsigned(counts.peerBaState)]);
+    number("MtkAwdlPeerBaWinSize", &Snapshot::peerBaWinSize);
+    flag("MtkAwdlPeerTxAmsdu", &Snapshot::peerTxAmsdu);
+    flag("MtkAwdlPeerBaAmsdu", &Snapshot::peerBaAmsdu);
+    number("MtkAwdlPeerBaReqSent", &Snapshot::peerBaReqSent);
+    number("MtkAwdlPeerBaReqAcked", &Snapshot::peerBaReqAcked);
+    number("MtkAwdlPeerBaReqFailed", &Snapshot::peerBaReqFailed);
+    number("MtkAwdlPeerBaRxAny", &Snapshot::peerBaRxAny);
+    number("MtkAwdlPeerBaRxRespSent", &Snapshot::peerBaRxRespSent);
+    number("MtkAwdlPeerBaRxRespAcked", &Snapshot::peerBaRxRespAcked);
+    number("MtkAwdlPeerBaRxRespFailed", &Snapshot::peerBaRxRespFailed);
+    number("MtkAwdlPeerBaRxReq", &Snapshot::peerBaRxReq);
+    txNumber("MtkAwdlPeerTxSampleBw", &MtkAwdl::PeerTxStatus::bw);
+    txNumber("MtkAwdlPeerTxSampleRate", &MtkAwdl::PeerTxStatus::rate);
+    txNumber("MtkAwdlPeerTxBaErrorSamples", &MtkAwdl::PeerTxStatus::baErrors);
+    txNumber("MtkAwdlPeerTxAmpduSamples", &MtkAwdl::PeerTxStatus::ampdu);
+    txNumber("MtkAwdlPeerTxSamples", &MtkAwdl::PeerTxStatus::samples);
+    flag("MtkAwdlPeerFixedBa", &Snapshot::peerFixedBa);
+    flag("MtkAwdlPeerRxBaEnabled", &Snapshot::peerRxBaEnabled);
+    number("MtkAwdlPeerBaRxTidMask", &Snapshot::peerBaRxTidMask);
+    number("MtkAwdlPeerBaRxActiveTidMask", &Snapshot::peerBaRxActiveTidMask);
+    number("MtkAwdlPeerBaRxReconfigs", &Snapshot::peerBaRxReconfigs);
+    number("MtkAwdlPeerBaRxOtherTid", &Snapshot::peerBaRxOtherTid);
+    number("MtkAwdlPeerBw", &Snapshot::peerBw);
+    number("MtkAwdlPeerBaRxRejected", &Snapshot::peerBaRxRejected);
+    number("MtkAwdlPeerBaRxLastStatus", &Snapshot::peerBaRxLastStatus);
+    number("MtkAwdlPeerBaRespOk", &Snapshot::peerBaRespOk);
+    number("MtkAwdlPeerBaDelba", &Snapshot::peerBaDelba);
+    number("MtkAwdlPeerBaErrors", &Snapshot::peerBaErrors);
+    number("MtkAwdlPeerBaLastError", &Snapshot::peerBaLastError, 64);
+    if (!previous.serviceSent && counts.serviceSent)
         IOLog("MTK AWDL: firmware reported first service announcement sent\n");
+
+    if (initial) return;
+
+    // Busy state, LLW bindings and ACK timestamps may change without any
+    // visible counter advancing. Replan against the complete new snapshot.
     lastCompletions = counts;
+    if (regChanged)
+        serviceVisitPlan(controller);
 }
 
 void MtkAWDLInterface::syncHardwareMac(AirportItlwm *controller)
@@ -4578,7 +4516,6 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     setProperty("MtkAwdlTargetSchedules", UInt64(0), 32);
     setProperty("MtkAwdlMIServiceRecordStatus", "waiting for native template");
     setProperty("MtkAwdlInfraChannel", UInt64(0), 32);
-    setProperty("MtkAwdlStandaloneChannel", UInt64(0), 32);
     setProperty("MtkAwdlActiveChannel", UInt64(0), 32);
     setProperty("MtkAwdlRadioSyncActive", false);
     setProperty("MtkAwdlNativeKeepalives", UInt64(0), 32);
@@ -4588,52 +4525,8 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     setProperty("MtkAwdlMIAccepted", UInt64(0), 32);
     setProperty("MtkAwdlMIServicesReceived", UInt64(0), 64);
     setProperty("MtkAwdlWindowSeqPreserved", UInt64(0), 32);
-    setProperty("MtkAwdlIPv6UnicastFirmwareFailed", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWcid", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWcidActive", false);
-    setProperty("MtkAwdlPeerWcidErrors", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWcidEvicts", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWcidMac", "none");
-    setProperty("MtkAwdlPeerWcidLastError", UInt64(0), 64);
-    setProperty("MtkAwdlPeerWcidFailStep", UInt64(0), 32);
-    setProperty("MtkAwdlPeerAggTxSent", UInt64(0), 32);
-    setProperty("MtkAwdlSecondAggTxSent", UInt64(0), 32);
-    setProperty("MtkAwdlPeerAggTxFailed", UInt64(0), 32);
-    setProperty("MtkAwdlPeerAggLastStatus", UInt64(0), 32);
-    setProperty("MtkAwdlBgScanDeferred", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWtblProfile", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxRejectFilter", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxRejectResponder", UInt64(0), 32);
     setProperty("MtkAwdlPsfSent", UInt64(0), 32);
     setProperty("MtkAwdlMiSent", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxRawTxs", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxRawLastWcid", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxRawLastPid", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaState", "idle");
-    setProperty("MtkAwdlPeerBaWinSize", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaReqSent", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaReqAcked", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaReqFailed", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxAny", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxRespSent", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxReq", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxSampleBw", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxSampleRate", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxBaErrorSamples", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxAmpduSamples", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxSamples", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBw", UInt64(20), 32);
-    setProperty("MtkAwdlPeerBaRxRejected", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxLastStatus", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRespOk", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaDelba", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaErrors", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaLastError", UInt64(0), 64);
-    setProperty("MtkAwdlTxFirmwareSent", UInt64(0), 32);
-    setProperty("MtkAwdlTxFirmwareFailed", UInt64(0), 32);
-    setProperty("MtkAwdlTxFirmwareServiceSent", UInt64(0), 32);
-    setProperty("MtkAwdlTxFirmwareServiceFailed", UInt64(0), 32);
-    setProperty("MtkAwdlWindowAirDropPTRFirmwareSent", UInt64(0), 32);
     int enabled = 0;
     if (PE_parse_boot_argn("-mtkllw", &enabled, sizeof(enabled))) {
         char build[32] = {};
@@ -4755,11 +4648,8 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
 
     if (auto *airport = OSDynamicCast(AirportItlwm, controller)) {
         airport->readAwdlAnnouncementCompletions(lastCompletions);
-        setProperty("MtkAwdlBssHeReady", lastCompletions.bssHeReady);
-        setProperty("MtkAwdlPeerHeSeen", lastCompletions.peerHeSeen);
-        setProperty("MtkAwdlPeerHeActive", lastCompletions.peerHeActive);
-        setProperty("MtkAwdlPeerWtblProfile", lastCompletions.peerWtblProfile, 32);
         peerFirmwareBaseline = lastCompletions.verifiedServiceSent;
+        updateCompletions(airport, lastCompletions, true);
     }
     setRunningState(false);
     setProperty("MtkAwdlOffchanTxHeld", offchanTxHeld, 32);

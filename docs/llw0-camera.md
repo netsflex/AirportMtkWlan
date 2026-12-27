@@ -90,6 +90,10 @@ During the handoff the radio must report no installed LLW generation before the 
 
 An IPv6 TCP data segment below 1,024 bytes on TID 6 identifies one incoming flow for up to 1.5 seconds. Only another small data segment on that flow renews the interval. Larger segments on that connection share a 16 KiB burst allowance across both channels, replenished over eight 65,536 µs slots. Exceeding it restores the usual bulk hold. Large packets from another flow and outbound bulk ACK evidence retain their original protection. Dual-station selection still sees every large packet.
 
+When there is no shared home slot, the MT7922 scheduler can divide a dense single-peer cycle into three visits. This requires an established interactive flow, 15 of 16 entries on channel 149 and the same channel 6 gap in both schedules. It excludes home channel 6, an installed secondary, pending service work and recent bulk traffic. Each planned return reserves 60 ms at home plus a 9 ms return margin. The radio rechecks infrastructure demand and power-save readiness before leaving.
+
+TLV 18 omits the entry containing the midpoint of each home stay. This advertises unavailability on the visit channel without granting home TX. In `MtkAwdlOffchanStats`, compare `soloGen` and `soloBreaks` for the plan with the change in `soloVisits` for actual visits.
+
 ### Following a resident peer from 2.4 GHz
 
 With concurrent WCIDs and normal channel switching enabled on MT7922, a 2.4 GHz home session can use the following opportunities. The counters in `MtkAwdlOffchanStats` count entries into the away phase. They do not measure packet delivery.
