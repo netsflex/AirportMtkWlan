@@ -304,6 +304,8 @@ struct MwxVisitRadio {
             }
         }
 #endif
+        if (err == ETIMEDOUT && !sc->sc_offchan_pm_done && !sc->sc_offchan.cancelled)
+            sc->sc_pm_trace.timeout(sc->sc_offchan_pm_index, now());
         sc->sc_offchan_pm_index = 0;
         return err;
     }

@@ -213,7 +213,7 @@ static inline void m_freem(mbuf *m) {
 #define MBUF_LIST_INITIALIZER() {}
 
 struct mt76_txwi { uint32_t w[8]; };
-struct mwx_txwi { mt76_txwi *mt_desc = nullptr; uint32_t mt_addr = 0; };
+struct mwx_txwi { mt76_txwi *mt_desc = nullptr; uint32_t mt_addr = 0, mt_idx = 0; uint8_t mt_pm_tag = 0; };
 struct dmamap_t { size_t dm_mapsize = 0; };
 struct mwx_queue_data { mbuf *md_mbuf = nullptr; mwx_txwi *md_txwi = nullptr; dmamap_t *md_map = nullptr;
     unsigned long long md_paddr = 0; void *md_va = nullptr; };
@@ -301,8 +301,17 @@ struct ieee80211com {
 };
 struct mwx_vif { uint8_t idx = 0, wmm_idx = 0; };
 #include "MtkMwxOffchannel.hpp"
+#include <HAL/MtkAwdlRxBaTrace.hpp>
+#include <HAL/MtkAwdlBa.hpp>
+// RXD_FIELDS
+#include "MtkMwxRxTrace.hpp"
+#include "MtkMwxPmTrace.hpp"
 using MwxOffchannel::Phase;
 struct mwx_softc {
+    MtkAwdl::RxBaTrace sc_tid7{};
+    MwxLLWIngress sc_llw_ingress{};
+    MwxPmTrace sc_pm_trace{};
+    bool sc_offchan_tag_pm = false;
     MwxOffchannel::State sc_offchan{};
     uint8_t sc_awdl_tx_channel = 0, sc_awdl_mac[6]{};
     bool sc_offchan_bgscan = false;
@@ -985,6 +994,9 @@ int main() {
 '''
 
 out = Path(__file__).resolve().parent
+regs = (root / "SimpleMtkWlan/hal_mwx/if_mwxreg.h").read_text()
+harness = harness.replace("// RXD_FIELDS", "\n".join(
+    line for line in regs.splitlines() if re.match(r"#define\s+MT_RXD[1-4]_NORMAL_\w+\s+", line)))
 cpp = out / "test-perf-fixes.cpp"
 exe = out / "test-perf-fixes"
 cpp.write_text("\n".join([

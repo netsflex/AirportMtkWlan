@@ -2,8 +2,10 @@
 
 The Tahoe AWDL build collects receive timing on MT7922 with
 `-mtkllw amtk_llw_timing=1`. Omit `amtk_llw_timing=1` for normal use.
-TID 7 receive handoff runs independently of this diagnostic.
-The negotiated Block Ack (BA) window size and gap timeout are unchanged.
+Enabling this diagnostic leaves the negotiated Block Ack (BA) window
+and receive behavior unchanged. Bound LLW TID 7 frames use
+[arrival-based expiry](llw0-camera.md#experimental-dual-wcid-on-mt7922)
+even with timing collection disabled.
 No capture process is required. Start the microphone, allow a few seconds
 for publication and run `sh tools/llw-rx-timing.sh` from the checkout.
 

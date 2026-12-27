@@ -848,6 +848,14 @@ struct Slot {
         return active && last && now >= last && now - last < lifetime;
     }
 
+    // Local teardown can leave the sender aggregating. Keep the binding
+    // and BSSID convention only, never the old sequence window.
+    void rememberRx7() {
+        const auto &rx = rxBa[7];
+        if (active && visitGeneration && rx.active && !rx.stopping)
+            retiredRx7 = {visitGeneration, rx.pendingRequest.peerBssid};
+    }
+
     void stopRxBa() {
         llwRx.reset();
         for (auto &session : rxBa)

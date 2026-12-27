@@ -262,6 +262,36 @@ struct RxReorder {
         window = newWindow;
     }
 
+    // A buffered MPDU witnesses every hole before its SN. Once its own
+    // deadline passes, those holes can no longer delay it. A later hole
+    // with only fresh frames behind it keeps its full recovery budget.
+    template <typename Deliver>
+    unsigned expireByAge(uint64_t now, Deliver deliver) {
+        if (!queued) return 0;
+        unsigned seen = 0, holes = 0, expired = 0, through = 0;
+        bool missing = false;
+        for (unsigned i = 0; i < baWindow && seen < queued; ++i) {
+            const auto &entry = frames[(head + i) % baWindow];
+            if (!entry) {
+                if (!missing) ++holes;
+                missing = true;
+                continue;
+            }
+            ++seen;
+            missing = false;
+            if (now >= entry.rxTimeUS && now - entry.rxTimeUS >= gapTimeoutUS) {
+                through = i + 1;
+                expired = holes;
+            }
+        }
+        if (through) {
+            advance((head + through) & 0xfff, deliver);
+            gapSince = 0;
+            contiguous(now, deliver);
+        }
+        return expired;
+    }
+
     template <typename Deliver>
     bool expire(uint64_t now, Deliver deliver) {
         if (!gapSince || now < gapSince || now - gapSince < gapTimeoutUS)

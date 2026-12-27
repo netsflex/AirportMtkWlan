@@ -134,7 +134,9 @@ In dual mode 2 with normal switching and a 2.4 GHz association, a short return h
 
 An active TID 7 receive agreement on WCID 13 uses one sequence space across the home and installed visit channels. A matching transmitter and LLW binding generation let local QoS frames, complete A-MSDUs and compressed BARs advance that window even when their descriptors arrive during a retune or after the visit ends. This receive path cannot request a station change or grant transmit time. A peer DELBA still closes the agreement.
 
-When local removal interrupts an active TID 7 agreement, the replacement station can ask the same bound peer to renegotiate. A burst of eight eligible frames or a Block Ack Request (BAR) can trigger a rate-limited recipient DELBA during a permitted visit. A BAR is also sufficient evidence on a fresh binding. Direct delivery continues until a new ADDBA exchange establishes the receive window. The driver never copies the old sequence window into a new station.
+On MT7922, either station can use arrival-based expiry for the current LLW transmitter's active TID 7 agreement. At each expiry check the driver advances through the furthest buffered MPDU that has waited at least 150 ms, then releases any contiguous frames. A gap with only younger frames behind it keeps its recovery time. Retuning does not restart the wait. The poll interval can add latency beyond 150 ms. Other traffic keeps the existing gap timer.
+
+If the driver removes the companion station or locally resets an active TID 7 agreement after a sequence mismatch, it retains the binding generation and BSSID convention for recovery. A burst of eight eligible frames from that binding or a Block Ack Request (BAR) can trigger a rate-limited recipient DELBA during a permitted visit. A peer DELBA clears the burst-based recovery state. A BAR is sufficient evidence even on a fresh binding. Direct delivery continues until a new ADDBA exchange establishes the receive window. The driver never copies the old sequence window into a new station.
 
 A recent aggregated transmission acknowledged on the 2.4 GHz primary protects an active home transfer during short 5 GHz visits. Once the evidence on the installed channel expires, a request on the other band can move the station. The worker rechecks the owner, station generation, radio visit and traffic before replacing it.
 
@@ -206,6 +208,12 @@ Discovery sweeps, standalone operation, same-band visits and MT7921 use the orig
 | `MtkLLWBa7` | `state` and `run` describe primary TX negotiation. `sent`, `active` and `agg` accumulate requests, activations and BA-enabled submissions across stations. Compare deltas within one session. |
 
 Firmware completions and the shared reorder drop count cannot establish per-peer delivery. Check the application separately.
+
+Run `python3 tools/awdl-tid6.py --llw --events --seconds 60` to correlate TID 6, TID 7, RX descriptors and PM=1 completions on the same driver clock. Each source has independent ring cursors. Check `overwritten` before inferring a missing event.
+
+- `MtkLLWRxStages` observes readable TID 7 QoS headers from the bound sender before RX parsing. A split aggregate may produce several descriptors for one reorder entry. Truncated and header-translated frames are excluded. This trace cannot distinguish loss over the air from filtering before DMA.
+- `MtkLLWTid7Wcid14` and `MtkLLWTid7Wcid13` count expiry passes that advanced the window (`agePolls`), disjoint gaps retired (`ageHoles`) and sequence numbers skipped by expiry, slides or BARs (`timeoutSN`, `slideSN`, `barSN`). Compare `released` with `llwAccepted`, which counts a released MPDU once if any subframe reached the LLW queue. `over160ms` and `over250ms` measure the wait through reorder release.
+- `MtkAwdlPmLate` tracks PM=1 tokens through timeout and later TX_FREE. `lateOK` and `lateFail` classify the reported status as zero or nonzero. They cannot establish when the AP received the frame. `dmaUS` records host observation of descriptor reclaim and `intrUS` the last observed interrupt handler entry during the request. Neither is a hardware timestamp. `pmReclaim` means the token was released without a matching completion. Trace overflow leaves the handshake unchanged.
 
 ### Single-station baseline
 

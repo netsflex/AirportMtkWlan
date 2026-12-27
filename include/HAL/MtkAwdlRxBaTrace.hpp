@@ -6,10 +6,11 @@ namespace MtkAwdl {
 
 // Workloop-owned history. RX and radio callbacks only append fixed-size records.
 // The gated health poll copies the snapshot to IORegistry, never an mbuf or address.
-struct Tid6Trace {
+struct RxBaTrace {
     static constexpr unsigned events = 512, transitions = 128;
     static constexpr uint16_t unknown = 0xffff;
-    enum Flag : uint8_t { Retry = 1, Slide = 2, Aggregate = 4, Unselected = 8 };
+    enum Flag : uint8_t { Retry = 1, Slide = 2, Aggregate = 4, Unselected = 8,
+                          ByAge = 16, NoLlwEnqueue = 32 };
 
     struct Event {
         uint64_t timeUS, firstReleaseUS;
@@ -80,6 +81,20 @@ struct Tid6Trace {
 
     bool enabled;
     uint64_t published, publishedRadio, tailUntilUS;
+
+    // Keep loss and latency totals independent of ring turnover. A timeout
+    // can now retire multiple holes, while one hole can span multiple SNs.
+    struct Totals {
+        uint32_t slideSN, barSN, timeoutSN, agePolls, ageHoles, llwAccepted, over160ms, over250ms;
+
+        void record(const Event &e) {
+            const unsigned distance = (e.next - e.head) & 4095;
+            const unsigned skipped = distance > e.released ? distance - e.released : 0;
+            if (e.kind == 'T') timeoutSN += skipped;
+            else if (e.kind == 'R') barSN += skipped;
+            else if (e.flags & Slide) slideSN += skipped;
+        }
+    } totals[2];
 
     template <class State>
     void radio(uint64_t now, const State &s) {

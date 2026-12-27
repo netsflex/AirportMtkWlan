@@ -31,7 +31,7 @@ body = r"""
 using MwxOffchannel::Phase;
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkLLWRxTiming.hpp>
-#include <HAL/MtkAwdlTid6Trace.hpp>
+#include <HAL/MtkAwdlRxBaTrace.hpp>
 
 using namespace MwxAwdlPeer;
 
@@ -148,7 +148,7 @@ struct mwx_softc {
     MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<mbuf_t>> sc_awdl_reorder[rxBaTids], sc_awdl_second_reorder[rxBaTids];
     MtkAwdl::AnnouncementCompletions sc_awdl_completions;
     MtkAwdl::LLWRxTiming sc_llw_timing{};
-    MtkAwdl::Tid6Trace sc_tid6{};
+    MtkAwdl::RxBaTrace sc_tid6{}, sc_tid7{};
     struct {
         mbuf_t head, tail;
         uint8_t ta[6], channel, qosCtrl;
@@ -866,6 +866,51 @@ static void testBaRetryBudget()
     recovered.firmwareMayExist = false;
     assert(!recovered.canRequest(60000 + TxBa::retryUS - 1));
     assert(recovered.canRequest(60000 + TxBa::retryUS));
+}
+
+static void testLlwDeadlines()
+{
+    using Entry = MtkAwdl::ReorderEntry<unsigned>;
+    MtkAwdl::RxReorder<Entry> q{};
+    std::vector<unsigned> out, old;
+    auto deliver = [&](Entry e) { out.push_back(e.packet - 1); };
+    auto drop = [&](Entry e) { old.push_back(e.packet - 1); };
+    auto put = [&](unsigned sn, uint64_t t) {
+        q.receive({sn + 1, uint8_t(sn & 1 ? 149 : 1), t}, sn, t, deliver, drop);
+    };
+    q.resetSession(4094, 16, deliver);
+    put(4095, 1000);
+    put(1, 150000);
+    assert(!q.expireByAge(999, deliver));
+    assert(q.expireByAge(151000, deliver) == 1 && q.head == 0 && q.queued == 1);
+    assert(!q.expireByAge(299999, deliver));
+    put(0, 299999);
+    assert(!q.expireByAge(300000, deliver) && out == std::vector<unsigned>({4095,0,1}));
+    put(4094, 300001);
+    assert(old == std::vector<unsigned>({4094}));
+    // An older witness further ahead covers all holes before it, even
+    // when an intervening packet has arrived more recently.
+    put(5, 400000);
+    put(3, 500000);
+    put(6, 510000);
+    put(8, 520000);
+    assert(q.expireByAge(550000, deliver) == 2 && q.head == 7 && q.queued == 1);
+    assert(out == std::vector<unsigned>({4095,0,1,3,5,6}));
+    q.bar(8, 550001, deliver);
+    assert(!q.queued && q.head == 9 && out.back() == 8);
+    // Window advancement cannot transfer an expired deadline to a fresh packet.
+    put(11, 600000);
+    put(27, 749999);
+    assert(q.head == 12 && !q.expireByAge(750000, deliver) && out.back() == 11);
+    assert(q.expireByAge(899999, deliver) == 1 && out.back() == 27 && !q.queued);
+    for (unsigned w : {8,16,32,64}) {
+        q.resetSession(4092, w, deliver);
+        out.clear();
+        for (unsigned i = 1; i < w; i += 2) put((4092 + i) & 4095, 1000000);
+        assert(q.expireByAge(1150000, deliver) == w / 2);
+        assert(!q.queued && !q.gapSince && out.size() == w / 2);
+        for (unsigned i = 0; i < out.size(); ++i) assert(out[i] == ((4093 + 2*i) & 4095));
+    }
 }
 
 static void testRxReordering()
@@ -1795,7 +1840,7 @@ static void testDualStationRx()
                 checkBusyBaResponse(sc, second, tid, reenter);
 
     const unsigned startFreed = freed;
-    constexpr unsigned capacity = 48;
+    constexpr unsigned capacity = 96;
     uint8_t frames[capacity][48]{};
     Packet packets[capacity]{};
     unsigned used = 0;
@@ -2082,14 +2127,81 @@ static void testDualStationRx()
     data(b.mac, 4095);
     assert(qb.head == 1 && !qb.queued && !qb.gapSince && delivered == std::vector<uint16_t>({4095,0}));
     assert(qa.head == 105 && !qa.queued && a.rxBa[7].active && primaryRxvSamples == rxv);
+    // A single poll retires all overdue runs. The same queue spans both bands.
+    sc.sc_tid7.enabled = true;
+    rxBaNowUS = 1000000;
+    qb.resetSession(34, 16, [](const ReorderEntry<mbuf_t> &) { assert(false); });
+    delivered.clear();
+    for (unsigned sn : {36,40,44,46,47,48,49}) data(b.mac, sn, 0, sn & 1 ? 149 : 1);
+    assert(!mwx_awdl_expire_rx(&sc, true, 7, 1149999) && delivered.empty());
+    rxBaNowUS = 1150000;
+    assert(mwx_awdl_expire_rx(&sc, true, 7, rxBaNowUS) == 4);
+    assert(qb.head == 50 && !qb.queued && !qb.gapSince);
+    assert(delivered == std::vector<uint16_t>({36,40,44,46,47,48,49}));
+    auto &log = sc.sc_tid7.data.station[1];
+    assert(log.received == 7 && log.timeouts == 1 && log.released == 7);
+    assert(log.maxHoldUS == 150000 && log.ring[7].flags & RxBaTrace::ByAge);
+    const auto &totals = sc.sc_tid7.totals[1];
+    assert(totals.agePolls == 1 && totals.ageHoles == 4 && totals.timeoutSN == 9);
+    assert(totals.llwAccepted == 7 && !(log.ring[7].flags & RxBaTrace::NoLlwEnqueue));
+    assert(!totals.over160ms && !totals.over250ms);
+    // Filling the first gap must not expire a one-millisecond-old witness.
+    qb.resetSession(100, 16, [](const ReorderEntry<mbuf_t> &) { assert(false); });
+    delivered.clear();
+    rxBaNowUS = 2000000;
+    data(b.mac, 101);
+    rxBaNowUS += 149000;
+    data(b.mac, 103, 0, 1);
+    rxBaNowUS += 500;
+    data(b.mac, 100);
+    assert(!mwx_awdl_expire_rx(&sc, true, 7, 2150000));
+    rxBaNowUS = 2151000;
+    data(b.mac, 102);
+    assert(delivered == std::vector<uint16_t>({100,101,102,103}));
+    // A stale companion must still use legacy expiry, even for the same MAC.
+    data(b.mac, 105);
+    data(b.mac, 107);
+    ++v.llwGeneration;
+    rxBaNowUS += 150000;
+    assert(mwx_awdl_expire_rx(&sc, true, 7, rxBaNowUS) == 1);
+    assert(qb.queued == 1 && qb.head == 106 && !(log.ring[log.serial - 1].flags & RxBaTrace::ByAge));
+    --v.llwGeneration;
+    assert(mwx_awdl_expire_rx(&sc, true, 7, rxBaNowUS) == 1 && !qb.queued);
     assert(stationRequests == requests && freed - startFreed == used);
     v.llwVisit = window;
+    v.visitEnd = v.llwVisit.validUntilUS = rxBaNowUS + 65000;
     v.phase = Phase::Away;
     assert(mwx_awdl_use_second(&sc, b.mac, 149));
+    // A sequence reset can be detected while returning home. It must not
+    // transmit there or silently lose recovery on the next eligible visit.
+    txPacket.length = 0;
+    v.phase = Phase::Leaving;
+    assert(qb.head == 108 && rx7.active && !b.retiredRx7.binding);
+    for (unsigned sn : {0, 1, 2}) data(b.mac, sn);
+    assert(!rx7.active && rx7.stopping && !txPacket.length);
+    v.phase = Phase::Away;
+    mwx_awdl_rx_ba_service(&sc, secondary, 7);
+    assert(!rx7.stopping && !rx7.firmwareMayExist);
+    for (unsigned sn = 3; sn < 10; ++sn) data(b.mac, sn);
+    assert(!txPacket.length);
+    data(b.mac, 10);
+    assert(rx7.recoveryDelbas == 1 && rx7.lastRecoveryDelbaUS == rxBaNowUS);
+    assert(txPacket.length == baDelbaLength && txBytes[25] == baDelba);
+    assert(!memcmp(txBytes + 4, b.mac, 6) && a.rxBa[7].active && qa.head == 105);
+    buildBaRequest(req, b.mac, firstMac, 9, 11, false, 7);
+    assert(mwx_awdl_ba_rx(&sc, &p, 149) && rx7.pending);
+    mwx_awdl_rx_ba_service(&sc, secondary, 7);
+    assert(rx7.active && !b.retiredRx7.binding);
     assert(mwx_awdl_ba_rx(&sc, &stop, 149) && b.rxBa[7].stopping && !a.rxBa[7].stopping);
     assert(!mwx_awdl_bound_rx7(&sc, b.mac, 149, 7));
     mwx_awdl_rx_ba_service(&sc, secondary, 7);
     assert(!b.rxBa[7].firmwareMayExist && !b.rxBa[7].stopping);
+    txPacket.length = 0;
+    rxBaNowUS += RxBa::recoveryCooldownUS;
+    v.visitEnd = v.llwVisit.validUntilUS = rxBaNowUS + 65000;
+    for (unsigned sn = 11; sn < 20; ++sn) data(b.mac, sn);
+    assert(!txPacket.length && !rx7.recoveryDelbas && !b.retiredRx7.binding);
+    assert(freed - startFreed == used);
     ++v.llwGeneration;
     assert(mwx_awdl_ba_rx(&sc, &p, 149) && !b.rxBa[7].pending && !a.rxBa[7].pending);
     v.phase = Phase::Home;
@@ -2222,11 +2334,11 @@ static void testTid6Trace(bool enabled)
     assert(a.ring[0].kind == 'B' && a.ring[0].depth == 1 && a.ring[0].firstReleaseUS == 0);
     const auto &hit = a.ring[1];
     assert(hit.kind == 'I' && hit.head == 4095 && hit.next == 1 && hit.sn == 4095);
-    assert(hit.channel == 1 && hit.phase == uint8_t(Phase::Leaving) && hit.flags == Tid6Trace::Retry);
+    assert(hit.channel == 1 && hit.phase == uint8_t(Phase::Leaving) && hit.flags == RxBaTrace::Retry);
     assert(hit.queued == 1 && !hit.depth && hit.released == 2 && hit.firstReleaseUS == rxBaNowUS);
     assert(hit.maxHoldUS == 59000 && !b.maxHoldUS && a.retry == 1 && b.retry == 1);
-    assert(b.ring[3].flags & Tid6Trace::Unselected);
-    assert(!(a.ring[3].flags & Tid6Trace::Unselected));
+    assert(b.ring[3].flags & RxBaTrace::Unselected);
+    assert(!(a.ring[3].flags & RxBaTrace::Unselected));
 }
 
 int main()
@@ -2237,6 +2349,7 @@ int main()
     testAwayBaDecline();
     testBandwidthAndSequence();
     testRxReordering();
+    testLlwDeadlines();
     testBaWireFormat();
     testWireFormat();
     testLifecycle();

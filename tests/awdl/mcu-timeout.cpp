@@ -18,7 +18,7 @@
 #include "MtkMwxAwdlPeer.hpp"
 #include "MtkMwxOffchannel.hpp"
 #include <HAL/MtkAwdlAnnouncement.hpp>
-#include <HAL/MtkAwdlTid6Trace.hpp>
+#include <HAL/MtkAwdlRxBaTrace.hpp>
 using MwxOffchannel::Phase;
 
 using IOReturn = int;
@@ -47,7 +47,7 @@ static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
 struct mwx_node { uint16_t wcid; };
 struct mwx_softc {
-    MtkAwdl::Tid6Trace sc_tid6{};
+    MtkAwdl::RxBaTrace sc_tid6{}, sc_tid7{};
     IOLock *sc_mcu_lock = nullptr;
     struct Wait { int mcu_done; mbuf_t mcu_m; uint32_t mcu_int; uint32_t mcu_cmd; int mcu_error; uint8_t mcu_state; } sc_mcu_wait[16]{};
     unsigned sc_mcu_timeouts = 0, sc_awdl_mcu_timeouts = 0;
@@ -129,7 +129,7 @@ static void tsleep_nsec(void *, int, const char *, uint64_t ns) {
 static void m_freem(mbuf_t) {}
 static void mwx_awdl_rx_free_chain(mbuf_t) {}
 static void mwx_awdl_amsdu_drop_tid(mwx_softc *, uint8_t, bool) {}
-static void mwx_awdl_rx_deliver(mwx_softc *, mbuf_t, uint8_t, uint64_t = 0) {}
+static void mwx_awdl_rx_deliver(mwx_softc *, mbuf_t, uint8_t, uint64_t = 0, bool * = nullptr) {}
 static int mt7921_mcu_awdl_dev_update(mwx_softc *sc, const uint8_t *, int enable) {
     assert(!enable && !sc->sc_awdl_peer.bssMayExist && !sc->sc_awdl_second.staMayExist);
     return 0;

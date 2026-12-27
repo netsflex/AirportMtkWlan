@@ -6,8 +6,9 @@
 #include <cstring>
 #include <vector>
 #include <HAL/CountryLocale.hpp>
-#include <HAL/MtkAwdlTid6Trace.hpp>
+#include <HAL/MtkAwdlRxBaTrace.hpp>
 #include "MtkMwxOffchannel.hpp"
+#include "MtkMwxPmTrace.hpp"
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
 #include <cstdio>
 using MwxOffchannel::Phase;
@@ -48,7 +49,7 @@ struct Ic {
 };
 struct mwx_softc {
     MwxOffchannel::State sc_offchan{};
-    MtkAwdl::Tid6Trace sc_tid6{};
+    MtkAwdl::RxBaTrace sc_tid6{};
     Ic sc_ic{};
     Node node{&sc_ic.ic_channels[157]};
     int sc_hwtype = MWX_HW_MT7922, sc_ns_state = IEEE80211_S_RUN, sc_flags = 0;
@@ -82,6 +83,7 @@ struct mwx_softc {
     bool sc_offchan_pm_done = false, sc_offchan_ack = false, sc_offchan_tag_pm = false;
     bool sc_offchan_bgscan = false, sc_offchan_stop = false, sc_hard_reset = false;
     unsigned sc_offchan_pm_index = 0;
+    MwxPmTrace sc_pm_trace{};
     struct { unsigned mt_nfree = 64 - MT_PACKET_ID_FIRST, mt_count = 64; } sc_txwi;
     struct { unsigned dataInFlight = 0, sharedInFlight = 0; } sc_awdl_completions;
     struct { uint8_t antenna_mask = 3, num_streams = 2; } sc_capa;
@@ -1897,9 +1899,14 @@ int main() {
         sim = {}; sim.now = 5000000; sim.noAck = true; sim.pmAck = false;
         mwx_softc pm2g{};
         pm2g.sc_offchan.home = 6;
+        pm2g.sc_pm_trace.enabled = true;
+        pm2g.sc_offchan_pm_index = 9;
+        const auto pmTag = pm2g.sc_pm_trace.begin(9, 2, 6, sim.now);
         bool sent = false;
         MwxVisitRadio r2g{&pm2g};
         assert(r2g.pm1(sent) == ETIMEDOUT && sent && sim.now == 5035000);
+        assert(pmTag && !pm2g.sc_offchan_pm_index && pm2g.sc_pm_trace.data.timedOut == 1);
+        assert(pm2g.sc_pm_trace.data.live[pmTag - 1].timeoutUS == sim.now);
 
         // Cancelled pm1 must NOT increment pmFail or fails, and must still send pm0.
         struct CancelPmRadio {

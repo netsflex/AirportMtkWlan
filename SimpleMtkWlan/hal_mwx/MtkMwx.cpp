@@ -61,7 +61,7 @@ nmx_hide_24ghz_twin(struct ieee80211com *ic, const struct ieee80211_node *node)
 #include <HAL/CountryLocale.hpp>
 #include <HAL/MtkAwdlDiagnostics.hpp>
 #include <HAL/MtkAwdlAnnouncement.hpp>
-#include <HAL/MtkAwdlTid6Trace.hpp>
+#include <HAL/MtkAwdlRxBaTrace.hpp>
 #include <HAL/MtkLLWRxTiming.hpp>
 #include <HAL/Awdl/AWDLChannels.hpp>
 #include "MtkMwxOffchannel.hpp"
@@ -91,7 +91,9 @@ void mtkAwdlTxCompleted(IOEthernetController *);
 
 #if defined(MTK_AWDL_HAL)
 #include "MtkMwxAwdlPeer.hpp"
+#include "MtkMwxPmTrace.hpp"
 #endif
+#include "MtkMwxRxTrace.hpp"
 
 OSDefineMetaClassAndStructors(MtkMwx, MtkHalService)
 
@@ -457,6 +459,7 @@ struct mwx_txwi {
 	int				mt_busy;
 #if defined(MTK_AWDL_HAL)
 	MwxAwdlTx			mt_awdl;
+	uint8_t				mt_pm_tag;
 	uint32_t			mt_awdl_epoch;
 	uint32_t			mt_awdl_visit;
 	bool				mt_awdl_peer, mt_awdl_second, mt_awdl_owner_ack;
@@ -574,7 +577,9 @@ struct mwx_softc {
 	struct mwx_txwi_desc	sc_txwi;
 #if defined(MTK_AWDL_HAL)
 	MtkAwdl::AnnouncementCompletions sc_awdl_completions;
-	MtkAwdl::Tid6Trace sc_tid6;
+	MtkAwdl::RxBaTrace sc_tid6, sc_tid7;
+	MwxLLWIngress sc_llw_ingress;
+	MwxPmTrace sc_pm_trace;
 	MtkAwdl::LLWRxTiming sc_llw_timing;
 	uint8_t sc_awdl_tx_channel;
 	uint8_t sc_awdl_assoc_channel;
@@ -1121,6 +1126,8 @@ int		mt7921_mcu_uni_add_dev(struct mwx_softc *, struct mwx_vif *,
 		    struct mwx_node *, int);
 #if defined(MTK_AWDL_HAL)
 static uint32_t	mt7921_mcu_awdl_dev_update(struct mwx_softc *, const uint8_t *, int);
+static void	mwx_awdl_rx_deliver(struct mwx_softc *, mbuf_t, uint8_t, uint64_t = 0, bool * = nullptr);
+
 static inline MwxAwdlPeer::Slot &
 mwx_awdl_slot(struct mwx_softc *sc, bool second)
 {
@@ -1282,32 +1289,55 @@ mwx_awdl_keep_profile(const struct mwx_softc *sc, const uint8_t *mac, uint8_t ch
 	    now >= ack.timeUS && now - ack.timeUS < MtkAwdl::visitOwnerStickyUS;
 }
 
+static inline auto &
+mwx_awdl_reorder_queues(struct mwx_softc *sc, bool second)
+{
+	return second ? sc->sc_awdl_second_reorder : sc->sc_awdl_reorder;
+}
+
 // Observe one operation across its synchronous delivery callbacks. The
 // descriptor WCID and selected software queue are independent observations.
-struct MwxTid6Probe {
-	using Trace = MtkAwdl::Tid6Trace;
+struct MwxReorderProbe {
+	using Trace = MtkAwdl::RxBaTrace;
 	using Queue = MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<mbuf_t>>;
 	Trace::Station *station = nullptr;
+	Trace::Totals *totals = nullptr;
 	const Queue *queue = nullptr;
 	Trace::Event event{};
 
-	MwxTid6Probe(mwx_softc *sc, bool second, uint8_t tid, uint64_t time = 0,
+	MwxReorderProbe(mwx_softc *sc, bool second, uint8_t tid, uint64_t time = 0,
 	    uint16_t sn = Trace::unknown, uint8_t channel = 0, uint16_t rxWcid = Trace::unknown, uint8_t flags = 0)
 	{
-		if (tid != 6 || !sc->sc_tid6.enabled) return;
-		station = &sc->sc_tid6.data.station[second];
-		queue = second ? &sc->sc_awdl_second_reorder[6] : &sc->sc_awdl_reorder[6];
+		if (tid != 6 && tid != 7) return;
+		auto &trace = tid == 6 ? sc->sc_tid6 : sc->sc_tid7;
+		if (!trace.enabled) return;
+		station = &trace.data.station[second];
+		if (tid == 7) totals = &trace.totals[second];
+		queue = &mwx_awdl_reorder_queues(sc, second)[tid];
 		event = {time ? time : mwx_now_us(), 0, mwx_awdl_slot(sc, second).generation, 0,
 		    sn, queue->head, 0, rxWcid, uint8_t(queue->queued), 0, channel,
 		    uint8_t(sc->sc_offchan.phase), 0, flags, uint8_t(queue->window), 0};
 	}
 
-	void release(uint64_t rxTimeUS) {
-		if (station) event.release(rxTimeUS, mwx_now_us());
+	void deliver(mwx_softc *sc, const MtkAwdl::ReorderEntry<mbuf_t> &e, uint8_t fallback = 0) {
+		const auto now = station ? mwx_now_us() : 0;
+		if (station) event.release(e.rxTimeUS, now);
+		bool accepted = false;
+		mwx_awdl_rx_deliver(sc, e.packet, e.channel ? e.channel : fallback, e.rxTimeUS,
+		    totals ? &accepted : nullptr);
+		if (!totals) return;
+		// A split MPDU is counted once if at least one subframe reached LLW.
+		if (accepted) ++totals->llwAccepted;
+		else event.flags |= Trace::NoLlwEnqueue;
+		if (now >= e.rxTimeUS) {
+			totals->over160ms += now - e.rxTimeUS > 160000;
+			totals->over250ms += now - e.rxTimeUS > 250000;
+		}
 	}
 
 	void finish(char kind) {
 		if (station) station->append(event, kind, queue->head, queue->queued);
+		if (totals) totals->record(event);
 	}
 };
 
@@ -1399,7 +1429,6 @@ static void mwx_awdl_diag_observe_action(struct mwx_softc *, struct mbuf *, uint
 static void	mwx_awdl_ba_task(void *);
 static void	mwx_awdl_ba_error(struct mwx_softc *, uint32_t, bool, bool = false, bool second = false);
 static bool	mwx_awdl_ba_rx(struct mwx_softc *, mbuf_t, uint8_t);
-static void	mwx_awdl_rx_deliver(struct mwx_softc *, mbuf_t, uint8_t, uint64_t = 0, bool * = nullptr);
 static void	mwx_awdl_rx_free_chain(mbuf_t);
 static void	mwx_awdl_amsdu_drop_tid(struct mwx_softc *, uint8_t, bool second = false);
 static void	mwx_awdl_amsdu_drop_matching(struct mwx_softc *, const uint8_t *, size_t);
@@ -1719,9 +1748,11 @@ mwx_init_hw(struct ifnet *ifp)
 	if (!sc->sc_offchan_initialized) {
 #if __IO80211_TARGET == __MAC_26_0
 		sc->sc_tid6.enabled = sc->sc_hwtype == MWX_HW_MT7922;
+		sc->sc_pm_trace.enabled = sc->sc_tid6.enabled;
 		int llw = 0, timing = 0;
-		sc->sc_llw_timing.enabled = sc->sc_hwtype == MWX_HW_MT7922 &&
-		    PE_parse_boot_argn("-mtkllw", &llw, sizeof(llw)) &&
+		sc->sc_tid7.enabled = sc->sc_hwtype == MWX_HW_MT7922 &&
+		    PE_parse_boot_argn("-mtkllw", &llw, sizeof(llw));
+		sc->sc_llw_timing.enabled = sc->sc_tid7.enabled &&
 		    PE_parse_boot_argn("amtk_llw_timing", &timing, sizeof(timing)) && timing == 1;
 		sc->sc_llw_timing.published = UINT32_MAX;
 #endif
@@ -3884,6 +3915,13 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 #endif
 #if defined(MTK_AWDL_HAL)
 	sc->sc_awdl_last_pkt_rxv0 = 0;
+	MwxLLWIngress::Probe ingress;
+	const auto &visit = sc->sc_offchan;
+	if (sc->sc_tid7.enabled && visit.llwGeneration &&
+	    MwxLLWIngress::inspect(ingress.event, mtod(m, const uint8_t *), mbuf_len(m),
+	        visit.llwPeer, sc->sc_awdl_mac))
+		ingress.begin(sc->sc_llw_ingress, sc->sc_tid7, mwx_now_us(), visit.llwGeneration,
+		    uint8_t(visit.phase));
 #endif
 	uint16_t rxWcid = 0;
 	rv = mt7921_mac_fill_rx(sc, m, &rxi, rxWcid);
@@ -3905,12 +3943,15 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 #if defined(MTK_AWDL_HAL)
 	if (sc->sc_offchan.foreignReceiver(rxi.rxi_chan, mtod(m, const uint8_t *), mbuf_len(m),
 	    sc->sc_awdl_mac)) {
+		ingress.event.route = MwxLLWIngress::Foreign;
 		m_freem(m);
 		return;
 	}
+	ingress.event.route = MwxLLWIngress::Other;
 #endif
 	if (rxi.rxi_flags & MWX_RXI_AMSDU_MASK) {	/* RX A-MSDU subframe */
 #if defined(MTK_AWDL_HAL)
+		ingress.event.route = MwxLLWIngress::Split;
 		if (mwx_awdl_amsdu_rx(sc, m, &rxi, rxWcid))
 			return;
 #endif
@@ -3920,10 +3961,9 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 	wh = mtod(m, struct ieee80211_frame *);
 #if defined(MTK_AWDL_HAL)
 	{
-		static const uint8_t awdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
 		if (mtk_awdl_diagnostics_enabled() && mbuf_len(m) >= sizeof(*wh) &&
 		    (wh->i_fc[0] == 0x08 || wh->i_fc[0] == 0x88) &&
-		    !(wh->i_fc[1] & 3) && !memcmp(wh->i_addr3, awdlBssid, sizeof(awdlBssid))) {
+		    !(wh->i_fc[1] & 3) && !memcmp(wh->i_addr3, MtkAwdl::awdlBssid, sizeof(MtkAwdl::awdlBssid))) {
 			auto &v = sc->sc_offchan;
 			if (v.phase == Phase::Away && v.away == rxi.rxi_chan) {
 				++v.rx;
@@ -3942,6 +3982,7 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 				    v.sessionMode != MtkAwdl::SessionMode::OffChannelSession)
 					mwx_offchan_cancel(sc);
 			}
+			ingress.event.route = MwxLLWIngress::Bypass;
 			mwx_awdl_rx_data(sc, m, rxi.rxi_chan, rxWcid);
 			return;
 		}
@@ -4091,6 +4132,10 @@ mwx_intr(void *arg)
 	static uint32_t intr_unhandled_log_count;
 
 	mwx_intr_calls++;
+#if defined(MTK_AWDL_HAL)
+	if (sc->sc_pm_trace.data.outstanding)
+		sc->sc_pm_trace.lastIntrUS = mwx_now_us();
+#endif
 
 	/*
 	 * Asleep, or the card is not powered yet after wake: its registers
@@ -5326,6 +5371,8 @@ mwx_txwi_put(struct mwx_softc *sc, struct mwx_txwi *mt)
 	memset(mt->mt_desc, 0, sizeof(*mt->mt_desc));
 	mt->mt_busy = 0;
 #if defined(MTK_AWDL_HAL)
+	if (mt->mt_pm_tag)
+		sc->sc_pm_trace.finish(mt->mt_pm_tag, mt->mt_idx, mwx_now_us(), uint8_t(sc->sc_offchan.phase));
 	if (mt->mt_awdl == MwxAwdlTx::Data || mt->mt_awdl == MwxAwdlTx::GroupData) {
 		if (sc->sc_awdl_completions.dataInFlight > 0)
 			--sc->sc_awdl_completions.dataInFlight;
@@ -5892,6 +5939,18 @@ mwx_mcu_retire_all(struct mwx_softc *sc)
 	}
 }
 
+#if defined(MTK_AWDL_HAL)
+static void
+mwx_awdl_purge_reorder(struct mwx_softc *sc)
+{
+	auto clear = [](const MtkAwdl::ReorderEntry<mbuf_t> &e) { mwx_awdl_rx_free_chain(e.packet); };
+	for (auto &queue : sc->sc_awdl_reorder)
+		queue.clear(clear);
+	for (auto &queue : sc->sc_awdl_second_reorder)
+		queue.clear(clear);
+}
+#endif
+
 static int
 mwx_dma_reset_rings_locked(struct mwx_softc *sc)
 {
@@ -5900,13 +5959,13 @@ mwx_dma_reset_rings_locked(struct mwx_softc *sc)
 #if defined(MTK_AWDL_HAL)
 	sc->sc_offchan.clearManagement();
 	mwx_awdl_amsdu_purge(sc);
-	MwxTid6Probe mainClear(sc, false, 6), secondClear(sc, true, 6);
-	for (auto &reorder : sc->sc_awdl_reorder)
-		reorder.clear([](const MtkAwdl::ReorderEntry<mbuf_t> &e) { mwx_awdl_rx_free_chain(e.packet); });
-	for (auto &reorder : sc->sc_awdl_second_reorder)
-		reorder.clear([](const MtkAwdl::ReorderEntry<mbuf_t> &e) { mwx_awdl_rx_free_chain(e.packet); });
+	MwxReorderProbe mainClear(sc, false, 6), secondClear(sc, true, 6);
+	MwxReorderProbe main7(sc, false, 7), second7(sc, true, 7);
+	mwx_awdl_purge_reorder(sc);
 	mainClear.finish('C');
 	secondClear.finish('C');
+	main7.finish('C');
+	second7.finish('C');
 #endif
 	/* TX queues (serialize MCU TX rings against concurrent producers via sc_mcu_lock) */
 	mwx_queue_reset(sc, &sc->sc_txq);
@@ -6116,6 +6175,10 @@ mwx_dma_txwi_enqueue(struct mwx_softc *sc, struct mwx_queue *q,
 
 	md->md_txwi = mt;
 	md->md_mbuf = NULL;
+#if defined(MTK_AWDL_HAL)
+	if (sc->sc_offchan_tag_pm && sc->sc_pm_trace.enabled)
+		mt->mt_pm_tag = sc->sc_pm_trace.begin(mt->mt_idx, idx, sc->sc_offchan.home, mwx_now_us());
+#endif
 
 	bus_dmamap_sync(sc->sc_dmat, q->mq_map, 0, q->mq_map->dm_mapsize,
 	    BUS_DMASYNC_PREWRITE);
@@ -6249,6 +6312,10 @@ mwx_dma_tx_cleanup(struct mwx_softc *sc, struct mwx_queue *q)
 					static uint32_t txwi_ack_log_count;
 
 					/* TXWI cleanup is driven by the firmware TX free event. */
+#if defined(MTK_AWDL_HAL)
+					if (sc->sc_pm_trace.data.outstanding && md->md_txwi->mt_pm_tag)
+						sc->sc_pm_trace.dma(md->md_txwi->mt_pm_tag, md->md_txwi->mt_idx, idx, mwx_now_us());
+#endif
 					md->md_txwi = NULL;
 					if (txwi_ack_log_count < 32) {
 						MWX_DEV_LOG(sc, "txwi acked idx=%d\n", idx);
@@ -10399,10 +10466,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		return -EINVAL;
 	}
 
-    num_rxd += (rxd1 & MT_RXD1_NORMAL_GROUP_4 ? 4 : 0) + (rxd1 & MT_RXD1_NORMAL_GROUP_1 ? 4 : 0) +
-               (rxd1 & MT_RXD1_NORMAL_GROUP_2 ? 2 : 0);
-    if (rxd1 & MT_RXD1_NORMAL_GROUP_3)
-        num_rxd += (rxd1 & MT_RXD1_NORMAL_GROUP_5) ? 20 : 2;
+	num_rxd = mwx_rx_descriptor_words(rxd1);
 	if (mbuf_len(m) < num_rxd * sizeof(uint32_t)) {
 		++sc->sc_rx_drops.shortFrame;
 		if (sc->sc_rx_fill_fail < 64) {
@@ -11166,6 +11230,9 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 		if (mt->mt_busy == 0)
 			continue;
 #if defined(MTK_AWDL_HAL)
+		if (mt->mt_pm_tag)
+			sc->sc_pm_trace.finish(mt->mt_pm_tag, msdu, mwx_now_us(), uint8_t(sc->sc_offchan.phase),
+			    uint8_t((txval & MT_TX_FREE_STATUS_MASK) >> 13), uint16_t(txval & MT_TX_FREE_COUNT_MASK));
 		if (sc->sc_offchan.phase == Phase::Entering && msdu == sc->sc_offchan_pm_index) {
 			sc->sc_offchan_ack = !(txval & MT_TX_FREE_STATUS_MASK);
 			sc->sc_offchan_pm_done = true;
@@ -12201,10 +12268,7 @@ MtkMwx::detach(IOPCIDevice *device)
     mwx_amsdu_purge(com);
 #if defined(MTK_AWDL_HAL)
     mwx_awdl_amsdu_purge(com);
-    for (auto &reorder : com->sc_awdl_reorder)
-        reorder.clear([](const MtkAwdl::ReorderEntry<mbuf_t> &e) { mwx_awdl_rx_free_chain(e.packet); });
-    for (auto &reorder : com->sc_awdl_second_reorder)
-        reorder.clear([](const MtkAwdl::ReorderEntry<mbuf_t> &e) { mwx_awdl_rx_free_chain(e.packet); });
+    mwx_awdl_purge_reorder(com);
 #endif
     timeout_free(&com->sc_amsdu_to);
     /* A failed attach has no live power callback to quiesce the chip. */
@@ -13496,14 +13560,55 @@ MtkMwx::publishHealthDiagnostics()
 		return;
 #if defined(MTK_AWDL_HAL)
 	if (com->sc_tid6.enabled) {
-		com->sc_tid6.publish(mwx_now_us(), [this](MtkAwdl::Tid6Trace::Snapshot &data) {
+		com->sc_tid6.publish(mwx_now_us(), [this](MtkAwdl::RxBaTrace::Snapshot &data) {
 			return mwxController()->setProperty("MtkAwdlTid6Trace", &data, sizeof(data));
+		});
+	}
+	if (com->sc_tid7.enabled) {
+		const auto now = mwx_now_us();
+		auto &rx = com->sc_llw_ingress;
+		if (!rx.data.timeUS || rx.published != rx.data.serial) {
+			rx.data.timeUS = now;
+			rx.data.version = 1;
+			if (mwxController()->setProperty("MtkLLWRxStages", &rx.data, sizeof(rx.data)))
+				rx.published = rx.data.serial;
+			else
+				rx.data.timeUS = 0;
+		}
+		// Both station traces use the same radio clock and serial numbers.
+		com->sc_tid7.data.radioSerial = com->sc_tid6.data.radioSerial;
+		com->sc_tid7.publish(now, [this](MtkAwdl::RxBaTrace::Snapshot &data) {
+			memcpy(data.radio, com->sc_tid6.data.radio, sizeof(data.radio));
+			for (unsigned i = 0; i < 2; ++i) {
+				const auto &t = com->sc_tid7.totals[i];
+				const auto &s = data.station[i];
+				char line[384];
+				snprintf(line, sizeof(line),
+				    "rx=%u old=%u dup=%u slides=%u slideSN=%u barSN=%u timeoutSN=%u "
+				    "agePolls=%u ageHoles=%u released=%u llwAccepted=%u maxHoldUS=%u over160ms=%u over250ms=%u",
+				    s.received, s.old, s.dup, s.slides, t.slideSN, t.barSN, t.timeoutSN,
+				    t.agePolls, t.ageHoles, s.released, t.llwAccepted, s.maxHoldUS, t.over160ms, t.over250ms);
+				mwxController()->setProperty(i ? "MtkLLWTid7Wcid13" : "MtkLLWTid7Wcid14", line);
+			}
+			return mwxController()->setProperty("MtkAwdlTid7Trace", &data, sizeof(data));
 		});
 	}
 	if (com->sc_llw_timing.enabled)
 		com->sc_llw_timing.publish([this](const char *key, const char *value) {
 			return mwxController()->setProperty(key, value);
 		}, mwx_now_us());
+	auto &pm = com->sc_pm_trace;
+	if (pm.enabled && (pm.dirty || !pm.data.timeUS)) {
+		auto &s = pm.data;
+		s.version = 1;
+		s.timeUS = mwx_now_us();
+		char line[192];
+		snprintf(line, sizeof(line),
+		    "issued=%u pending=%u timeouts=%u lateOK=%u lateFail=%u reclaimed=%u overflow=%u",
+		    s.issued, s.outstanding, s.timedOut, s.lateOK, s.lateFail, s.abandoned, s.overflow);
+		mwxController()->setProperty("MtkAwdlPmLate", line);
+		pm.dirty = !mwxController()->setProperty("MtkAwdlPmTrace", &s, sizeof(s));
+	}
 #endif
 	mwxController()->setProperty("MTKWiFiDMAStalls", com->sc_dma_stalls, 32);
 	mwxController()->setProperty("MTKWiFiFullResets", com->sc_full_resets, 32);
@@ -13962,11 +14067,10 @@ struct MwxAwdlPeerFirmware {
 	void finishRxBa(uint8_t tid, uint8_t channel) const {
 		auto *device = sc;
 		mwx_awdl_amsdu_drop_tid(sc, tid, second);
-		auto &queue = second ? sc->sc_awdl_second_reorder[tid] : sc->sc_awdl_reorder[tid];
-		MwxTid6Probe probe(sc, second, tid);
+		auto &queue = mwx_awdl_reorder_queues(sc, second)[tid];
+		MwxReorderProbe probe(sc, second, tid);
 		queue.finish([device, channel, &probe](const MtkAwdl::ReorderEntry<mbuf_t> &entry) {
-			probe.release(entry.rxTimeUS);
-			mwx_awdl_rx_deliver(device, entry.packet, entry.channel ? entry.channel : channel, entry.rxTimeUS);
+			probe.deliver(device, entry, channel);
 		});
 		probe.finish('F');
 	}
@@ -13974,8 +14078,8 @@ struct MwxAwdlPeerFirmware {
 	uint32_t clearRxBa(MwxAwdlPeer::RxBa &ba, const uint8_t *mac) const {
 		ba.active = false;
 		mwx_awdl_amsdu_drop_tid(sc, ba.tid, second);
-		auto &queue = second ? sc->sc_awdl_second_reorder[ba.tid] : sc->sc_awdl_reorder[ba.tid];
-		MwxTid6Probe probe(sc, second, ba.tid);
+		auto &queue = mwx_awdl_reorder_queues(sc, second)[ba.tid];
+		MwxReorderProbe probe(sc, second, ba.tid);
 		queue.clear([](const MtkAwdl::ReorderEntry<mbuf_t> &entry) {
 			mwx_awdl_rx_free_chain(entry.packet);
 		});
@@ -14225,9 +14329,7 @@ mwx_awdl_remove_second(struct mwx_softc *sc, uint8_t targetChannel)
 	if (!slot.staMayExist) return {};
 	MwxAwdlPeerFirmware fw{sc};
 	fw.second = true;
-	const auto &rx = slot.rxBa[7];
-	if (slot.active && slot.visitGeneration && rx.active && !rx.stopping)
-		slot.retiredRx7 = {slot.visitGeneration, rx.pendingRequest.peerBssid};
+	slot.rememberRx7();
 	if (slot.active) mwx_awdl_send_peer_delba(sc, targetChannel, true);
 	const auto failure = slot.removeStation(fw);
 	if (failure) {
@@ -14723,11 +14825,10 @@ mwx_awdl_rx_ba_service(struct mwx_softc *sc, const MwxAwdlPeerFirmware &firmware
 	const bool second = firmware.second;
 	auto &peer = mwx_awdl_slot(sc, second);
 	auto &ba = peer.rxBa[tid];
-	auto &reorder = second ? sc->sc_awdl_second_reorder[tid] : sc->sc_awdl_reorder[tid];
-	MwxTid6Probe probe(sc, second, tid);
+	auto &reorder = mwx_awdl_reorder_queues(sc, second)[tid];
+	MwxReorderProbe probe(sc, second, tid);
 	const auto deliver = [sc, &peer, &probe](const MtkAwdl::ReorderEntry<mbuf_t> &entry) {
-		probe.release(entry.rxTimeUS);
-		mwx_awdl_rx_deliver(sc, entry.packet, entry.channel ? entry.channel : peer.channel, entry.rxTimeUS);
+		probe.deliver(sc, entry, peer.channel);
 	};
 	const uint8_t curChan = sc->sc_offchan.phase == Phase::Home ? sc->sc_awdl_tx_channel :
 	    (sc->sc_offchan.phase == Phase::Away && !sc->sc_offchan.cancelled ? sc->sc_offchan.away : 0);
@@ -14824,7 +14925,7 @@ mwx_awdl_rx_ba_service(struct mwx_softc *sc, const MwxAwdlPeerFirmware &firmware
 					head = peer.llwRx.initialHead(ba);
 				else if (tid == 7)
 					peer.llwRx.reset();
-				probe = MwxTid6Probe(sc, second, tid, 0, head, curChan);
+				probe = MwxReorderProbe(sc, second, tid, 0, head, curChan);
 				reorder.resetSession(head, ba.window, deliver);
 				probe.finish('A');
 			} else {
@@ -14918,8 +15019,8 @@ mwx_awdl_amsdu_drop_tid(struct mwx_softc *sc, uint8_t tid, bool second)
 	if (tid >= MwxAwdlPeer::rxBaTids)
 		return;
 	auto &a = second ? sc->sc_awdl_second_amsdu[tid] : sc->sc_awdl_amsdu[tid];
-	if (tid == 6 && a.active)
-		MwxTid6Probe(sc, second, tid, 0, a.sn, a.channel, a.rxWcid, MtkAwdl::Tid6Trace::Aggregate).finish('M');
+	if ((tid == 6 || tid == 7) && a.active)
+		MwxReorderProbe(sc, second, tid, 0, a.sn, a.channel, a.rxWcid, MtkAwdl::RxBaTrace::Aggregate).finish('M');
 	if (a.head != NULL)
 		mwx_awdl_rx_free_chain(a.head);
 	a = {};
@@ -14928,9 +15029,8 @@ mwx_awdl_amsdu_drop_tid(struct mwx_softc *sc, uint8_t tid, bool second)
 static void
 mwx_awdl_amsdu_drop_matching(struct mwx_softc *sc, const uint8_t *d, size_t plen)
 {
-	static const uint8_t awdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
 	if (plen < 26 || d[0] != 0x88 || (d[1] & 3) != 0 ||
-	    memcmp(d + 16, awdlBssid, sizeof(awdlBssid)) != 0)
+	    memcmp(d + 16, MtkAwdl::awdlBssid, sizeof(MtkAwdl::awdlBssid)) != 0)
 		return;
 	const uint8_t tid = d[24] & 0x0f;
 	if (tid >= MwxAwdlPeer::rxBaTids)
@@ -15079,7 +15179,7 @@ mwx_awdl_rx_submit_reorder(struct mwx_softc *sc, bool second, uint8_t tid, uint1
 	auto &diag = sc->sc_awdl_completions.rxBaDiag;
 	using Entry = MtkAwdl::ReorderEntry<mbuf_t>;
 	using Outcome = MtkAwdl::RxReorder<Entry>::ReceiveOutcome;
-	auto &queue = second ? sc->sc_awdl_second_reorder[tid] : sc->sc_awdl_reorder[tid];
+	auto &queue = mwx_awdl_reorder_queues(sc, second)[tid];
 	const bool trace = tid == 7 && sc->sc_llw_timing.enabled;
 	auto &peer = mwx_awdl_slot(sc, second);
 	if (second && tid == 7) {
@@ -15096,15 +15196,14 @@ mwx_awdl_rx_submit_reorder(struct mwx_softc *sc, bool second, uint8_t tid, uint1
 		mwx_awdl_rx_free_chain(e.packet);
 	};
 	Entry entry{packet, channel, rxTimeUS};
-	MwxTid6Probe probe(sc, second, tid, rxTimeUS, sn, channel, rxWcid, flags);
+	MwxReorderProbe probe(sc, second, tid, rxTimeUS, sn, channel, rxWcid, flags);
 	Outcome outcome;
 	if (tid == 7 && peer.llwRx.duplicate(peer.rxBa[tid], queue.head, sn, rxTimeUS)) {
 		discard(entry);
 		outcome = Outcome::DropDup;
 	} else {
 		outcome = queue.receive(entry, sn, rxTimeUS, [sc, &probe](const Entry &e) {
-			probe.release(e.rxTimeUS);
-			mwx_awdl_rx_deliver(sc, e.packet, e.channel, e.rxTimeUS);
+			probe.deliver(sc, e);
 		}, discard);
 	}
 	if (probe.station) {
@@ -15136,46 +15235,42 @@ mwx_awdl_rx_submit_reorder(struct mwx_softc *sc, bool second, uint8_t tid, uint1
 		sc->sc_awdl_completions.baTrace.log(rxTimeUS, "RDSYN", tid, sn, channel);
 		if (((qosCtrl >> 5) & 3) != 1)
 			mwx_awdl_rx_ba_maybe_recover(sc, second, tid, channel, false, true);
-		if (tid < MwxAwdlPeer::rxBaTids) {
-			auto &session = peer.rxBa[tid];
-			if (!session.pending) {
-				if (tid == 7) peer.llwRx.reset();
-				mwx_awdl_amsdu_drop_tid(sc, tid, second);
-				MwxTid6Probe flush(sc, second, tid);
-				queue.finish([sc, &flush](const Entry &e) {
-					flush.release(e.rxTimeUS);
-					mwx_awdl_rx_deliver(sc, e.packet, e.channel, e.rxTimeUS);
-				});
-				flush.finish('F');
-				queue = {};
-				session.active = session.responsePending = false;
-				if (session.firmwareMayExist) {
-					session.stopping = true;
-					if (sc->sc_offchan.phase == Phase::Away)
-						wakeup(&sc->sc_offchan);
-					else
-						task_add(sc->sc_nswq, &sc->sc_awdl_ba_task);
-				}
-			}
+		auto &session = peer.rxBa[tid];
+		if (session.pending) return;
+		if (tid == 7) {
+			if (second) peer.rememberRx7();
+			peer.llwRx.reset();
+		}
+		mwx_awdl_amsdu_drop_tid(sc, tid, second);
+		// Desync is reported only when the reorder queue is empty.
+		queue = {};
+		session.active = session.responsePending = false;
+		if (session.firmwareMayExist) {
+			session.stopping = true;
+			if (sc->sc_offchan.phase == Phase::Away)
+				wakeup(&sc->sc_offchan);
+			else
+				task_add(sc->sc_nswq, &sc->sc_awdl_ba_task);
 		}
 	}
 }
 
 static void
-mwx_tid6_bypass(mwx_softc *sc, bool second, const uint8_t *ta, uint64_t now,
+mwx_awdl_bypass(mwx_softc *sc, bool second, uint8_t tid, const uint8_t *ta, uint64_t now,
     uint16_t sn, uint8_t channel, uint16_t rxWcid, uint8_t flags)
 {
-	if (!sc->sc_tid6.enabled) return;
+	auto &trace = tid == 6 ? sc->sc_tid6 : sc->sc_tid7;
+	if (!trace.enabled) return;
 	if (!mwx_awdl_slot(sc, second).matchesPeer(ta)) {
 		if (!mwx_awdl_slot(sc, !second).matchesPeer(ta)) {
-			++sc->sc_tid6.data.unmatched;
+			++trace.data.unmatched;
 			return;
 		}
 		// Attribute to the known sender without changing the RX decision.
 		second = !second;
-		flags |= MtkAwdl::Tid6Trace::Unselected;
+		flags |= MtkAwdl::RxBaTrace::Unselected;
 	}
-	MwxTid6Probe(sc, second, 6, now, sn, channel, rxWcid, flags).finish('P');
+	MwxReorderProbe(sc, second, tid, now, sn, channel, rxWcid, flags).finish('P');
 }
 
 // RX descriptors can outlive a channel visit. Only a live companion's
@@ -15192,6 +15287,35 @@ mwx_awdl_bound_rx7(const struct mwx_softc *sc, const uint8_t *ta, uint8_t channe
 	    !sc->sc_awdl_peer.matchesPeer(ta);
 }
 
+// Age-based expiry belongs to the registered LLW transmitter. An RF
+// transition alone neither moves the queue nor changes its deadlines.
+static unsigned
+mwx_awdl_expire_rx(struct mwx_softc *sc, bool second, uint8_t tid, uint64_t now)
+{
+	auto &peer = mwx_awdl_slot(sc, second);
+	auto &queue = mwx_awdl_reorder_queues(sc, second)[tid];
+	if (!queue.queued || !peer.rxBa[tid].active) return 0;
+	const auto &v = sc->sc_offchan;
+	const bool byAge = tid == 7 && sc->sc_hwtype == MWX_HW_MT7922 &&
+	    v.llwGeneration && peer.generation && peer.matchesPeer(v.llwPeer) &&
+	    (!peer.visitGeneration || peer.visitGeneration == v.llwGeneration) &&
+	    !peer.rxBa[tid].stopping;
+	MwxReorderProbe probe(sc, second, tid, now);
+	const auto deliver = [&](const MtkAwdl::ReorderEntry<mbuf_t> &e) {
+		probe.deliver(sc, e, peer.channel);
+	};
+	const unsigned expired = byAge ? queue.expireByAge(now, deliver) : unsigned(queue.expire(now, deliver));
+	if (expired) {
+		if (byAge && probe.totals) {
+			probe.event.flags |= MtkAwdl::RxBaTrace::ByAge;
+			++probe.totals->agePolls;
+			probe.totals->ageHoles += expired;
+		}
+		probe.finish('T');
+	}
+	return expired;
+}
+
 static bool
 mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo *rxi, uint16_t rxWcid)
 {
@@ -15201,10 +15325,9 @@ mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo 
 	    channel == sc->sc_awdl_tx_channel;
 	if (!onAway && !mtk_awdl_diagnostics_enabled())
 		return false;
-	static const uint8_t awdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
 	auto *frame = mtod(m, uint8_t *);
 	const size_t n = mbuf_len(m);
-	if (n < 26 || frame[0] != 0x88 || (frame[1] & 3) || memcmp(frame + 16, awdlBssid, 6))
+	if (n < 26 || frame[0] != 0x88 || (frame[1] & 3) || memcmp(frame + 16, MtkAwdl::awdlBssid, 6))
 		return false;
 	const uint8_t qosCtrl = frame[24];
 	const uint8_t tid = qosCtrl & 0x0f;
@@ -15264,9 +15387,9 @@ mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo 
 		if (wokeTx) mtkAwdlTxCompleted(sc->sc_awdl_controller);
 	}
 	const bool retry = (frame[1] & 8) != 0;
-	if (tid == 6 && forLocal && !reorderActive && fmt == MT_RXD4_FIRST_AMSDU_FRAME)
-		mwx_tid6_bypass(sc, second, ta, now, sn, channel, rxWcid,
-		    MtkAwdl::Tid6Trace::Aggregate | (retry ? MtkAwdl::Tid6Trace::Retry : 0));
+	if ((tid == 6 || tid == 7) && forLocal && !reorderActive && fmt == MT_RXD4_FIRST_AMSDU_FRAME)
+		mwx_awdl_bypass(sc, second, tid, ta, now, sn, channel, rxWcid,
+		    MtkAwdl::RxBaTrace::Aggregate | (retry ? MtkAwdl::RxBaTrace::Retry : 0));
 	memcpy(frame + 4, frame + hdr, 6);
 	frame[0] = 0x08;
 	frame[1] &= ~IEEE80211_FC1_ORDER;
@@ -15313,7 +15436,7 @@ mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo 
 			a = {};
 			mwx_awdl_rx_submit_reorder(sc, second, tid, done.sn, done.qosCtrl,
 			    done.head, done.channel, done.rxTimeUS, done.rxWcid,
-			    MtkAwdl::Tid6Trace::Aggregate | (done.retry ? MtkAwdl::Tid6Trace::Retry : 0));
+			    MtkAwdl::RxBaTrace::Aggregate | (done.retry ? MtkAwdl::RxBaTrace::Retry : 0));
 		}
 	}
 	return true;
@@ -15342,9 +15465,9 @@ mwx_awdl_rx_data(struct mwx_softc *sc, mbuf_t packet, uint8_t channel, uint16_t 
 	    sc->sc_awdl_tx_channel, sc->sc_awdl_width.code, desiredWidth))
 		mwx_awdl_request_peer(sc, frame + 10, channel);
 	const bool matchedPeer = forLocal && peer.matchesPeer(frame + 10);
-	if (forLocal && tid == 6 && (!matchedPeer || !peer.rxBa[6].active))
-		mwx_tid6_bypass(sc, second, frame + 10, now, ItlAWDL::read16(frame + 22) >> 4,
-		    channel, rxWcid, (frame[1] & 8) ? MtkAwdl::Tid6Trace::Retry : 0);
+	if (forLocal && (tid == 6 || tid == 7) && (!matchedPeer || !peer.rxBa[tid].active))
+		mwx_awdl_bypass(sc, second, tid, frame + 10, now, ItlAWDL::read16(frame + 22) >> 4,
+		    channel, rxWcid, (frame[1] & 8) ? MtkAwdl::RxBaTrace::Retry : 0);
 	if (matchedPeer) {
 		peer.noteDataRx(channel, now);
 		if (!second) mwx_awdl_note_peer_rxv(sc, channel, onHome, onAway);
@@ -15361,7 +15484,7 @@ mwx_awdl_rx_data(struct mwx_softc *sc, mbuf_t packet, uint8_t channel, uint16_t 
 				mwx_awdl_amsdu_drop_tid(sc, tid, second);
 			mbuf_setnextpkt(packet, NULL);
 			mwx_awdl_rx_submit_reorder(sc, second, tid, sn, qosCtrl, packet, channel, now,
-			    rxWcid, (frame[1] & 8) ? MtkAwdl::Tid6Trace::Retry : 0);
+			    rxWcid, (frame[1] & 8) ? MtkAwdl::RxBaTrace::Retry : 0);
 			return;
 		} else if (tid < MwxAwdlPeer::rxBaTids && ((qosCtrl >> 5) & 3) != 1) {
 			mwx_awdl_rx_ba_maybe_recover(sc, second, tid, channel, false);
@@ -15411,16 +15534,15 @@ mwx_awdl_rx_ba_bar(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 			const auto &a = second ? sc->sc_awdl_second_amsdu[tid] : sc->sc_awdl_amsdu[tid];
 			if (a.active && !memcmp(a.ta, frame + 10, 6))
 				mwx_awdl_amsdu_drop_tid(sc, tid, second);
-			auto &queue = second ? sc->sc_awdl_second_reorder[tid] : sc->sc_awdl_reorder[tid];
+			auto &queue = mwx_awdl_reorder_queues(sc, second)[tid];
 			++sc->sc_awdl_completions.rxBaDiag.rxBar;
 			if (tid == 7 && sc->sc_llw_timing.enabled)
 				sc->sc_llw_timing.event('B', mwx_now_us(), peer.mac, ssn, queue.head, queue.queued);
 			sc->sc_awdl_completions.baTrace.log(mwx_now_us(), "BAR", tid, ssn, queue.head, channel);
-			MwxTid6Probe probe(sc, second, tid, 0, ssn, channel);
+			MwxReorderProbe probe(sc, second, tid, 0, ssn, channel);
 			queue.bar(ssn, mwx_now_us(),
 			    [sc, &probe](const MtkAwdl::ReorderEntry<mbuf_t> &e) {
-				    probe.release(e.rxTimeUS);
-				    mwx_awdl_rx_deliver(sc, e.packet, e.channel, e.rxTimeUS);
+				    probe.deliver(sc, e);
 			    });
 			probe.finish('R');
 		} else {
@@ -15772,7 +15894,7 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 		session.stopping = true;
 		counts.baTrace.log(now, "RDEL", rxTid, channel);
 		if (rxTid == 7)
-			sc->sc_llw_timing.event('L', now, source, session.ssn, (second ? sc->sc_awdl_second_reorder : sc->sc_awdl_reorder)[rxTid].head, session.token);
+			sc->sc_llw_timing.event('L', now, source, session.ssn, mwx_awdl_reorder_queues(sc, second)[rxTid].head, session.token);
 		if (visit.phase == Phase::Away)
 			wakeup(&sc->sc_offchan);
 		else
@@ -16154,7 +16276,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	auto pollStation = [&](bool second) {
 		auto &peer = mwx_awdl_slot(com, second);
 		auto *amsdu = second ? com->sc_awdl_second_amsdu : com->sc_awdl_amsdu;
-		auto *reorder = second ? com->sc_awdl_second_reorder : com->sc_awdl_reorder;
+		auto &reorder = mwx_awdl_reorder_queues(com, second);
 		mwx_awdl_ba_expire(com, now, second);
 		for (uint8_t tid = 0; tid < MwxAwdlPeer::rxBaTids; ++tid) {
 			if (amsdu[tid].active && now >= amsdu[tid].rxTimeUS &&
@@ -16172,16 +16294,11 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 				const bool trace = tid == 7 && com->sc_llw_timing.enabled && session.active;
 				const auto head = trace ? reorder[tid].head : 0;
 				const auto queued = trace ? reorder[tid].queued : 0;
-				MwxTid6Probe probe(com, second, tid, now);
-				if (session.active && reorder[tid].expire(now, [this, &peer, &probe](const MtkAwdl::ReorderEntry<mbuf_t> &e) {
-					    probe.release(e.rxTimeUS);
-					    mwx_awdl_rx_deliver(com, e.packet, e.channel ? e.channel : peer.channel, e.rxTimeUS);
-				    })) {
-					probe.finish('T');
-					++com->sc_awdl_completions.peerReorderTimeouts;
-					++com->sc_awdl_completions.rxBaDiag.timeouts;
+				if (const auto expired = mwx_awdl_expire_rx(com, second, tid, now)) {
+					com->sc_awdl_completions.peerReorderTimeouts += expired;
+					com->sc_awdl_completions.rxBaDiag.timeouts += expired;
 					if (second && tid == 7)
-						++com->sc_awdl_completions.rxBaDiag.second7Timeouts;
+						com->sc_awdl_completions.rxBaDiag.second7Timeouts += expired;
 					if (trace)
 						com->sc_llw_timing.event('T', now, peer.mac, head, reorder[tid].head, queued);
 				}

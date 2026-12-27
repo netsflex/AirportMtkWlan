@@ -19,7 +19,8 @@ bool enabled(bool mt7922, bool llwArg, int timingArg) {
     struct Mock {
         int sc_hwtype;
         MtkAwdl::LLWRxTiming sc_llw_timing;
-    } mock{int(mt7922), {}};
+        struct { bool enabled; } sc_tid7;
+    } mock{int(mt7922), {}, {}};
     auto *sc = &mock;
     const auto PE_parse_boot_argn = [&](const std::string &key, int *out, size_t size) {
         assert(size == sizeof(int));

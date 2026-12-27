@@ -7,12 +7,12 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 tool = runpy.run_path(str(root / "tools/awdl-tid6.py"))
 source = r"""
-#include <HAL/MtkAwdlTid6Trace.hpp>
+#include <HAL/MtkAwdlRxBaTrace.hpp>
 #include <cassert>
 #include <cstdio>
 
 int main() {
-    using Trace = MtkAwdl::Tid6Trace;
+    using Trace = MtkAwdl::RxBaTrace;
     Trace trace{};
     unsigned calls = 0;
     auto publish = [&](const Trace::Snapshot &s) {

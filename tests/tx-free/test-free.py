@@ -18,12 +18,14 @@ struct mbuf {unsigned char* raw;size_t len,off;};
 #define __MAC_26_0 260000
 #include <HAL/MtkAwdlAnnouncement.hpp>
 enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI };
-struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit; bool mt_awdl_second; uint32_t mt_awdl_generation; bool mt_llw7, mt_awdl_shared, mt_awdl_owner_ack; uint8_t mt_llw_flags;};
+struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit; bool mt_awdl_second; uint32_t mt_awdl_generation; bool mt_llw7, mt_awdl_shared, mt_awdl_owner_ack; uint8_t mt_llw_flags, mt_pm_tag;};
 #include "MtkMwxOffchannel.hpp"
+#include "MtkMwxPmTrace.hpp"
 using MwxOffchannel::Phase;
 void wakeup(void*) {}
 struct mwx_softc {
  MwxOffchannel::State sc_offchan;
+ MwxPmTrace sc_pm_trace;
  unsigned sc_offchan_pm_index = 0; bool sc_offchan_ack, sc_offchan_pm_done;
  int sc_txq;
  struct { uint8_t fixedMcs; } sc_awdl_he;
@@ -53,6 +55,7 @@ void m_freem(mbuf*m){free(m->raw);delete m;}
 #define le32toh(x) (x)
 #define MT_TX_FREE_PAIR (1u<<31)
 #define MT_TX_FREE_STATUS_MASK (3u<<13)
+#define MT_TX_FREE_COUNT_MASK 0x1fff
 #define MT_TX_FREE0_MSDU_CNT_GET(x) (((x)>>16)&0x3ff)
 #define MT_TX_FREE_MSDU_ID_GET(x) (((x)>>16)&0x7fff)
 void mwx_tx_kick(mwx_softc*){}
@@ -90,6 +93,35 @@ int main(int argc,char**argv){
    assert(sc.sc_offchan_pm_done==(id==9));
   }
   assert(sc.sc_offchan_ack==(status==0));
+ }
+ // A late free must never satisfy a different in-progress visit.
+ {
+  auto &trace=sc.sc_pm_trace;
+  trace.enabled=true;
+  for(unsigned status : {0u,2u}) {
+   const auto before=trace.data.serial;
+   auto &late=sc.sc_txwi.mt_data[6], &next=sc.sc_txwi.mt_data[7];
+   late.mt_busy=next.mt_busy=1;
+   late.mt_pm_tag=trace.begin(6,42,1,1000);
+   trace.dma(late.mt_pm_tag,6,40,1500);
+   trace.dma(late.mt_pm_tag,6,42,2000);
+   trace.timeout(6,36000);
+   next.mt_pm_tag=trace.begin(7,43,1,116000);
+   sc.sc_offchan_pm_index=7; sc.sc_offchan_pm_done=false;
+   nowUS=117000; trace.lastIntrUS=116900;
+   for(unsigned id : {6u,7u}) {
+    auto done=packet(12);auto word=mtod(done,uint32_t*);
+    word[0]=1u<<16;word[2]=(id<<16)|((id==6?status:0)<<13)|3;
+    mwx_mac_tx_free(&sc,done);
+    assert(sc.sc_offchan_pm_done==(id==7));
+   }
+   const auto &e=trace.data.recent[before];
+   assert(e.dmaUS==2000 && e.timeoutUS==36000 && e.intrUS==116900 && e.doneUS==117000);
+   assert(e.msdu==6 && e.count==3 && e.status==status && e.generation==before+1);
+   assert(!trace.data.outstanding && !late.mt_pm_tag && !next.mt_pm_tag);
+  }
+  assert(trace.data.timedOut==2 && trace.data.lateOK==1 && trace.data.lateFail==1);
+  nowUS=1000;
  }
  sc.sc_offchan.phase=Phase::Home;
  for(size_t len=0;len<8;len++)mwx_mac_tx_free(&sc,packet(len));
