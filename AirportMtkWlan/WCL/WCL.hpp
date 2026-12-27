@@ -15,6 +15,15 @@
 
 namespace AirportWCL {
 
+// Offsets are relative to Tahoe's 21-byte capability vector, after the version.
+// Preserve the AWDL and directed-scan bits in byte 9.
+inline void addTahoeSecurityCapabilities(uint8_t (&bits)[21], bool mfp) {
+    if (mfp) {
+        bits[6] |= 0x01; // Management frame protection
+        bits[9] |= 0x08; // SAE
+    }
+}
+
 enum class MacUpdate { Invalid, Unchanged, Busy, Change };
 inline MacUpdate planMacUpdate(const uint8_t *current, const uint8_t *requested,
                                size_t length, bool initializing) {
@@ -393,9 +402,8 @@ inline bool scanUsesProbes(bool requested, bool activeRequest) {
 }
 
 // Present the supported PSK option of a PSK/SAE transition network to WCL.
-// This operates on the scan-message copy, never the received beacon or the
-// net80211 RSN IE used to validate the four-way handshake. SAE-only, mandatory
-// PMF and other AKM combinations must not be converted into WPA2 networks.
+// Operate only on a WCL scan or join copy. Keep the original net80211 RSN
+// for the four-way handshake. Preserve SAE-only and PMF-required networks.
 inline size_t selectWPA2TransitionMode(uint8_t *ies, size_t length) {
     if (!validIEs(ies, length))
         return length;
@@ -447,8 +455,8 @@ inline size_t selectWPA2TransitionMode(uint8_t *ies, size_t length) {
         ie[countOffset] = 1;
         ie[countOffset + 1] = 0;
         size_t removed = 4 * (count - 1);
-        // Keep RSN capabilities, PMKIDs, group-management cipher and all
-        // following information elements byte-for-byte intact.
+        // Move the entire tail, including PMKIDs and later IEs, before
+        // updating the capability flags in the shortened copy.
         memmove(ie + suitesOffset + 4, ie + tailOffset,
                 length - offset - tailOffset);
         // Clear MFPC (bit 7) and MFPR (bit 6) in RSN capabilities so CoreWiFi treats this as pure WPA2-PSK
@@ -616,8 +624,19 @@ inline bool validRSNOverride(const uint8_t *ie, size_t length) {
         ie[4] == 0xf2 && ie[5] == 1 && ie[6] == 1 && ie[7] == 0;
 }
 
-// A WPA passphrase (8-63 printable characters, at most 32 fit the request)
-// instead of the 32-byte PMK that macOS normally derives itself.
+// WCL may resubmit a deferred join. Change the auth flags only when this
+// call shortened a mixed RSN. Selector 8 can also denote a cipher suite.
+inline void preparePersonalJoin(JoinRequest &j) {
+    const size_t original = j.rsnLength;
+    if (!original || !validRSNOverride(j.rsn, original)) return;
+    j.rsnLength = uint16_t(selectWPA2TransitionMode(j.rsn, original));
+    constexpr uint32_t sae = (1u << 12) | (1u << 13); // SAE and FT-SAE
+    constexpr uint32_t wpa2Psk = 1u << 3;
+    if (j.rsnLength < original && (j.upperAuth & sae))
+        j.upperAuth = (j.upperAuth & ~sae) | wpa2Psk;
+}
+
+// Cipher 10 carries a passphrase. Ciphers 6 and 7 may carry a 32-byte PMK.
 inline bool isPassphrase(const JoinRequest &j) {
     const bool isPwdCipher = (j.keyCipher == 10);
     if (j.keyLength < (isPwdCipher ? 1u : 8u) || j.keyLength > 63 ||
